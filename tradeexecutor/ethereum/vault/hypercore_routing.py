@@ -138,6 +138,7 @@ from tradeexecutor.strategy.trading_strategy_universe import TradingStrategyUniv
 from tradeexecutor.strategy.universe_model import StrategyExecutionUniverse
 from tradeexecutor.utils.blockchain import get_block_timestamp
 from tradeexecutor.utils.hex import hexbytes_to_hex_str
+from tradeexecutor.utils.timestamp import convert_and_validate_timestamp_as_int
 from eth_defi.compat import native_datetime_utc_now
 
 from tradeexecutor.ethereum.tx import TransactionBuilder
@@ -288,6 +289,11 @@ HYPERCORE_RELATIVE_BALANCE_TOLERANCE = Decimal("0.01")
 #: fact accepted would make the same USDC both spendable in portfolio state and
 #: present on HyperCore: the accounting half of the #1486 incident.
 RETAIN_RESERVE_ALLOCATION_ON_FAILURE_KEY = "retain_reserve_allocation_on_failure"
+
+#: Hyperliquid mainnet explorer API. Its ``userDetails`` response is the only
+#: public source of a HyperCore action's execution error; the Info API ledger
+#: records only actions that moved funds.
+HYPERLIQUID_EXPLORER_URL = "https://rpc.hyperliquid.xyz/explorer"
 
 #: Last-resort HyperCore vault leader performance fee, as a fraction.
 #:
@@ -1976,6 +1982,71 @@ class HypercoreVaultRouting(RoutingModel):
         )
         self.checkpoint_state()
 
+    def _fetch_rejected_vault_deposit(
+        self,
+        vault_address: str,
+        deposit_raw: int,
+        receipt_at: datetime.datetime,
+    ) -> dict | None:
+        """Find HyperCore's execution error for a phase-3 vault deposit.
+
+        A successful HyperEVM receipt only shows that CoreWriter queued the
+        ``vaultTransfer``; HyperCore can still reject it. Trade #1931
+        (Gucky_4coin_2dot5x, 2026-11-29) failed with ``Unexpected action
+        error`` and was booked as a fill. The explorer's ``userDetails``
+        lists the Safe's recent actions with their execution errors, which
+        vault equity cannot show.
+
+        Called by :py:meth:`_settle_deposit` only after the equity
+        observation did not confirm the deposit. Any read or parse failure
+        returns ``None``, so the caller keeps its advisory booking and an
+        explorer outage cannot halt trading.
+
+        :param vault_address:
+            HyperCore vault the deposit was sent to.
+        :param deposit_raw:
+            Submitted deposit in raw 6-decimal USDC.
+        :param receipt_at:
+            Naive UTC block time of the phase-3 receipt. HyperCore executes
+            the action a few seconds later. Only entries from ten seconds
+            before to two minutes after it are considered, the window the
+            withdrawal evidence check in
+            :py:func:`tradeexecutor.ethereum.vault.hypercore_withdrawal_recovery.inspect_partial_withdrawal`
+            also uses, so an older rejection of the same size cannot match.
+        :return:
+            The failed explorer entry, with ``hash`` and ``error``, or
+            ``None`` when no rejection was found.
+        """
+        if self.is_testnet:
+            # The explorer endpoint serves mainnet only.
+            return None
+
+        receipt_ms = convert_and_validate_timestamp_as_int(receipt_at) * 1000
+        try:
+            response = self._get_session().post(
+                HYPERLIQUID_EXPLORER_URL,
+                json={"type": "userDetails", "user": self.safe_address},
+                timeout=15,
+            )
+            response.raise_for_status()
+            # The explorer lists a queued action and its execution separately;
+            # only the execution carries the error.
+            for tx in response.json()["txs"]:
+                action = tx["action"]
+                if (
+                    receipt_ms - 10_000 <= tx["time"] <= receipt_ms + 120_000
+                    and tx["user"].lower() == self.safe_address.lower()
+                    and tx.get("error")
+                    and action.get("type") == "vaultTransfer"
+                    and action.get("isDeposit") is True
+                    and action.get("vaultAddress", "").lower() == vault_address.lower()
+                    and int(action.get("usd", -1)) == deposit_raw
+                ):
+                    return tx
+        except Exception as e:
+            logger.warning("Cannot read the Hyperliquid explorer for a vault deposit to %s: %s", vault_address, e)
+        return None
+
     def diagnose_hyperliquid_vault_redemption_failure(
         self,
         trade: TradeExecution,
@@ -3284,6 +3355,25 @@ class HypercoreVaultRouting(RoutingModel):
                 raw_to_usdc(activation_cost),
             )
         else:
+            # Equity cannot tell a credited deposit from a rejected one, so ask
+            # the explorer whether HyperCore executed the action. A rejected
+            # action moved no USDC out of perp: fail the trade exactly as a
+            # reverted phase-3 receipt does, retaining the allocation, so
+            # nothing is booked and the executor halts for manual recovery.
+            rejected = self._fetch_rejected_vault_deposit(vault_address, deposit_raw, ts)
+            if rejected is not None:
+                self._mark_stranded_usdc(trade, deposit_raw, "hypercore_perp")
+                self.diagnose_hyperliquid_vault_redemption_failure(
+                    trade,
+                    vault_address,
+                    "deposit_perp_to_vault_rejected",
+                    f"HyperCore rejected vaultTransfer execution {rejected.get('hash')}: {rejected['error']}, "
+                    f"although phase-3 tx {phase3_tx.tx_hash} succeeded. No fill booked; "
+                    f"recover with docs/runbooks/hypercore-rejected-deposit-recovery.md in the strategies repository",
+                )
+                report_failure(ts, state, trade, stop_on_execution_failure)
+                return
+
             warning = (
                 f"UNVERIFIED HyperCore deposit: trade #{trade.trade_id}, "
                 f"Safe {self.safe_address}, vault {vault_address}, tx {phase3_tx.tx_hash}; "

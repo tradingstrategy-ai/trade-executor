@@ -30,6 +30,8 @@ from tradeexecutor.state.portfolio import Portfolio
 from tradeexecutor.state.position import TradingPosition
 from tradeexecutor.state.state import State
 from tradeexecutor.state.trade import (
+    HYPERCORE_ACCOUNTING_RECONCILIATION_REQUIRED_KEY,
+    HYPERCORE_DEPOSIT_CAPITAL_AT_RISK_KEY,
     TradeExecution,
     TradeType,
     TradeStatus,
@@ -534,6 +536,84 @@ def repair_unmined_exchange_deposit(portfolio: Portfolio, t: TradeExecution, not
     assert t.get_status() == TradeStatus.broadcasted, f"Expected a broadcast trade: {t}"
     counter_trade = _repair_trade_accounting(portfolio, t)
     t.add_note(note)
+    return counter_trade
+
+
+def repair_rejected_hypercore_deposit(state: State, trade: TradeExecution, note: str) -> TradeExecution:
+    """Reverse a HyperCore vault deposit that HyperCore rejected after its receipt.
+
+    HyperCore can reject the final perp-to-vault ``vaultTransfer`` after its
+    HyperEVM receipt succeeded, leaving the USDC in the Safe's HyperCore perp
+    account. Hyper-AI trade #1931 (2026-11-29) was booked as a fill before
+    such rejections were detected; :py:meth:`tradeexecutor.ethereum.vault.hypercore_routing.HypercoreVaultRouting._settle_deposit`
+    now fails the trade, retains its allocation and halts. Either way
+    :py:func:`repair_trade` refuses it, because its capital is at risk. The
+    caller must hold the proof, as for :py:func:`repair_unmined_exchange_deposit`:
+    the explorer execution error, no ledger ``vaultDeposit`` and the amount
+    still in perp. The operator runbook
+    ``docs/runbooks/hypercore-rejected-deposit-recovery.md`` in the strategies
+    repository collects it, calls this from the ``console`` and then runs
+    ``correct-accounts``, which returns the perp USDC to the Safe.
+
+    The counter-trade credits the deposit's planned reserve once. The
+    capital-at-risk markers are cleared; ``hypercore_stranded_usdc`` stays as
+    audit metadata, which :py:func:`has_unresolved_hypercore_accounting`
+    ignores on a repaired trade. A frozen position is unfrozen, and an empty
+    open position closed. When the trade belongs to the pending HyperCore
+    decision slot, the slot is consumed as ``correct-accounts`` does after its
+    own deposit recovery: the executor then restarts at the next slot instead
+    of refusing, or replaying sibling trades that already executed.
+
+    :param state:
+        State holding the trade. Modified in place; the caller saves it.
+    :param trade:
+        Rejected deposit: a reserve-funded HyperCore vault buy, booked or failed.
+    :param note:
+        Evidence for the repair, saved on the trade, such as the HyperCore
+        execution hash.
+    :return:
+        The counter-trade.
+    :raise AssertionError:
+        The trade is not a supported deposit, or a trade of its decision slot
+        is still unfinished and ``repair`` must run first. State is unchanged.
+    """
+    assert trade.is_buy() and trade.pair.is_hyperliquid_vault(), f"Not a HyperCore vault deposit: {trade}"
+    assert trade.get_status() in (TradeStatus.success, TradeStatus.failed), f"Expected a booked or failed deposit: {trade}"
+    # These deposits refunded or charged part of their reserve elsewhere, or
+    # return capital to a bridge position, so crediting the planned reserve
+    # would book the wrong amount.
+    assert trade.bridge_currency_allocated is None, "bridge-funded deposit"
+    assert "hypercore_capped_deposit_raw" not in trade.other_data, "capped deposit"
+    assert not trade.other_data.get("hypercore_activation_cost_raw"), "deposit with activation cost"
+    slot = state.pending_data_availability_slot
+    if slot is not None and trade.opened_at == slot:
+        unfinished = [
+            t.trade_id for t in state.portfolio.get_all_trades()
+            if t.opened_at == slot
+            and t.get_status() not in (TradeStatus.success, TradeStatus.failed, TradeStatus.repaired, TradeStatus.expired)
+        ]
+        assert not unfinished, f"Run repair first: decision slot {slot} has unfinished trades {unfinished}"
+    else:
+        slot = None
+
+    portfolio = state.portfolio
+    position = portfolio.get_position_by_id(trade.position_id)
+    counter_trade = _repair_trade_accounting(portfolio, trade)
+    trade.reserve_currency_allocated = Decimal(0)
+    for key in (HYPERCORE_DEPOSIT_CAPITAL_AT_RISK_KEY, HYPERCORE_ACCOUNTING_RECONCILIATION_REQUIRED_KEY, "retain_reserve_allocation_on_failure"):
+        trade.other_data.pop(key, None)
+    trade.add_note(note)
+
+    if position.position_id in portfolio.frozen_positions:
+        unfreeze_position(portfolio, position)
+    if position.position_id in portfolio.open_positions and position.get_quantity() == 0:
+        portfolio.close_position(position, native_datetime_utc_now())
+
+    if slot is not None:
+        state.last_cycle_at = slot
+        state.pending_data_availability_slot = None
+        state.cycle += 1
+        trade.add_note(f"Partially executed HyperCore decision slot {slot} consumed; do not replay its other trades")
     return counter_trade
 
 

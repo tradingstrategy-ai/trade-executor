@@ -260,9 +260,15 @@ sequenceDiagram
     R->>HC: wait_for_vault_deposit_confirmation (equity rose?)
     alt confirmed
         R->>EX: mark_trade_success (executed = net deposited)
-    else timeout / unavailable observation
-        Note over R,EX: UNVERIFIED warning persisted in trade notes
-        R->>EX: mark_trade_success (executed = submitted principal)
+    else not confirmed within 60 s
+        R->>HC: explorer userDetails: execution error for this vaultTransfer?
+        alt execution error
+            Note over R,EX: USDC stranded in perp, failure diagnosis
+            R->>EX: report_failure (no fill, allocation retained, halt)
+        else no error found or explorer unavailable
+            Note over R,EX: UNVERIFIED warning persisted in trade notes
+            R->>EX: mark_trade_success (executed = submitted principal)
+        end
     end
 ```
 
@@ -319,10 +325,41 @@ is no requirement to spend the full minute. On
 unverified acceptance it skips optional HYPE/USD price telemetry so another
 Info retry window cannot postpone accounting; gas units are still recorded.
 
-This policy also accepts the possibility of a silent final vault-transfer
-rejection. In that case the submitted fill can differ from actual holdings.
-Normal valuation and account checks retain their existing behaviour; the
-warning is an audit record of the accepted assumption, not proof of execution.
+When equity does not confirm, `_fetch_rejected_vault_deposit()` reads the
+Safe's recent actions from the Hyperliquid explorer (`userDetails` at
+`rpc.hyperliquid.xyz/explorer`, mainnet only), the only public source of a
+HyperCore execution error. A `vaultTransfer` deposit by the Safe to the same
+vault for the exact raw amount, executed between ten seconds before and two
+minutes after the phase-3 receipt, that carries an `error` is a
+**rejection**. Anything else, including an unavailable explorer, keeps the
+advisory booking above, so an outage cannot halt trading.
+
+Known limits of this check: equity movement that meets the confirmation
+threshold skips the explorer read, and an equity read error that ends the
+observation within a few seconds can read the explorer before HyperCore has
+executed the action. Both cases keep the advisory `UNVERIFIED` booking, which
+the manual repair below can reverse. The read uses the routing's
+`HyperliquidSession`, whose adapter retries can extend it beyond its
+15-second per-request timeout during an outage.
+
+**Production incident (Hyper-AI trade #1931, Gucky_4coin_2dot5x vault,
+2026-11-29).** HyperCore rejected a 591.379335 USDC `vaultTransfer` with
+`Unexpected action error` after its receipt succeeded. The advisory policy
+booked it as a fill; valued against 6.5 USDC of old dust in the vault, the
+position showed −98.9%, and the USDC sat unbooked in perp. A rejection is now
+failed like a reverted phase-3 receipt: no fill, the allocation retained as
+`hypercore_perp` stranded USDC, and the failure diagnosis for phase
+`deposit_perp_to_vault_rejected`, whose original error carries the execution
+hash, HyperCore's error and the runbook path. It becomes the trade's revert
+reason and the sequential halt message.
+
+Recovery is manual. After verifying the rejection by hand, an operator calls
+`repair_rejected_hypercore_deposit()` in `tradeexecutor/state/repair.py` from
+the console, then runs `correct-accounts` to return the perp USDC to the Safe.
+The helper credits the planned reserve once, clears the capital-at-risk
+markers, unfreezes or closes the position and consumes a halted decision slot.
+The operator runbook is `docs/runbooks/hypercore-rejected-deposit-recovery.md`
+in the strategies repository.
 
 ### Deposit failures, recovery and crashes
 
@@ -337,7 +374,8 @@ deposit action automatically.
 | Escrow wait times out | `hypercore_evm_escrow_or_spot` | Inspect before acting. |
 | Spot→perp broadcast/poll is indeterminate | `hypercore_spot_or_perp` | Do not send a vault transfer. |
 | Perp→vault broadcast/receipt is indeterminate | `hypercore_perp_or_vault` | Recheck both perp and vault equity before repeating anything. |
-| Final equity check fails after a successful vault-transfer receipt | Successful trade with `UNVERIFIED` note | Submitted amount is accepted; no automatic repeat transfer. |
+| Final equity check fails, explorer shows the execution error | `hypercore_perp`, trade failed | Verify, then `repair_rejected_hypercore_deposit()` and `correct-accounts`. |
+| Final equity check fails, no execution error found | Successful trade with `UNVERIFIED` note | Submitted amount is accepted; no automatic repeat transfer. If equity never rises, verify and use the same repair. |
 | Receipt definitely reverts | Previous account (spot or perp) | The attempted action did not move funds. |
 
 `hypercore_deposit_capital_at_risk` is written during phase-1 preparation, and
@@ -906,7 +944,9 @@ also calls it — use a monotonic counter (`_monotonic_time()`), not a finite
 
 For final deposit observations, mock `time.monotonic` rather than `time.time`:
 the deadline must survive wall-clock adjustments. The real accounting and
-sequential-continuation regression is in `test_hypercore_advisory_deposit.py`.
+sequential-continuation regression is in `test_hypercore_advisory_deposit.py`,
+which also covers a rejection found in the explorer and its repair with
+`repair_rejected_hypercore_deposit()`, including the halted decision slot.
 The dependency's `test_deposit_confirmation_deadline.py` separately exercises
 real stalled and trickling HTTP responses; mocked clocks do not prove a socket
 operation is bounded.
