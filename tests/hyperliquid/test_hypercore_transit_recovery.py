@@ -334,6 +334,53 @@ def test_hypercore_spot_to_evm_execution_keeps_bridge_fee_margin(monkeypatch) ->
     assert sent_calls == [("spot_to_evm", 4_490_000)]
 
 
+class _LaggedWeb3:
+    """HyperEVM connection whose fallback provider reads four blocks behind the tip."""
+
+    block_tip_latency = 4
+
+    def __init__(self, block_number: int):
+        self.eth = SimpleNamespace(block_number=block_number)
+
+
+def test_evm_usdc_wait_reads_at_account_check_block() -> None:
+    """The EVM wait returns only when the account check's lagged block has the credit.
+
+    On 30 November 2026 the wait saw a spot-to-EVM credit at ``latest`` and
+    returned; ``correct-accounts`` then scanned four blocks behind the tip and
+    proposed booking the swept 825.56 USDC as missing.
+
+    1. Model the credit visible from block 105, a tip already at 105 that advances one block per read, and a four-block tip latency.
+    2. Wait for the credit through the real block selector.
+    3. Assert the wait kept polling until the lagged block reached the credit, reading only lagged blocks.
+    """
+    # Step 1: Model the 30 November balances around a credit at block 105.
+    web3 = _LaggedWeb3(block_number=105)
+    reads: list[int] = []
+
+    def fetch_balance_of(address: str, block_identifier: int | str = "latest") -> Decimal:
+        reads.append(block_identifier)
+        block_number = web3.eth.block_number if block_identifier == "latest" else block_identifier
+        web3.eth.block_number += 1
+        return Decimal("1550.670731") if block_number >= 105 else Decimal("725.106528")
+
+    token = SimpleNamespace(contract=SimpleNamespace(w3=web3), fetch_balance_of=fetch_balance_of)
+
+    # Step 2: Wait for the swept amount as execute_spot_to_evm() does.
+    balance = hypercore_transit_recovery.wait_for_evm_usdc_balance(
+        token,
+        SAFE_ADDRESS,
+        baseline_balance=Decimal("725.106528"),
+        expected_increase=Decimal("825.564203"),
+        timeout=5,
+        poll_interval=0,
+    )
+
+    # Step 3: The tip had the credit from the first read; the wait returned only at lagged block 105.
+    assert balance == Decimal("1550.670731")
+    assert reads == [101, 102, 103, 104, 105]
+
+
 def test_correct_accounts_recovery_helper_executes_for_open_hypercore_position(monkeypatch) -> None:
     """Correct-accounts recovery runs for an open HyperCore position by default.
 

@@ -23,6 +23,7 @@ from eth_defi.hyperliquid.core_writer import (
     build_hypercore_transfer_usd_class_call,
     compute_spot_to_evm_withdrawal_amount,
 )
+from eth_defi.provider.broken_provider import get_almost_latest_block_number
 from eth_defi.token import TokenDetails
 from eth_defi.trace import assert_transaction_success_with_explanation
 from web3 import Web3
@@ -242,21 +243,38 @@ def wait_for_evm_usdc_balance(
     timeout: float = BALANCE_TIMEOUT,
     poll_interval: float = POLL_INTERVAL,
 ) -> Decimal:
-    """Wait until EVM USDC reaches the expected threshold."""
+    """Wait until EVM USDC reaches the expected threshold.
+
+    The balance is read at :py:func:`get_almost_latest_block_number`, the block
+    that ``correct-accounts`` and the Hyperliquid cleanup use for their account
+    scans after a sweep. Reading at ``latest`` returned as soon as the tip had
+    the credit, and on 30 November 2026 the next ``correct-accounts`` scan read
+    a block four blocks behind it and proposed booking the 825.56 USDC just
+    swept as missing. This follows
+    :py:func:`tradeexecutor.ethereum.vault.settlement_retry._wait_for_settlement_tx_receipt`,
+    which waits until new cash is inside the next lagged snapshot.
+
+    Known limit: if a fallback provider falls more than the tip latency behind
+    straight after the sweep, the scan can still predate the credit.
+    ``correct-accounts`` then refuses to save in its final check; the
+    non-interactive cleanup can save the reserve understated by the swept
+    amount, which the next ``correct-accounts`` books back.
+    """
     expected_balance, accepted_tolerance = get_wait_threshold(
         baseline_balance=baseline_balance,
         expected_increase=expected_increase,
     )
     deadline = time.time() + timeout
     while True:
-        balance = token.fetch_balance_of(address)
+        block_number = get_almost_latest_block_number(token.contract.w3)
+        balance = token.fetch_balance_of(address, block_identifier=block_number)
         if balance >= expected_balance:
             return balance
         if time.time() >= deadline:
             raise AssertionError(
                 f"Timed out waiting for HyperEVM USDC threshold {expected_balance} "
                 f"for {address} (expected increase {expected_increase}, tolerance {accepted_tolerance}), "
-                f"last observed balance was {balance}"
+                f"last observed balance was {balance} at block {block_number}"
             )
         time.sleep(poll_interval)
 

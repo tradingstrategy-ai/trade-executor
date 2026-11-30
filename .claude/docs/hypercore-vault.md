@@ -405,6 +405,10 @@ For a Lagoon Safe with open, frozen, or closed HyperCore positions, the command 
 EVM, spot and perp balances. It refuses to act when the Safe has any active
 perp position; otherwise it plans `perp → spot`, waits for that exact movement,
 then plans `spot → EVM` and waits for the Safe's EVM USDC balance to increase.
+That wait reads the balance at `get_almost_latest_block_number()`, the block
+the account scan uses next. Reading at `latest`, on 30 November 2026 it
+returned while the scan's block four behind the tip still predated the
+credit, so the prompt proposed booking the swept USDC as missing.
 The normal recovery planner is enabled by default. It retains the configured
 perp dust margin, but requests the entire amount just recovered from perp to
 spot before separately considering pre-existing spot USDC. That distinction
