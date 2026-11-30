@@ -6,10 +6,7 @@ real so a warning cannot conceal a reserve refund or stop the next trade.
 """
 
 import datetime
-import logging
-import re
 from dataclasses import dataclass
-from pathlib import Path
 from decimal import Decimal
 from unittest.mock import MagicMock, patch
 
@@ -19,23 +16,29 @@ from eth_defi.hyperliquid.api import HypercoreDepositVerificationError, UserVaul
 from hexbytes import HexBytes
 
 from tradeexecutor.ethereum.execution import EthereumExecution
-from tradeexecutor.ethereum.vault.hypercore_routing import HYPERLIQUID_EXPLORER_URL, HypercoreVaultRouting
+from tradeexecutor.ethereum.vault.hypercore_routing import HypercoreVaultRouting
 from tradeexecutor.ethereum.vault.hypercore_vault import HLP_VAULT_ADDRESS, create_hypercore_vault_pair
 from tradeexecutor.state.blockhain_transaction import BlockchainTransaction
 from tradeexecutor.state.identifier import AssetIdentifier
 from tradeexecutor.state.position import TradingPosition
+from tradeexecutor.state.repair import repair_rejected_hypercore_deposit, repair_tx_not_generated
 from tradeexecutor.state.reserve import ReservePosition
 from tradeexecutor.state.state import State, TradeType
 from tradeexecutor.state.trade import TradeExecution, TradeStatus, has_unresolved_hypercore_accounting
+from tradeexecutor.strategy.cycle import CycleDuration
 from tradeexecutor.strategy.execution_model import ExecutionHaltableIssue
+from tradeexecutor.strategy.hypercore_data_availability import calculate_hypercore_slot_schedule
 
 
 #: Phase-3 receipt time in every scenario; HyperCore executes a few seconds later.
 RECEIPT_AT = datetime.datetime(2026, 10, 8)
 RECEIPT_MS = int((RECEIPT_AT - datetime.datetime(1970, 1, 1)).total_seconds() * 1000)
 
-#: Operator runbook whose console step the recovery test executes verbatim.
-RUNBOOK = Path(__file__).parents[2] / "docs" / "hypercore-rejected-deposit-recovery.md"
+#: The 28.175784 USDC top-up's ``vaultTransfer`` as the Hyperliquid explorer lists it.
+DEPOSIT_ACTION = {"type": "vaultTransfer", "vaultAddress": HLP_VAULT_ADDRESS["mainnet"], "isDeposit": True, "usd": 28175784}
+
+#: Another vault, for a sibling trade of the same decision cycle.
+SIBLING_VAULT = "0x73f6553d3a6b570ab37957b32a75c7fc0ebff6e9"
 
 
 @dataclass
@@ -48,30 +51,31 @@ class TopUpRun:
     trades: list[TradeExecution]
     execution: MagicMock
     price_read: MagicMock
-    diagnosis: MagicMock
     verification: MagicMock
     halt: ExecutionHaltableIssue | None
 
 
 def _execute_two_top_ups(
     first_observation: object,
-    evidence: object,
-    amounts: tuple[Decimal, ...] = (Decimal("28.175784"), Decimal("10")),
+    explorer_txs: list[dict] | None = None,
+    sibling_vault: str | None = None,
 ) -> TopUpRun:
     """Settle top-ups, by default 28.175784 and 10 USDC, of an existing 11,144.875437 USDC holding.
 
     Signing, broadcasting and HyperCore reads are replaced by fixtures because
-    the tests must never move funds. Reserve allocation, freezing, settlement
+    the tests must never move funds. The Hyperliquid session is a mock, so the
+    failure diagnosis runs offline. Reserve allocation, freezing, settlement
     accounting and the sequential halt are the real implementation.
 
     :param first_observation:
         Result or exception of the first trade's equity observation. The
         second trade's observation always confirms.
-    :param evidence:
-        Side effect for the ledger and explorer reads: an exception, or a
-        callable taking ``(url, payload)``.
-    :param amounts:
-        Top-up sizes in USDC, settled in order.
+    :param explorer_txs:
+        The Safe's actions returned by the explorer's ``userDetails``;
+        none by default, so no rejection is found.
+    :param sibling_vault:
+        Buy the second, 10 USDC trade in this vault instead of topping up
+        the same one, as a basket does.
     :return:
         The executed state, the mocks the tests inspect and the sequential
         halt, if a trade failed.
@@ -83,9 +87,10 @@ def _execute_two_top_ups(
     reserve.quantity = Decimal(500)
     position, opening, _ = state.create_trade(RECEIPT_AT, pair, quantity=None, reserve=Decimal("11144.875437"), assumed_price=1.0, trade_type=TradeType.rebalance, reserve_currency=usdc, reserve_currency_price=1.0)
     opening.mark_success(RECEIPT_AT, 1.0, Decimal("11144.875437"), Decimal("11144.875437"), 0, 0, force=True)
+    second_pair = create_hypercore_vault_pair(quote=usdc, vault_address=sibling_vault, internal_id=2) if sibling_vault else pair
     trades: list[TradeExecution] = []
-    for amount in amounts:
-        _, trade, _ = state.create_trade(RECEIPT_AT, pair, quantity=None, reserve=amount, assumed_price=1.0, trade_type=TradeType.rebalance, reserve_currency=usdc, reserve_currency_price=1.0)
+    for trade_pair, amount in ((pair, Decimal("28.175784")), (second_pair, Decimal("10"))):
+        _, trade, _ = state.create_trade(RECEIPT_AT, trade_pair, quantity=None, reserve=amount, assumed_price=1.0, trade_type=TradeType.rebalance, reserve_currency=usdc, reserve_currency_price=1.0)
         trades.append(trade)
 
     routing = object.__new__(HypercoreVaultRouting)
@@ -95,12 +100,14 @@ def _execute_two_top_ups(
     routing.lagoon_vault.safe_address = "0xSAFE"
     routing.chain_id = 999
     routing.simulate = False
+    routing.is_testnet = False
     routing._session = MagicMock()
+    routing._session.post.return_value.json.return_value = {"txs": explorer_txs or []}
     phase2 = BlockchainTransaction(tx_hash="0xbbb", status=True)
     phase3 = BlockchainTransaction(tx_hash="0xccc", status=True)
     baseline = UserVaultEquity(pair.pool_address, Decimal("11144.875437"), datetime.datetime(2030, 1, 1))
     confirmed = UserVaultEquity(pair.pool_address, Decimal("11173.051221"), datetime.datetime(2030, 1, 1))
-    verification = MagicMock(side_effect=[first_observation] + [confirmed] * (len(amounts) - 1))
+    verification = MagicMock(side_effect=[first_observation, confirmed])
 
     execution = MagicMock(spec=EthereumExecution)
     execution.max_slippage = None
@@ -136,31 +143,27 @@ def _execute_two_top_ups(
         patch.object(routing, "_broadcast_deposit_spot_to_perp", return_value=(phase2, {"status": 1, "blockNumber": 101})),
         patch.object(routing, "_broadcast_deposit_perp_to_vault", return_value=(phase3, {"status": 1, "blockNumber": 102})),
         patch.object(routing, "_fetch_hype_usd_price", return_value=30.0) as price_read,
-        patch.object(routing, "_post_hyperliquid_json", side_effect=evidence),
-        # The diagnosis reads every HyperCore endpoint and is unchanged here;
-        # only the phase label it receives is under test.
-        patch.object(routing, "diagnose_hyperliquid_vault_redemption_failure", return_value="diagnosis") as diagnosis,
     ):
         try:
             EthereumExecution._execute_trades_sequentially(execution, RECEIPT_AT, state, trades, router, MagicMock(), False, False, False)
             halt = None
         except ExecutionHaltableIssue as e:
             halt = e
-    return TopUpRun(state, reserve, position, trades, execution, price_read, diagnosis, verification, halt)
+    return TopUpRun(state, reserve, position, trades, execution, price_read, verification, halt)
 
 
 @pytest.mark.parametrize("observation", ["falling_equity", "missing", "request_error", "malformed", "confirmed", "settlement_error"])
 def test_advisory_deposit_preserves_accounting_and_sequential_progress(observation: str, caplog: pytest.LogCaptureFixture) -> None:
     """Continue the basket with the submitted fill and a durable warning.
 
-    The ledger and explorer are unavailable here, so the evidence check cannot
-    decide and the #1765 advisory behaviour must be exactly as before.
+    The explorer shows no rejected action, so the #1765 advisory behaviour
+    must be exactly as before the rejection check.
 
     1. Execute an existing holding's two top-ups with final observation failures or normal confirmation.
     2. Check fills, cash, capital cleanup, warning persistence and settlement error propagation.
     """
     # 1. Reproduce #1765's market movement independently of the newly
-    # submitted capital, with every HyperCore evidence read failing.
+    # submitted capital.
     confirmed = UserVaultEquity(HLP_VAULT_ADDRESS["mainnet"], Decimal("11173.051221"), datetime.datetime(2030, 1, 1))
     outcome = {
         "falling_equity": HypercoreDepositVerificationError("could not be verified within 60.0s; existing equity: 11144.875437; last queried equity: 11146.946569"),
@@ -170,14 +173,13 @@ def test_advisory_deposit_preserves_accounting_and_sequential_progress(observati
         "confirmed": confirmed,
         "settlement_error": requests.Timeout("response exceeded the settlement deadline"),
     }[observation]
-    unavailable = requests.ConnectionError("Hyperliquid unavailable")
     if observation == "settlement_error":
         # A read-only failure may be accepted; an accounting failure may
         # not. This guard prevents a later refactor widening the catch.
         with patch.object(State, "mark_trade_success", side_effect=RuntimeError("accounting error")), pytest.raises(RuntimeError, match="accounting error"):
-            _execute_two_top_ups(outcome, unavailable)
+            _execute_two_top_ups(outcome)
         return
-    run = _execute_two_top_ups(outcome, unavailable)
+    run = _execute_two_top_ups(outcome)
     trades = run.trades
     assert run.halt is None
 
@@ -209,171 +211,115 @@ def test_advisory_deposit_preserves_accounting_and_sequential_progress(observati
         assert len(warnings) == 1
         assert "28.175784" in warnings[0]
         assert "0xSAFE" in warnings[0] and "0xccc" in warnings[0]
-        assert "HyperCore ledger could not be read" in warnings[0]
         assert warnings[0] in saved.notes
         assert run.price_read.call_count == 1
 
 
-@pytest.mark.parametrize("scenario", ["ledger_confirmed", "rejected", "missing_row_without_explorer_error"])
-def test_unconfirmed_deposit_is_classified_from_hypercore_evidence(scenario: str, caplog: pytest.LogCaptureFixture) -> None:
-    """Book or fail an unconfirmed deposit from HyperCore's own record of it.
+def test_rejected_vault_deposit_fails_and_is_repaired(caplog: pytest.LogCaptureFixture) -> None:
+    """Fail a deposit HyperCore rejected, then repair it so the executor can restart.
 
     Trade #1931 (2026-11-29) was rejected by HyperCore after a successful
     receipt and booked as a fill, which showed a false -99% position. A
-    ledger row must book the fill without a warning, an explorer execution
-    error must fail it without a fill, and anything less must keep the
-    advisory booking so an API outage cannot halt the basket.
+    rejected deposit must book no fill, keep its allocation as stranded perp
+    USDC, halt the basket and explain why. The operator's repair must return
+    the allocation once, unfreeze the position and release the halted
+    decision slot, which otherwise blocks a restart because its opening trade
+    executed.
 
-    1. Execute two top-ups whose first equity observation fails, with scripted ledger and explorer responses.
-    2. Check the credited case books both fills without a warning.
-    3. Check the rejected case books no fill, retains the allocation, alerts, halts the basket and survives a save.
-    4. Check that a missing ledger row without an explorer error keeps the advisory booking.
+    1. Execute a basket whose first top-up HyperCore rejects; a buy in another vault follows it.
+    2. Check no fill, the retained allocation, the halt, the failure reason and the blocked restart.
+    3. Repair the unsent sibling as ``repair`` does, then repair the rejected deposit.
+    4. Check the reserve, the position and that the executor restarts at the next slot.
     """
-    # 1. The explorer lists the enqueued action without an error and its
+    # 1. The explorer lists the queued action without an error and its
     # execution with one, as it did for trade #1931.
-    pool = HLP_VAULT_ADDRESS["mainnet"]
-    ledger_rows = {
-        "ledger_confirmed": [{"time": RECEIPT_MS + 4000, "hash": "0xledger", "delta": {"type": "vaultDeposit", "vault": pool, "usdc": "28.175784"}}],
-        "rejected": [{"time": RECEIPT_MS - 2000, "hash": "0xother", "delta": {"type": "accountClassTransfer", "usdc": "28.175784", "toPerp": True}}],
-        "missing_row_without_explorer_error": [],
-    }[scenario]
-    deposit_action = {"type": "vaultTransfer", "vaultAddress": pool, "isDeposit": True, "usd": 28175784}
-    explorer_txs = [{"time": RECEIPT_MS, "hash": "0xenqueue", "error": None, "action": deposit_action}]
-    if scenario == "rejected":
-        explorer_txs.append({"time": RECEIPT_MS + 4000, "hash": "0xexecution", "error": "Unexpected action error", "action": deposit_action})
+    falling = HypercoreDepositVerificationError("could not be verified within 60.0s")
+    run = _execute_two_top_ups(falling, [
+        {"time": RECEIPT_MS, "user": "0xsafe", "hash": "0xqueued", "error": None, "action": DEPOSIT_ACTION},
+        {"time": RECEIPT_MS + 4000, "user": "0xsafe", "hash": "0xexecution", "error": "Unexpected action error", "action": DEPOSIT_ACTION},
+    ], sibling_vault=SIBLING_VAULT)
 
-    def hyperliquid(url: str, payload: dict) -> object:
-        """Answer the two public reads the classifier makes."""
-        if url == HYPERLIQUID_EXPLORER_URL:
-            assert payload == {"type": "userDetails", "user": "0xSAFE"}
-            return {"txs": explorer_txs}
-        assert payload["type"] == "userNonFundingLedgerUpdates"
-        assert payload["startTime"] == RECEIPT_MS - 10_000
-        return ledger_rows
+    # 2. Nothing reached the vault: no fill, the executor halts before the
+    # sibling, and the reloaded state is what the operator repairs.
+    assert "Sequential trade execution stopped" in str(run.halt)
+    assert run.execution._execute_trade_batch.call_count == 1
+    state = State.from_json(run.state.to_json())
+    state.pending_data_availability_slot = RECEIPT_AT
+    trade = state.portfolio.get_trade_by_id(run.trades[0].trade_id)
+    assert trade.get_status() == TradeStatus.failed
+    assert run.position.position_id in state.portfolio.frozen_positions
+    assert trade.reserve_currency_allocated == pytest.approx(Decimal("28.175784"))
+    assert state.portfolio.get_default_reserve_position().quantity == pytest.approx(Decimal("471.824216"))
+    assert trade.other_data["hypercore_stranded_usdc"]["location"] == "hypercore_perp"
+    assert has_unresolved_hypercore_accounting(trade)
+    reason = trade.get_revert_reason()
+    for expected in ("deposit_perp_to_vault_rejected", "0xexecution", "Unexpected action error", "0xccc", "docs/runbooks/hypercore-rejected-deposit-recovery.md"):
+        assert expected in reason
+    assert not [record for record in caplog.records if record.message.startswith("UNVERIFIED")]
+    with pytest.raises(RuntimeError, match="already created trades"):
+        calculate_hypercore_slot_schedule(RECEIPT_AT + datetime.timedelta(days=1), CycleDuration.cycle_2d, state)
 
-    falling = HypercoreDepositVerificationError("could not be verified within 60.0s; existing equity: 11144.875437; last queried equity: 11144.875437")
-    with caplog.at_level(logging.WARNING):
-        run = _execute_two_top_ups(falling, hyperliquid)
-    warnings = [record.message for record in caplog.records if record.message.startswith("UNVERIFIED HyperCore deposit")]
+    # 3. ``repair`` clears the never-sent sibling and leaves the at-risk
+    # deposit to the dedicated helper.
+    repair_tx_not_generated(state, interactive=False)
+    repair_rejected_hypercore_deposit(state, trade, "HyperCore execution 0xexecution rejected the vault transfer")
 
-    if scenario == "ledger_confirmed":
-        # 2. The ledger row is the receipt that equity could not provide.
-        assert run.halt is None
-        assert all(trade.get_status() == TradeStatus.success for trade in run.trades)
-        assert run.reserve.quantity == Decimal("461.824216")
-        assert run.trades[0].other_data["hypercore_reconciled_deposit_hash"] == "0xledger"
-        assert not warnings
-        assert "UNVERIFIED" not in (run.trades[0].notes or "")
-    elif scenario == "rejected":
-        # 3. Nothing reached the vault: no fill, the allocation stays retained
-        # as stranded perp USDC, the next trade is not sent, the alert carries
-        # what the runbook needs, and the reloaded state is what repair and
-        # correct-accounts will see.
-        assert "Sequential trade execution stopped" in str(run.halt)
-        assert run.execution._execute_trade_batch.call_count == 1
-        assert run.diagnosis.call_args.args[2] == "deposit_perp_to_vault_rejected"
-        errors = [record.message for record in caplog.records if record.message.startswith("REJECTED HyperCore vault deposit")]
-        assert len(errors) == 1
-        for expected in ("0xSAFE", "28.175784 USDC (raw 28175784)", "0xaaa", "0xccc", "0xexecution", "Unexpected action error", "hypercore-rejected-deposit-recovery.md"):
-            assert expected in errors[0]
-        assert not warnings
-        restored = State.from_json(run.state.to_json())
-        position = restored.portfolio.frozen_positions[run.position.position_id]
-        rejected = position.trades[run.trades[0].trade_id]
-        assert rejected.get_status() == TradeStatus.failed
-        assert position.get_quantity() == Decimal("11144.875437")
-        assert rejected.reserve_currency_allocated == Decimal("28.175784")
-        assert restored.portfolio.get_default_reserve_position().quantity == Decimal("471.824216")
-        assert rejected.other_data["hypercore_stranded_usdc"]["location"] == "hypercore_perp"
-        assert rejected.other_data["hypercore_deposit_rejection"]["execution_hash"] == "0xexecution"
-        assert has_unresolved_hypercore_accounting(rejected)
-        assert errors[0] in rejected.notes
-    else:
-        # 4. A missing row alone may be an incomplete read, so the
-        # advisory booking and its warning stay as before.
-        assert run.halt is None
-        assert all(trade.get_status() == TradeStatus.success for trade in run.trades)
-        assert len(warnings) == 1
-        assert "no failed vaultTransfer in the explorer" in warnings[0]
+    # 4. The allocation is back once, the earlier holding is open again and
+    # the halted slot is consumed, so the sibling is not replayed.
+    position = state.portfolio.open_positions[run.position.position_id]
+    assert state.portfolio.get_default_reserve_position().quantity == pytest.approx(Decimal(500))
+    assert trade.get_status() == TradeStatus.repaired
+    assert position.get_quantity() == pytest.approx(Decimal("11144.875437"))
+    assert not state.portfolio.frozen_positions
+    assert not has_unresolved_hypercore_accounting(trade)
+    assert state.pending_data_availability_slot is None
+    assert state.last_cycle_at == RECEIPT_AT
+    assert calculate_hypercore_slot_schedule(RECEIPT_AT + datetime.timedelta(days=1), CycleDuration.cycle_2d, state) > RECEIPT_AT
 
 
+def test_repair_rejected_deposit_reverses_booked_fill() -> None:
+    """Reverse trade #1931's fill, booked before rejections were detected.
 
-@pytest.mark.parametrize("shape", ["booked_opening", "marked_top_up", "capped_refused"])
-def test_runbook_console_step_reverses_rejected_deposit(shape: str) -> None:
-    """Run the runbook's console step on both shapes of rejected deposit.
+    The operator runs this on production state, so a wrong reversal would
+    corrupt live accounting. It must credit the reserve with the deposit
+    exactly once and close the empty position. It must refuse a capped
+    deposit, whose reserve was partly refunded, without touching state.
 
-    The operator pastes this block into production state, so a broken block
-    would corrupt live accounting. It must zero the fill, credit the reserve
-    with the deposit exactly once, leave no unresolved HyperCore marker and
-    close or unfreeze the position, for a fill booked before detection
-    existed (trade #1931) and for a trade the detection failed. It must refuse
-    a deposit whose reserve was partly refunded, without touching state.
-
-    1. Build the shape: #1931's booked opening, a detected rejection of a top-up, or a capped booked opening.
-    2. Execute the console block from docs/hypercore-rejected-deposit-recovery.md with the console's bindings.
-    3. Check reserve, trade, position and markers, then that the result survives a save.
+    1. Build #1931's booked opening, and a capped copy of it.
+    2. Check the capped deposit is refused without a change.
+    3. Repair #1931 and check the reserve, trade and position after a save.
     """
     # 1. Trade #1931's figures: 725.106528 USDC booked reserve after spending
     # 591.379335 USDC on a deposit HyperCore rejected.
-    usdc = AssetIdentifier(999, "0x0000000000000000000000000000000000000002", "USDC", 6)
-    pair = create_hypercore_vault_pair(quote=usdc, vault_address=HLP_VAULT_ADDRESS["mainnet"], internal_id=1)
-    if shape == "marked_top_up":
-        pool = HLP_VAULT_ADDRESS["mainnet"]
-        deposit_action = {"type": "vaultTransfer", "vaultAddress": pool, "isDeposit": True, "usd": 28175784}
-
-        def hyperliquid(url: str, payload: dict) -> object:
-            """Return an empty ledger and an explorer execution error."""
-            if url == HYPERLIQUID_EXPLORER_URL:
-                return {"txs": [{"time": RECEIPT_MS + 4000, "hash": "0xexecution", "error": "Unexpected action error", "action": deposit_action}]}
-            return []
-
-        run = _execute_two_top_ups(HypercoreDepositVerificationError("could not be verified within 60.0s"), hyperliquid, amounts=(Decimal("28.175784"),))
-        assert run.halt is not None
-        state, trade, expected_reserve = run.state, run.trades[0], Decimal(500)
-    else:
+    def booked_opening(capped: bool) -> tuple[State, TradeExecution]:
+        """Book a rejected opening deposit the way the advisory path did."""
+        usdc = AssetIdentifier(999, "0x0000000000000000000000000000000000000002", "USDC", 6)
+        pair = create_hypercore_vault_pair(quote=usdc, vault_address=HLP_VAULT_ADDRESS["mainnet"], internal_id=1)
         state = State()
         state.portfolio.initialise_reserves(usdc, reserve_token_price=1.0)
         state.portfolio.get_default_reserve_position().quantity = Decimal("725.106528")
         _, trade, _ = state.create_trade(RECEIPT_AT, pair, quantity=None, reserve=Decimal("591.379335"), assumed_price=1.0, trade_type=TradeType.rebalance, reserve_currency=usdc, reserve_currency_price=1.0)
         trade.mark_success(RECEIPT_AT, 1.0, Decimal("591.379335"), Decimal("591.379335"), 0, 0, force=True)
-        trade.add_note("UNVERIFIED HyperCore deposit: trade #1931")
-        if shape == "capped_refused":
+        if capped:
             trade.other_data["hypercore_capped_deposit_raw"] = 591379335
-        expected_reserve = Decimal("1316.485863")
-    position = state.portfolio.get_position_by_id(trade.position_id)
+        return state, trade
+
+    # 2. A capped deposit needs its own plan; the helper stops before any change.
+    state, trade = booked_opening(capped=True)
     before = state.to_json()
+    with pytest.raises(AssertionError, match="capped deposit"):
+        repair_rejected_hypercore_deposit(state, trade, "HyperCore execution 0xexecution rejected the vault transfer")
+    assert state.to_json() == before
 
-    # 2. The console binds ``state`` and ``store``; the operator sets the
-    # trade ID and the verified execution hash. The store is a mock because
-    # saving is the console's concern, not the block's.
-    block = re.search(r"<!-- console-step -->\n```python\n(.*?)```", RUNBOOK.read_text(), re.DOTALL).group(1)
-    store = MagicMock()
-    bindings = {"state": state, "store": store, "TRADE_ID": trade.trade_id, "EXECUTION_HASH": "0xexecution"}
-    if shape == "capped_refused":
-        with pytest.raises(AssertionError, match="capped deposit"):
-            exec(block, bindings)
-        assert state.to_json() == before
-        store.sync.assert_not_called()
-        return
-    exec(block, bindings)
-
-    # 3. The fill is gone, the deposit is back in the reserve once, and the
-    # executor's restart guards no longer see unresolved HyperCore capital.
-    store.sync.assert_called_once_with(state)
+    # 3. The fill is gone and the deposit is back in the reserve once.
+    state, trade = booked_opening(capped=False)
+    repair_rejected_hypercore_deposit(state, trade, "HyperCore execution 0xexecution rejected the vault transfer")
     restored = State.from_json(state.to_json())
     saved = restored.portfolio.get_trade_by_id(trade.trade_id)
-    saved_position = restored.portfolio.get_position_by_id(position.position_id)
-    assert restored.portfolio.get_default_reserve_position().quantity == expected_reserve
+    position = restored.portfolio.get_position_by_id(trade.position_id)
+    assert restored.portfolio.get_default_reserve_position().quantity == pytest.approx(Decimal("1316.485863"))
     assert saved.get_status() == TradeStatus.repaired
     assert saved.executed_quantity == 0
-    assert saved.reserve_currency_allocated == 0
-    assert not has_unresolved_hypercore_accounting(saved)
     assert "0xexecution" in saved.notes
-    assert not restored.portfolio.frozen_positions
-    if shape == "booked_opening":
-        assert saved_position.is_closed()
-        assert saved_position.get_quantity() == 0
-        assert saved_position.get_realised_profit_usd() == pytest.approx(0)
-    else:
-        assert position.position_id in restored.portfolio.open_positions
-        assert saved_position.get_quantity() == Decimal("11144.875437")
+    assert position.is_closed()
+    assert position.get_realised_profit_usd() == pytest.approx(0)

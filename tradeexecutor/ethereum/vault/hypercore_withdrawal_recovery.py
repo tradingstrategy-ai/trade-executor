@@ -18,13 +18,16 @@ from eth_defi.hyperliquid.api import fetch_user_vault_equity
 from eth_defi.hyperliquid.session import create_hyperliquid_session, HyperliquidSession
 
 from tradeexecutor.ethereum.vault import hypercore_transit_recovery as transit
-from tradeexecutor.ethereum.vault.hypercore_routing import HYPERLIQUID_INFO_PAGE_ROWS, RETAIN_RESERVE_ALLOCATION_ON_FAILURE_KEY, raw_to_usdc, vault_kept_requested_funds
+from tradeexecutor.ethereum.vault.hypercore_routing import RETAIN_RESERVE_ALLOCATION_ON_FAILURE_KEY, raw_to_usdc, vault_kept_requested_funds
 from tradeexecutor.ethereum.lagoon.vault import LagoonVaultSyncModel
 from tradeexecutor.state.store import StateStore
 from tradeexecutor.state.state import State
 from tradeexecutor.state.trade import HYPERCORE_STRANDED_USDC_KEY, TradeExecution, TradeStatus
 
 logger = logging.getLogger(__name__)
+
+#: Row cap of Hyperliquid time-range info responses; a full page means more rows follow.
+HYPERLIQUID_INFO_PAGE_ROWS = 500
 
 #: ``hypercore_failure_diagnosis`` prefixes written when phase 1 never reached perp.
 PHASE1_PERP_WAIT_DIAGNOSES = ("HyperCore phase1_perp_wait:", "HyperCore phase1_retry_perp_wait:")

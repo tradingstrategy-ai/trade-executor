@@ -2,7 +2,8 @@
 
 Implemented on branch `fix/hypercore-rejected-vault-deposit`, 30 November
 2026. Simplified before implementation: the automated recovery in the earlier
-draft is replaced by a runbook.
+draft is replaced by a repair helper and an operator runbook in the
+strategies repository.
 
 ## Incident
 
@@ -33,137 +34,140 @@ treats the post-phase-3 equity read as advisory. When
 `state.mark_trade_success()` anyway. This was deliberate: for trade #1765,
 market movement hid a credited deposit and an equity gate halted the basket.
 Equity cannot tell a credited deposit from a rejected one. The Hyperliquid
-ledger and explorer can.
+explorer can.
 
 ## Goals
 
 1. A deposit that HyperCore verifiably rejected is never booked as a fill.
 2. The rejection produces an ERROR with full context, so it alerts.
-3. An operator can repair it by hand from a runbook, including trade #1931.
+3. An operator can repair it by hand, including trade #1931.
 
 Not in scope: automated recovery commands, returning the USDC inside the
 trading cycle, finding Hyperliquid's reason, rewriting historical statistics,
 and any `web3-ethereum-defi` change.
 
-## Change 1: check execution evidence when equity does not confirm
+## Change 1: check the explorer when equity does not confirm
 
-Keep the 60 s equity wait as it is. Only when it does not confirm, make one
-ledger read and one explorer read, each with a 15 s timeout and no retries,
-both limited to entries after the phase-3 receipt's block time:
+Keep the 60 s equity wait as it is. Only when it does not confirm,
+`_fetch_rejected_vault_deposit()` makes one explorer read through the
+routing's existing Hyperliquid session: `userDetails` for the Safe, mainnet
+only. A `vaultTransfer` deposit entry by the Safe with this vault, the exact
+raw amount, a time from ten seconds before to two minutes after the phase-3
+receipt and a non-empty `error` is a rejection. The window and the Safe check
+follow the withdrawal evidence check in `hypercore_withdrawal_recovery.py`.
 
-- **Ledger**, `userNonFundingLedgerUpdates` for the Safe: a `vaultDeposit`
-  row with this vault and the exact amount.
-- **Explorer**, `userDetails` for the Safe: a `vaultTransfer` deposit entry
-  with this vault and the exact raw amount that carries a non-empty `error`.
+| Outcome | Result |
+| --- | --- |
+| Rejected | Trade failed, nothing booked, executor halts |
+| Anything else, including a failed read | Today's behaviour: booked, `UNVERIFIED` warning |
 
-| Outcome | Rule | Result |
-| --- | --- | --- |
-| Credited | Ledger row found | Success as today, at INFO, without the warning |
-| Rejected | Explorer error found and no ledger row | Trade failed, nothing booked, executor halts |
-| Unknown | Anything else, including failed reads | Today's behaviour: booked, `UNVERIFIED` warning |
+The explorer error is terminal evidence for that action, so no ledger read
+is needed. A deposit that was credited but whose credit is hidden by market
+movement (#1765) still logs the `UNVERIFIED` warning, as before.
 
-A missing ledger row alone is not proof of rejection; the explorer error is
-required. The unknown case keeps the #1765 behaviour, so an API outage does
-not halt trading. It can still book an unproven deposit, which the runbook
-below can repair afterwards.
-
-For **rejected**, reuse the existing phase-3 revert sequence unchanged:
+For a rejection, reuse the existing phase-3 revert sequence unchanged:
 `_mark_stranded_usdc(trade, deposit_raw, "hypercore_perp")`,
 `diagnose_hyperliquid_vault_redemption_failure()`, `report_failure()`,
 return. The reserve allocation stays retained, no quantity is added, and the
 existing guards stop the executor from restarting until an operator has
-reconciled it. Store the HyperCore execution hash and error in
-`trade.other_data["hypercore_deposit_rejection"]` for the runbook.
+reconciled it.
 
 ## Change 2: error log
 
-One `logger.error()`, also stored as a trade note, built from values the
-routing already holds. The first line is fixed so it can be grepped and
-alerted on; hashes are printed in full; an unread value prints as
-`not available`.
+No new alert format. The diagnosis for phase
+`deposit_perp_to_vault_rejected` receives the execution hash, HyperCore's
+error, the phase-3 transaction and the runbook path as its original error. It
+already logs at ERROR with the vault, equity, perp, spot and Safe balances,
+the HyperEVM transaction hashes and the trade's stranded-USDC record, adds a
+trade note and becomes the trade's revert reason, which `report_failure()`
+and the sequential halt print.
 
-```text
-REJECTED HyperCore vault deposit: trade #1931, position #574, vault Gucky_4coin_2dot5x (0x73f6553d3a6b570ab37957b32a75c7fc0ebff6e9)
-  Safe: 0xa8F8DEbb722c6174B814b432169BF569603F673F
-  Amount: 591.379335 USDC (raw 591379335)
-  HyperEVM phase 1 / 2 / 3 tx: <full hashes>, all receipts succeeded
-  HyperCore execution: <full hash> at 2026-11-29 04:14:09 UTC, error "Unexpected action error"
-  Ledger: no vaultDeposit for this vault and amount since the phase-3 receipt
-  Vault equity: 6.510064 before, 6.510064 after 26 polls in 60 s
-  Accounting: no fill booked; 591.379335 USDC retained as stranded in hypercore_perp
-  Next step: docs/hypercore-rejected-deposit-recovery.md
-```
+## Change 3: repair helper and runbook
 
-Vault-level detail comes from the existing diagnostic call that follows.
+`repair_rejected_hypercore_deposit(state, trade, note)` in
+`tradeexecutor/state/repair.py`, beside `repair_unmined_exchange_deposit()`,
+which is the same kind of helper: the caller holds the proof, and
+`repair_trade()` refuses the trade because its capital is at risk. It works
+for both shapes, a fill booked before detection (trade #1931) and a trade
+change 1 failed:
 
-## Change 3: runbook
+- refuses capped, activation-cost and bridge-funded deposits, and a halted
+  decision slot that still has unfinished trades;
+- makes the counter-trade with `_repair_trade_accounting()`, which credits
+  the planned reserve once;
+- zeroes the retained allocation and clears the capital-at-risk markers,
+  keeping `hypercore_stranded_usdc` as audit metadata;
+- unfreezes or closes the position;
+- consumes the pending decision slot when the trade belongs to it, as
+  `correct-accounts` does after its own deposit recovery, so the executor
+  restarts at the next slot without replaying executed siblings.
 
-[`docs/hypercore-rejected-deposit-recovery.md`](../hypercore-rejected-deposit-recovery.md).
-No new command; it works on the current v1479 image.
-
-1. Verify by hand: the explorer execution error, no ledger `vaultDeposit`,
-   and the USDC still in perp with no open perp positions. Stop if the perp
-   USDC has already been swept and booked.
-2. Stop the executor and back up the state.
-3. One `console` block for both shapes, a fill booked before detection
-   (trade #1931) and a trade change 1 failed. It calls the existing
-   `_repair_trade_accounting()`, which zeroes the fill and credits the planned
-   reserve once; zeroes a retained allocation; clears the HyperCore markers;
-   unfreezes or closes the position. It refuses capped, activation-cost and
-   bridge-funded deposits.
-4. `correct-accounts`, `check-accounts` and restart. The transit recovery
-   returns the perp USDC, and the generic reserve correction books only cash
-   that was unbooked for other reasons.
+The operator runbook is `docs/runbooks/hypercore-rejected-deposit-recovery.md`
+in the strategies repository: verify by hand, stop and back up, `repair` for
+the halted cycle's unsent trades, the helper in the `console`, then
+`correct-accounts`, `check-accounts` and restart. It needs an image with this
+change. If `correct-accounts` fails after the repair, the executor stays
+stopped; the backup is restored only if no sweep was broadcast.
 
 Implementation note: the earlier draft used `repair` for a failed trade.
-Measured on state from the real settlement path, `repair` cannot unfreeze
-the position while any trade of the halted cycle is unfinished, and the
-retained allocation needed zeroing anyway. One console block for both shapes
-replaced the two procedures.
+Measured on state from the real settlement path, `repair` defers the at-risk
+trade and cannot unfreeze its position, and the retained allocation needed
+zeroing anyway.
 
 ## Tests
 
 `tests/hyperliquid/test_hypercore_advisory_deposit.py`, protocol boundaries
 mocked, accounting, sequential execution and JSON persistence real:
 
-- The six existing advisory observations, with the evidence reads failing,
-  pass unchanged apart from the evidence text in the warning.
-- `ledger_confirmed`, `rejected` and `missing_row_without_explorer_error`.
-  The rejected case checks the halt, the alert contents, the retained
-  allocation, the markers and the reloaded state.
-- The runbook's console block, read from the document and executed with the
-  console's bindings, on #1931's booked opening, on a detected rejected
-  top-up, and refusing a capped deposit without changing state.
+- The six existing advisory observations pass unchanged; the mocked
+  explorer lists no rejection.
+- A rejected top-up followed by a buy in another vault: no fill, retained
+  allocation, markers, halt, revert reason and a refused restart after a
+  save; then `repair_tx_not_generated()` and the helper return the
+  allocation, unfreeze the position and let the slot scheduler move on.
+- The helper on #1931's booked opening, and refusing a capped deposit
+  without changing state.
 
 The `correct-accounts` half of the runbook is existing behaviour and is
 confirmed for #1931 by its dry run on production, not by a new test.
 
 ## Documentation and release
 
-- The runbook, linked from `.claude/docs/hypercore-vault.md` and
-  `docs/hyper-ai-withdrawal-recovery.md`. The vault guide's deposit diagram,
-  policy paragraph and failure table now describe the evidence check.
+- `.claude/docs/hypercore-vault.md`: the deposit diagram, policy paragraph,
+  known limits and failure table.
 - `CHANGELOG.md` entry.
-- After release, a `strategies` PR adds the incident and the runbook link to
-  `docs/deployment-and-manual-operations.md`.
+- The runbook and its link from `docs/deployment-and-manual-operations.md`
+  are in the strategies repository.
 
 ## Known limits
 
-- The console step has no built-in checks beyond its asserts; its safety
-  rests on the hand verification.
-- `correct-accounts` after a mid-basket halt has not been rehearsed: sibling
-  trades and the pending decision slot follow the existing `repair` and
-  restart handling.
+- The helper checks the trade's shape only; whether HyperCore rejected the
+  deposit rests on the hand verification.
+- `correct-accounts` after a mid-basket halt has not been rehearsed on
+  production state.
 - If the explorer is unavailable, a rejection is classified as unknown and
-  booked, as before, and the runbook repairs it afterwards.
+  booked, as before, and the repair reverses it afterwards. Equity movement
+  that meets the confirmation threshold, or an equity read error within a
+  few seconds of the receipt, has the same result.
+- The explorer read uses the routing's `HyperliquidSession`, whose adapter
+  retries can extend it beyond 15 seconds during an outage.
 - Detection reads mainnet only; on testnet the outcome is always unknown.
 
 ## Review record
+
+The implementation was simplified after review: a ledger read, an evidence
+dataclass, a separate alert format and its trade metadata duplicated the
+existing failure diagnosis and were removed.
 
 A Codex `gpt-6.2-sol` review of the earlier, larger draft (CLI 0.172.0,
 read-only, 30 November 2026) produced three rules carried into this version:
 rejection needs an explorer execution error, not just a missing ledger row;
 cash must be booked from the real Safe balance so it cannot be credited
 twice; and a halt is only safe on terminal evidence, because a late fill
-after a halt has no recovery path. This simplified version has not been
-reviewed again.
+after a halt has no recovery path.
+
+A second `gpt-6.2-sol` review of the simplified pull request, for conformance
+with the framework, led to the Safe and time-window checks on the explorer
+entry, the repair helper replacing the console block that imported a private
+function, the halted-slot consumption, the failure guidance in the runbook,
+`pytest.approx()` for money values, and the documented limits above.

@@ -42,9 +42,6 @@ def _make_routing(simulate=True):
     routing.reserve_token_address = "0xusdc"
     routing._session = MagicMock()
     routing.allowed_intermediary_pairs = {}
-    # Unconfirmed deposits read the public ledger and explorer. Fail those
-    # reads so tests stay offline and keep the advisory booking they assert.
-    routing._post_hyperliquid_json = MagicMock(side_effect=ConnectionError("Hyperliquid reads are offline in tests"))
     return routing
 
 
