@@ -5,6 +5,7 @@ in the strategy's trading universe using LI.FI cross-chain bridging.
 """
 
 import logging
+from collections.abc import Iterable
 from decimal import Decimal
 from pathlib import Path
 from typing import Optional
@@ -31,6 +32,7 @@ from .shared_options import unit_testing
 from . import shared_options
 from ..bootstrap import prepare_executor_id, prepare_cache, create_web3_config, create_client, configure_default_chain
 from ..log import setup_logging
+from ...state.identifier import normalise_custody_chain_id
 from ...strategy.approval import UncheckedApprovalModel
 from ...strategy.bootstrap import make_factory_from_strategy_mod
 from ...strategy.description import StrategyExecutionDescription
@@ -45,6 +47,22 @@ from eth_defi.compat import native_datetime_utc_now
 
 
 logger = logging.getLogger(__name__)
+
+
+def _resolve_gas_chains(reserve_chain_id: int, universe_chains: Iterable[ChainId]) -> tuple[int, list[int]]:
+    """Resolve native gas chains from the reserve and universe custody chains.
+
+    Lighter and HyperCore dataset chains may appear alongside their custody
+    chains. LI.FI quotes use each physical chain ID once.
+
+    :param reserve_chain_id: Reserve asset chain ID.
+    :param universe_chains: Chain IDs in the strategy data universe.
+    :return: Source chain ID and sorted destination chain IDs.
+    """
+    source_chain_id = normalise_custody_chain_id(reserve_chain_id)
+    target_chain_ids = {normalise_custody_chain_id(chain.value) for chain in universe_chains}
+    target_chain_ids.discard(source_chain_id)
+    return source_chain_id, sorted(target_chain_ids)
 
 
 def assert_source_chain_has_balance(
@@ -120,7 +138,7 @@ def distribute_gas_funds(
     from the source chain to any target chain running low via LI.FI.
 
     The source chain is automatically detected from the reserve asset's chain.
-    Target chains are all other chains in the universe.
+    Target chains are the other custody chains represented in the universe.
     """
 
     global logger
@@ -193,17 +211,11 @@ def distribute_gas_funds(
         execution_model=None,
     )
 
-    # Determine source chain from reserve asset
-    reserve_asset = universe.get_reserve_asset()
-    source_chain_id = reserve_asset.chain_id
+    source_chain_id, target_chain_ids = _resolve_gas_chains(
+        universe.get_reserve_asset().chain_id,
+        universe.data_universe.chains,
+    )
     source_chain_name = get_chain_name(source_chain_id)
-
-    # Determine target chains (all universe chains except source)
-    universe_chains = universe.data_universe.chains
-    target_chain_ids = [
-        c.value for c in universe_chains
-        if c.value != source_chain_id
-    ]
 
     if not target_chain_ids:
         print(f"Only one chain in universe ({source_chain_name}). Nothing to distribute.")

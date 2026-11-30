@@ -1,12 +1,13 @@
-"""Test source chain balance checks for distribute-gas-funds."""
+"""Test custody-chain selection and source balance checks for distribute-gas-funds."""
 
 from unittest import mock
 
 import pytest
 
 from eth_defi.hotwallet import HotWallet
+from tradingstrategy.chain import ChainId
 
-from tradeexecutor.cli.commands.distribute_gas_funds import assert_source_chain_has_balance
+from tradeexecutor.cli.commands.distribute_gas_funds import _resolve_gas_chains, assert_source_chain_has_balance
 
 
 def test_assert_source_chain_has_balance_fails_with_strategy_parameter_id() -> None:
@@ -38,3 +39,17 @@ def test_assert_source_chain_has_balance_fails_with_strategy_parameter_id() -> N
     assert "chain_id=1" in message
     assert wallet.address in message
     source_web3.eth.get_balance.assert_called_once_with(wallet.address)
+
+
+
+def test_resolve_gas_chains_uses_custody_chains() -> None:
+    """Send LI.FI one physical chain per native balance.
+
+    1. Use a synthetic reserve chain and include a mix of synthetic and EVM chains.
+    2. Check the source and destinations are deduplicated physical chains.
+    """
+    # 1. Use a synthetic reserve chain and include a mix of synthetic and EVM chains.
+    chains = {ChainId.hypercore, ChainId.hyperliquid, ChainId.lighter, ChainId.ethereum, ChainId.base}
+
+    # 2. Check the source and destinations are deduplicated physical chains.
+    assert _resolve_gas_chains(ChainId.hypercore.value, chains) == (999, [1, 8453])
