@@ -1,15 +1,19 @@
 """Test vault metadata translation into trade-executor pair identifiers."""
 
+from decimal import Decimal
+
+import numpy as np
+import pytest
 from tradingstrategy.chain import ChainId
 from tradingstrategy.exchange import ExchangeType
 from tradingstrategy.pair import DEXPair
 from tradingstrategy.vault import VaultMetadata
 
-from tradeexecutor.strategy.dex_data_translation import translate_trading_pair
+from tradeexecutor.strategy.dex_data_translation import translate_token, translate_trading_pair
 
 
-def _make_vault_dex_pair(metadata: VaultMetadata) -> DEXPair:
-    """Build a vault DEX pair with attached metadata."""
+def _make_vault_dex_pair(metadata: VaultMetadata | None = None) -> DEXPair:
+    """Build a vault DEX pair for translation."""
     return DEXPair(
         pair_id=1,
         chain_id=ChainId.ethereum,
@@ -81,3 +85,49 @@ def test_translate_trading_pair_preserves_vault_lockup_days() -> None:
 
     # 3. The translated pair exposes the lockup days to trade-ui.
     assert pair.other_data["vault_lockup_days"] == 30.0
+
+
+def test_translate_trading_pair_preserves_integral_decimal_counts() -> None:
+    """Translate integral floats without changing the raw token units.
+
+    1. Build a vault pair with decimal counts represented by floats.
+    2. Translate the pair and verify both tokens retain their raw units.
+    3. Translate its quote token as a reserve asset and verify the same units.
+    """
+
+    # 1. Build a vault pair with decimal counts represented by floats.
+    dex_pair = _make_vault_dex_pair()
+    dex_pair.token0_decimals = np.float32(18.0)
+    dex_pair.token1_decimals = 6.0
+
+    # 2. Translate the pair and verify both tokens retain their raw units.
+    pair = translate_trading_pair(dex_pair)
+    assert type(pair.base.decimals) is int
+    assert pair.base.decimals == 18
+    assert pair.base.convert_to_raw_amount(Decimal(1)) == 10**18
+    assert type(pair.quote.decimals) is int
+    assert pair.quote.decimals == 6
+    assert pair.quote.convert_to_raw_amount(Decimal(1)) == 1_000_000
+
+    # 3. Translate its quote token as a reserve asset and verify the same units.
+    quote_token = dex_pair.get_quote_token()
+    assert type(quote_token.decimals) is float
+    reserve = translate_token(quote_token)
+    assert type(reserve.decimals) is int
+    assert reserve.convert_to_raw_amount(Decimal(1)) == 1_000_000
+
+
+def test_translate_trading_pair_rejects_fractional_decimals() -> None:
+    """Reject fractional decimal counts that would corrupt raw token amounts.
+
+    1. Build a vault pair with a fractional quote token decimal count.
+    2. Verify translation rejects the data.
+    """
+
+    # 1. Build a vault pair with a fractional quote token decimal count.
+    dex_pair = _make_vault_dex_pair()
+    dex_pair.token1_decimals = 6.5
+
+    # 2. Verify translation rejects the data.
+    with pytest.raises(AssertionError, match="Bad decimals"):
+        translate_trading_pair(dex_pair)
