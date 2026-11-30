@@ -6,6 +6,9 @@ must be at least $5.` despite being a withdrawal. Both HyperEVM receipts
 succeeded. Approximately $19.84 remained in the vault. The intended $1.50
 remainder may explain the rejection; the protocol boundary is not verified.
 
+A rejected final vault transfer on the **deposit** side has its own runbook:
+[rejected HyperCore vault deposit recovery](hypercore-rejected-deposit-recovery.md).
+
 ## Prevention and limits
 
 Optional same-cycle second withdrawals are disabled pending protocol validation.

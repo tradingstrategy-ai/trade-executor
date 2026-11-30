@@ -260,9 +260,17 @@ sequenceDiagram
     R->>HC: wait_for_vault_deposit_confirmation (equity rose?)
     alt confirmed
         R->>EX: mark_trade_success (executed = net deposited)
-    else timeout / unavailable observation
-        Note over R,EX: UNVERIFIED warning persisted in trade notes
-        R->>EX: mark_trade_success (executed = submitted principal)
+    else not confirmed within 60 s
+        R->>HC: ledger vaultDeposit row? explorer execution error?
+        alt ledger row
+            R->>EX: mark_trade_success (executed = submitted principal)
+        else explorer error and no ledger row
+            Note over R,EX: REJECTED error, USDC stranded in perp
+            R->>EX: report_failure (no fill, allocation retained, halt)
+        else evidence unavailable
+            Note over R,EX: UNVERIFIED warning persisted in trade notes
+            R->>EX: mark_trade_success (executed = submitted principal)
+        end
     end
 ```
 
@@ -319,10 +327,28 @@ is no requirement to spend the full minute. On
 unverified acceptance it skips optional HYPE/USD price telemetry so another
 Info retry window cannot postpone accounting; gas units are still recorded.
 
-This policy also accepts the possibility of a silent final vault-transfer
-rejection. In that case the submitted fill can differ from actual holdings.
-Normal valuation and account checks retain their existing behaviour; the
-warning is an audit record of the accepted assumption, not proof of execution.
+When equity does not confirm, the router asks HyperCore what happened to the
+action instead of accepting it blindly. One ledger read and one explorer read,
+each with a 15-second timeout and no retries, cover the window from ten
+seconds before the phase-3 receipt:
+
+- A `vaultDeposit` ledger row for the vault and exact amount books the fill
+  without a warning and stores the row hash.
+- An explorer `vaultTransfer` deposit with the same vault and raw amount that
+  carries an `error`, with no ledger row, is a **rejection**. A missing ledger
+  row alone is not enough, because a read can be incomplete.
+- Anything else, including a failed read, keeps the advisory booking above,
+  with the evidence appended to the `UNVERIFIED` warning.
+
+**Production incident (Hyper-AI trade #1931, Gucky_4coin_2dot5x vault,
+2026-11-29).** HyperCore rejected a 591.379335 USDC `vaultTransfer` with
+`Unexpected action error` after its receipt succeeded. The advisory policy
+booked it as a fill; valued against 6.5 USDC of old dust in the vault, the
+position showed −98.9%, and the USDC sat unbooked in perp. A rejection is now
+failed like a reverted phase-3 receipt: no fill, the allocation retained as
+`hypercore_perp` stranded USDC, `hypercore_deposit_rejection` evidence on the
+trade, one `REJECTED HyperCore vault deposit` error and a sequential halt.
+Recovery is manual: [rejected deposit recovery](../../docs/hypercore-rejected-deposit-recovery.md).
 
 ### Deposit failures, recovery and crashes
 
@@ -337,7 +363,9 @@ deposit action automatically.
 | Escrow wait times out | `hypercore_evm_escrow_or_spot` | Inspect before acting. |
 | Spot→perp broadcast/poll is indeterminate | `hypercore_spot_or_perp` | Do not send a vault transfer. |
 | Perp→vault broadcast/receipt is indeterminate | `hypercore_perp_or_vault` | Recheck both perp and vault equity before repeating anything. |
-| Final equity check fails after a successful vault-transfer receipt | Successful trade with `UNVERIFIED` note | Submitted amount is accepted; no automatic repeat transfer. |
+| Final equity check fails, ledger has the deposit | Successful trade | None. |
+| Final equity check fails, explorer shows the execution error | `hypercore_perp`, trade failed with `hypercore_deposit_rejection` | Follow [rejected deposit recovery](../../docs/hypercore-rejected-deposit-recovery.md). |
+| Final equity check fails, evidence unavailable | Successful trade with `UNVERIFIED` note | Submitted amount is accepted; no automatic repeat transfer. If equity never rises, verify and use the same runbook. |
 | Receipt definitely reverts | Previous account (spot or perp) | The attempted action did not move funds. |
 
 `hypercore_deposit_capital_at_risk` is written during phase-1 preparation, and
@@ -906,7 +934,9 @@ also calls it — use a monotonic counter (`_monotonic_time()`), not a finite
 
 For final deposit observations, mock `time.monotonic` rather than `time.time`:
 the deadline must survive wall-clock adjustments. The real accounting and
-sequential-continuation regression is in `test_hypercore_advisory_deposit.py`.
+sequential-continuation regression is in `test_hypercore_advisory_deposit.py`,
+which also covers the ledger and explorer classification and executes the
+console step of the rejected deposit runbook verbatim.
 The dependency's `test_deposit_confirmation_deadline.py` separately exercises
 real stalled and trickling HTTP responses; mocked clocks do not prove a socket
 operation is bounded.
