@@ -71,7 +71,7 @@ def test_hyperliquid_cleanup_recovers_stranded_safe_balances(
     captured_evm_usdc_amounts: list[int] = []
 
     reserve_token = MagicMock()
-    reserve_token.fetch_balance_of.side_effect = lambda address: live_balances[
+    reserve_token.fetch_balance_of.side_effect = lambda address, block_identifier="latest": live_balances[
         "evm_usdc"
     ]
     reserve_token.convert_to_raw.side_effect = lambda amount: int(
@@ -251,6 +251,9 @@ def test_hyperliquid_cleanup_recovers_stranded_safe_balances(
     )
     monkeypatch.setattr(
         hyperliquid_cleanup, "get_almost_latest_block_number", lambda web3: 123456
+    )
+    monkeypatch.setattr(
+        hypercore_transit_recovery, "get_almost_latest_block_number", lambda web3: 123456
     )
 
     # Step 2: Run the clean-up flow end to end with mocked live balances.
@@ -467,7 +470,9 @@ def test_wait_for_spot_free_balance_accepts_threshold_instead_of_exact_match(
     assert result == Decimal("11.497")
 
 
-def test_wait_for_evm_usdc_balance_accepts_threshold_instead_of_exact_match():
+def test_wait_for_evm_usdc_balance_accepts_threshold_instead_of_exact_match(
+    monkeypatch: pytest.MonkeyPatch,
+):
     """Cleanup EVM wait should accept threshold arrival instead of exact final balance.
 
     1. Mock a token balance slightly above the threshold implied by the expected bridged increase.
@@ -478,6 +483,7 @@ def test_wait_for_evm_usdc_balance_accepts_threshold_instead_of_exact_match():
 
     # Step 1: Mock a token balance slightly above the threshold implied by the expected bridged increase.
     token.fetch_balance_of.return_value = Decimal("108.992")
+    monkeypatch.setattr(hypercore_transit_recovery, "get_almost_latest_block_number", lambda web3: 123456)
 
     # Step 2: Wait for the cleanup helper to confirm the EVM USDC balance increase.
     result = hyperliquid_cleanup._wait_for_evm_usdc_balance(

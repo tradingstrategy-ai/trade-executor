@@ -1,3 +1,4 @@
+- Make `correct-accounts` and the Hyperliquid cleanup see USDC swept from HyperCore: the HyperEVM balance wait now reads at the same lagged block as the account scan that follows it (2026-11-30).
 - Fail a HyperCore vault deposit that HyperCore rejected after a successful receipt, found from the Hyperliquid explorer's execution error when vault equity does not confirm, and add `repair_rejected_hypercore_deposit()` for the manual repair (2026-11-30).
 - Support T3tris async deposits and redemptions through the shared vault lifecycle. Restore loading of settlement estimates and deposit events for all already-supported families, so historical backtest timing can change when published data is available (2026-11-16).
 - Add fee-capped public Morpho V2 liquidity recovery for reviewed Api3 and Purinta exits, with persisted tickets, exact penalty-share accounting and adapter-owned preflight evidence (2026-11-15).
