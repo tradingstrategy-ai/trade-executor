@@ -25,6 +25,7 @@ import logging
 from copy import deepcopy
 from decimal import Decimal
 
+from eth_defi.abi import ZERO_ADDRESS_STR
 from eth_defi.cctp.constants import TESTNET_CHAIN_IDS
 from eth_defi.cctp.whitelist import CCTPDeployment
 from eth_defi.erc_4626.vault import ERC4626Vault
@@ -155,13 +156,16 @@ def _collect_chain_token_addresses(universe: TradingStrategyUniverse, all_chain_
         # example GMX/Lighter account identities), not ERC-20 contracts that
         # the Lagoon guard can approve.  Their quote asset is still a real
         # reserve token and is included below.
-        # Lighter pool shares are synthetic API holdings; only the quote,
-        # Ethereum native USDC re-homed to chain 9998, is a real token.
-        assets = (pair.quote,) if pair.is_exchange_account() or pair.is_lighter_pool() else (pair.base, pair.quote)
+        is_lighter_pool = pair.is_lighter_pool()
+        assets = (pair.quote,) if pair.is_exchange_account() or is_lighter_pool else (pair.base, pair.quote)
         for asset in assets:
             chain_id = normalise_deployment_chain_id(asset.chain_id)
             if chain_id is not None:
-                chain_token_addresses.setdefault(chain_id, set()).add(Web3.to_checksum_address(asset.address))
+                address = asset.address
+                # Lighter dataset pools can use a placeholder for their Ethereum USDC quote.
+                if is_lighter_pool and chain_id == ChainId.ethereum.value and address == ZERO_ADDRESS_STR:
+                    address = LighterDeployment.create_ethereum().usdc
+                chain_token_addresses.setdefault(chain_id, set()).add(Web3.to_checksum_address(address))
     return chain_token_addresses
 
 

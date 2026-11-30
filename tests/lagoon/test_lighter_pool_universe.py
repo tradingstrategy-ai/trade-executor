@@ -3,6 +3,7 @@
 import datetime
 import json
 from contextlib import ExitStack
+from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 from unittest import mock
@@ -10,6 +11,7 @@ from unittest.mock import MagicMock
 
 import click
 import pytest
+from eth_defi.abi import ZERO_ADDRESS_STR
 from eth_defi.lighter.constants import LIGHTER_USDC_ETHEREUM
 from eth_defi.token import USDC_NATIVE_TOKEN
 from eth_defi.vault.deposit_redeem import VaultRequestInvariantViolation
@@ -105,6 +107,22 @@ def test_lighter_pool_routes_and_deploys_on_ethereum_satellite(universe: Trading
     # 5. Parse the pool identity used by perform-test-trade.
     chain, address = parse_pair_data(f"(lighter, lighter-pool-{PMALT})")
     assert (chain.value, address) == (9998, f"lighter-pool-{PMALT}")
+
+
+def test_lighter_pool_placeholder_quote_whitelists_usdc() -> None:
+    """A dataset placeholder must produce a real ERC-20 in the Ethereum guard.
+
+    1. Make a Lighter pool whose only Ethereum asset is a placeholder quote.
+    2. Verify deployment permissions contain exactly native Ethereum USDC.
+    """
+    # 1. Make a Lighter pool whose only Ethereum asset is a placeholder quote.
+    pool = create_lighter_pool_pair(PMALT, internal_id=1, internal_exchange_id=1)
+    pool = replace(pool, quote=replace(pool.quote, address=ZERO_ADDRESS_STR))
+    universe = MagicMock(spec=TradingStrategyUniverse)
+    universe.iterate_pairs.return_value = iter([pool])
+
+    # 2. Verify deployment permissions contain exactly native Ethereum USDC.
+    assert _collect_chain_token_addresses(universe, {1}, any_asset=False) == {1: {Web3.to_checksum_address(USDC_NATIVE_TOKEN[1])}}
 
 
 def test_lighter_pool_full_closed_or_malformed_is_refused() -> None:
