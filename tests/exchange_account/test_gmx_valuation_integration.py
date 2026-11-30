@@ -210,7 +210,10 @@ def test_gmx_valuation_pipeline_eth_short(web3: Web3, usdc_asset: AssetIdentifie
     )
     # Position value should be substantial for the ETH-collateralised short.
     assert reference.positions > Decimal("2_000_000")
-    assert reference.reserves > Decimal(1)
+    # The account's ETH balance is fixed at the fork block, but its USD value
+    # uses a live oracle price and can fall below one dollar.
+    assert web3.eth.get_balance(ACCOUNT_ETH_SHORT, block_identifier=FORK_BLOCK) > 0
+    assert reference.reserves > Decimal(0)
 
     # 2. Create the exchange-account state and pricing model.
     state = State()
