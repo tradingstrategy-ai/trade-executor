@@ -35,6 +35,7 @@ from tradeexecutor.ethereum.tx import TransactionBuilder
 from tradeexecutor.ethereum.swap import report_failure
 from tradeexecutor.state.state import State
 from tradeexecutor.state.portfolio import NotEnoughMoney
+from tradeexecutor.state.repair import RepairAborted
 from tradeexecutor.state.trade import TradeExecution, TradeStatus, has_unresolved_hypercore_accounting
 from tradeexecutor.state.blockhain_transaction import BlockchainTransaction
 from tradeexecutor.state.freeze import freeze_position_on_failed_trade
@@ -866,12 +867,28 @@ class EthereumExecution(ExecutionModel):
 
             if trade.is_failed():
                 remaining_trade_ids = [remaining.trade_id for remaining in trades[idx:]]
-                raise ExecutionHaltableIssue(
+                halt = ExecutionHaltableIssue(
                     "Sequential trade execution stopped after trade failure. "
                     f"Failed trade_id={trade.trade_id}, route={trade.route or '-'}, "
                     f"pair={trade.pair.get_ticker()}, revert_reason={trade.get_revert_reason()}, "
                     f"remaining_trade_ids={remaining_trade_ids}"
                 )
+                # After Hyper-AI trade #1936, three planned trades were still unsent. The
+                # protocol router can prove where the failed trade's cash went.
+                # Only its saved accounting repair makes it safe to continue
+                # this batch with the portfolio's updated spendable balance.
+                try:
+                    routing_model.recover_failed_trade(state, trade)
+                except Exception as recovery_error:
+                    # Our custody checks have operator-facing messages. Provider
+                    # errors can contain authenticated URLs or signed payloads.
+                    detail = str(recovery_error) if isinstance(recovery_error, RepairAborted) else type(recovery_error).__name__
+                    logger.error("Automatic recovery of failed trade #%s stopped: %s", trade.trade_id, detail)
+                    raise ExecutionHaltableIssue(f"{halt}. Automatic recovery stopped: {detail}") from None
+                else:
+                    if trade.is_repaired():
+                        continue
+                raise halt
 
             if trade.pair.is_lighter_pool() and trade.is_vault_settlement_in_flight():
                 # One operation owns the dedicated account until it settles.
