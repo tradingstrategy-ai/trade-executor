@@ -1322,7 +1322,7 @@ def lagoon_deploy_vault(
     uniswap_v2: bool = Option(False, envvar="UNISWAP_V2", help="Whitelist Uniswap v2"),
     uniswap_v3: bool = Option(False, envvar="UNISWAP_V3", help="Whitelist Uniswap v3"),
     cowswap: bool = Option(False, envvar="COWSWAP", help="Whitelist CoW Swap"),
-    group_generic_vaults: bool = Option(False, "--group-generic-vaults", help="Register generic ERC-4626 vaults using the fixed v7 guard policy"),
+    group_generic_vaults: bool = Option(False, "--group-generic-vaults", help="Register generic ERC-4626 vaults using the fixed v7 guard policy. Chains with no external vaults omit ERC4626Lib and need a new guard to add vaults later."),
     erc_4626_vaults: str | None = Option(None, envvar="ERC_4626_VAULTS", help="Whitelist ERC-4626 vaults, a comma separated list of addresses"),
     verbose: bool = Option(False, envvar="VERBOSE", help="Extra verbosity with deploy commands"),
     performance_fee: int = Option(DEFAULT_PERFORMANCE_RATE, envvar="PERFORMANCE_FEE", help="Performance fee in BPS"),
