@@ -645,7 +645,9 @@ def repair_rejected_hypercore_deposit(
     trade.add_note(note)
 
     if position.position_id in portfolio.frozen_positions:
-        unfreeze_position(portfolio, position, allow_unfunded_plans=not consume_slot)
+        # Preflight already ruled out active siblings for a stopped cycle.
+        # Expired plans have never held funds in either recovery mode.
+        unfreeze_position(portfolio, position, allow_unfunded_plans=True)
     if (
         position.position_id in portfolio.open_positions and position.get_quantity() == 0
         and (consume_slot or not any(_is_unfunded_planned_trade(t) for t in position.trades.values()))
@@ -967,8 +969,7 @@ def unfreeze_position(
     # Double check trade status look good and we have no longer failed trades
     trades = list(position.trades.values())
     assert all(
-        t.is_success() or t.get_status() == TradeStatus.expired
-        or (allow_unfunded_plans and _is_unfunded_planned_trade(t))
+        t.is_success() or (allow_unfunded_plans and (t.get_status() == TradeStatus.expired or _is_unfunded_planned_trade(t)))
         for t in trades
     ), (
         f"Position has unsettled trades: {trades}"

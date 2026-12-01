@@ -146,7 +146,10 @@ def plan_hypercore_transit_recovery_actions(
     original spot balance also exceeds ``leave_dust``, it is planned as a
     separate later spot-to-EVM action.
 
-    This behaviour exists for HyperAI trade #1486 (Citadel, 2026-07-30;
+    For a rejected deposit, the caller supplies its verified USDC principal.
+    Both legs are limited to that amount and the fee margin comes from it.
+
+    The default sweep exists for HyperAI trade #1486 (Citadel, 2026-07-30;
     PR #1593). Its state snapshot predated the failed CoreWriter request, but
     the live account showed 48.884068 USDC newly present in perp. The default
     plan therefore uses authoritative live balances, not an incident marker or
@@ -445,7 +448,7 @@ def execute_hypercore_transit_recovery_actions(
                 session=session,
                 reserve_token=reserve_token,
                 amount=action.amount,
-                **({"broadcast": broadcast} if broadcast is not None else {}),
+                broadcast=broadcast,
             )
         elif action.action_kind == "spot_to_evm":
             tx_hash = execute_spot_to_evm(
@@ -455,7 +458,7 @@ def execute_hypercore_transit_recovery_actions(
                 session=session,
                 reserve_token=reserve_token,
                 amount=action.amount,
-                **({"broadcast": broadcast} if broadcast is not None else {}),
+                broadcast=broadcast,
             )
         else:
             raise NotImplementedError(

@@ -308,9 +308,9 @@ deposit could not absorb movement on the much larger holding. Live settlement
 now waits at most 60 seconds for the final equity observation, including the
 complete HTTP response. This budget starts after the phase-3 receipt succeeds;
 it does not bound the earlier bridge, internal transfer or receipt waits.
-A timeout, missing result or API error produces one
-`UNVERIFIED HyperCore deposit` warning and an equivalent persisted trade note;
-settlement continues with the submitted amount. It does not resend funds or
+If the first equity observation is inconclusive and no rejected Core execution is
+observable, the executor logs `UNVERIFIED HyperCore deposit`, saves the warning
+on the trade and books the submitted amount. It does not resend funds or
 freeze the position merely because equity did not grow. Earlier phase failures
 still stop execution.
 
@@ -338,7 +338,8 @@ retained.
 A confirmed `Unexpected action error` can retry the perp-to-vault step
 three times after verifying the original spot-to-perp credit, available perp
 balance and vault admission. Each attempt checkpoints the signed transaction
-and logs the EVM and Core identifiers and RPC. A fourth confirmed rejection
+and logs the EVM and Core identifiers and the active read RPC. The signed
+transaction can be broadcast through several nodes. A fourth confirmed rejection
 follows the existing sequential failure and freeze path. For eligible
 reserve-funded buys, that path then returns only the trade's principal
 through the existing transit recovery, verifies the Safe receipt and records
@@ -360,16 +361,17 @@ in the strategies repository.
 The three CoreWriter actions are not atomic at the HyperCore boundary. A
 successful EVM receipt proves only EVM inclusion: HyperCore can apply the
 spot→perp action while silently not applying the following perp→vault action.
-The router records a conservative location and stops; it never retries a
-deposit action automatically.
+The router records the possible location of the USDC when settlement is uncertain.
+Only a confirmed final-step rejection with verified funding can trigger a retry.
 
 | Failure | Recorded location | Operator rule |
 |---|---|---|
 | Escrow wait times out | `hypercore_evm_escrow_or_spot` | Inspect before acting. |
 | Spot→perp broadcast/poll is indeterminate | `hypercore_spot_or_perp` | Do not send a vault transfer. |
 | Perp→vault broadcast/receipt is indeterminate | `hypercore_perp_or_vault` | Recheck both perp and vault equity before repeating anything. |
-| Final equity check fails, explorer shows the execution error | `hypercore_perp`, trade failed | Verify, then `repair_rejected_hypercore_deposit()` and `correct-accounts`. |
-| Final equity check fails, no execution error found | Successful trade with `UNVERIFIED` note | Submitted amount is accepted; no automatic repeat transfer. If equity never rises, verify and use the same repair. |
+| Explorer confirms a rejection | `hypercore_perp` until return | Check the attempts and the repair on the trade. Follow the runbook if automatic return could not complete. |
+| First equity check fails and no rejected explorer execution is observable | Successful trade with `UNVERIFIED` note | If equity never rises, verify custody and follow the manual procedure. |
+| Retry has no attributable outcome | `hypercore_perp_or_vault`, trade failed | Reconcile the submission before another transfer or reserve credit. |
 | Receipt definitely reverts | Previous account (spot or perp) | The attempted action did not move funds. |
 
 `hypercore_deposit_capital_at_risk` is written during phase-1 preparation, and

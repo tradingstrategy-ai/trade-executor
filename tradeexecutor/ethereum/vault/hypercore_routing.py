@@ -12,9 +12,9 @@ Hypercore vault deposits/withdrawals use a multi-phase flow:
 4. Phase 3: ``vaultTransfer`` — deposit the verified perp USDC into the vault
 
 After the phase-3 EVM receipt succeeds, observe vault equity for at most
-60 seconds. Equity includes trading PnL, so an unavailable observation is
-accepted with a warning and the submitted principal is booked. A successful
-EVM receipt alone does not prove that HyperCore credited the vault.
+60 seconds. On the first attempt, an inconclusive equity observation triggers
+a check for a HyperCore rejection. A retry needs a matching vault deposit in
+the Core ledger before the executor can book the principal.
 
 If the Safe is already activated, step 0 is skipped.
 
@@ -132,6 +132,7 @@ from tradeexecutor.state.blockhain_transaction import (
     JSONAssetDelta,
 )
 from tradeexecutor.state.pickle_over_json import encode_pickle_over_json
+from tradeexecutor.state.repair import RepairAborted, preflight_rejected_hypercore_deposit_repair, repair_rejected_hypercore_deposit
 from tradeexecutor.state.state import State
 from tradeexecutor.state.trade import (
     HYPERCORE_ACCOUNTING_RECONCILIATION_REQUIRED_KEY,
@@ -679,7 +680,7 @@ class HypercoreVaultRouting(RoutingModel):
         simulate mode avoid the API read. The executor skips this check
         when rebroadcasting an already-started trade.
 
-        :param trade: Still-planned HyperCore vault trade.
+        :param trade: Planned trade, or a funded deposit being checked before a retry.
         :return: No-trade reason for a blocked or unknown trade, else ``None``.
         """
         if trade.is_buy():
@@ -1999,7 +2000,13 @@ class HypercoreVaultRouting(RoutingModel):
         receipt: dict,
         previous_execution: dict | None,
     ) -> dict | None:
-        """Match a CoreWriter receipt to a distinct HyperCore queue/execution pair."""
+        """Match the signed vault action to the Safe's queue and execution.
+
+        Trade #1931 received an EVM receipt before HyperCore rejected it.
+        Use the raw USDC amount, receipt block time and previous execution to
+        distinguish subsequent submissions of the same action. Ambiguous
+        rejection evidence cannot authorise another submission.
+        """
         if self.is_testnet:
             return None
 
@@ -2034,7 +2041,10 @@ class HypercoreVaultRouting(RoutingModel):
             ),
             key=lambda tx: (tx["block"], tx["time"]),
         )
-        if not window:
+        # On the first submission an unconfirmed equity read is advisory.
+        # Only candidate rejections need attribution. After resubmission
+        # even acceptance needs its own execution and matching ledger credit.
+        if not window or (previous_execution is None and not any(tx.get("error") for tx in window)):
             return None
         if len(window) != 2:
             raise ValueError("HyperCore deposit queue or execution is ambiguous")
@@ -2057,7 +2067,11 @@ class HypercoreVaultRouting(RoutingModel):
         return executed
 
     def _deposit_retry_funding(self, since: datetime.datetime, principal: Decimal, perp_baseline: Decimal) -> bool:
-        """Prove the deposit's funding still sits in the Safe's perp account."""
+        """Require one matching funding transfer and the corresponding perp balance.
+
+        Other ledger activity since the phase-2 receipt prevents attributing
+        the available USDC to this trade.
+        """
         ledger = transit.fetch_hypercore_ledger_since(self.safe_address, since)
         if ledger is None:
             return False
@@ -2077,24 +2091,30 @@ class HypercoreVaultRouting(RoutingModel):
         state: State,
         trade: TradeExecution,
     ) -> None:
-        """Return one exhausted reserve-funded deposit and book its repair."""
-        from tradeexecutor.state.repair import preflight_rejected_hypercore_deposit_repair, repair_rejected_hypercore_deposit
+        """Return the rejected trade's principal and book the verified Safe credit.
 
+        The sequential executor has already frozen the position. Save each
+        signed leg on the trade before sending it. If interrupted, the saved
+        return prevents a second transfer and supports manual reconciliation.
+        """
         exhausted = trade.other_data.get("hypercore_rejected_deposit_exhausted")
         if exhausted is None or "hypercore_rejected_deposit_return" in trade.other_data:
             return
-        preflight_rejected_hypercore_deposit_repair(state, trade, consume_slot=False)
+        try:
+            preflight_rejected_hypercore_deposit_repair(state, trade, consume_slot=False)
+        except AssertionError as error:
+            raise RepairAborted(str(error)) from error
 
         principal = raw_to_usdc(exhausted["amount_raw"])
         if not self._deposit_retry_funding(
             datetime.datetime.fromisoformat(exhausted["funded_since"]),
             principal, Decimal(exhausted["perp_baseline"]),
         ):
-            raise ValueError("Rejected deposit funding changed before return")
+            raise RepairAborted("Rejected deposit funding changed before return")
         reserved = trade.reserve_currency_allocated
         rounding = reserved - principal
         if not 0 <= rounding < Decimal("0.000001"):
-            raise ValueError("Rejected deposit allocation does not match the funded principal")
+            raise RepairAborted("Rejected deposit allocation does not match the funded principal")
         session = self._get_session()
         reserve_token = self.lagoon_vault.underlying_token
         snapshot = transit.fetch_hypercore_transit_balances(
@@ -2102,7 +2122,7 @@ class HypercoreVaultRouting(RoutingModel):
         )
         actions = transit.plan_hypercore_transit_recovery_actions(snapshot, principal=principal)
         if len(actions) != 2:
-            raise ValueError("Rejected deposit principal is unavailable for a bounded return")
+            raise RepairAborted("Rejected deposit principal is unavailable for a bounded return")
 
         started_at = native_datetime_utc_now()
         self.deployer.sync_nonce(self.web3)
@@ -2127,7 +2147,7 @@ class HypercoreVaultRouting(RoutingModel):
             self.checkpoint_state()
             receipt = self._broadcast_and_confirm_settlement_tx(tx)
             if receipt["status"] != 1:
-                raise ValueError(f"Rejected deposit return leg {kind} reverted")
+                raise RepairAborted(f"Rejected deposit return leg {kind} reverted")
             return_blocks[kind] = receipt["blockNumber"]
             logger.info("HyperCore deposit return trade #%s leg %s tx %s block %s", trade.trade_id, kind, tx.tx_hash, receipt["blockNumber"])
             return tx.tx_hash
@@ -2138,7 +2158,7 @@ class HypercoreVaultRouting(RoutingModel):
                 # this transfer apart from a concurrent spot credit.
                 ledger = transit.fetch_hypercore_ledger_since(self.safe_address, started_at)
                 if ledger is None or len(ledger) != 1:
-                    raise ValueError("Cannot identify the rejected deposit's perp-to-spot transfer")
+                    raise RepairAborted("Cannot identify the rejected deposit's perp-to-spot transfer")
                 delta = ledger[0]["delta"]
                 receipt_at = get_block_timestamp(self.web3, return_blocks[kind])
                 receipt_ms = convert_and_validate_timestamp_as_int(receipt_at) * 1000
@@ -2148,7 +2168,7 @@ class HypercoreVaultRouting(RoutingModel):
                     or Decimal(delta["usdc"]) != principal
                     or ledger[0]["time"] < receipt_ms
                 ):
-                    raise ValueError("Perp-to-spot transfer does not match the rejected deposit principal")
+                    raise RepairAborted("Perp-to-spot transfer does not match the rejected deposit principal")
             audit["completed"][kind] = tx_hash
             self.checkpoint_state()
 
@@ -2158,7 +2178,7 @@ class HypercoreVaultRouting(RoutingModel):
             on_completed=record_action, broadcast=broadcast_return,
         )
         if completed != ["perp_to_spot", "spot_to_evm"]:
-            raise ValueError("Rejected deposit return is incomplete")
+            raise RepairAborted("Rejected deposit return is incomplete")
         after = transit.fetch_hypercore_transit_balances(
             session=session, safe_address=self.safe_address, reserve_token=reserve_token,
         )
@@ -2166,7 +2186,7 @@ class HypercoreVaultRouting(RoutingModel):
         # Balance deltas alone cannot attribute an unrelated Safe inflow.
         ledger = transit.fetch_hypercore_ledger_since(self.safe_address, started_at)
         if ledger is None or len(ledger) != 2:
-            raise ValueError("Rejected deposit return ledger is incomplete or has other activity")
+            raise RepairAborted("Rejected deposit return ledger is incomplete or has other activity")
         perp_to_spot, spot_to_evm = (row["delta"] for row in ledger)
         fee_token = spot_to_evm.get("feeToken")
         fee = Decimal(spot_to_evm.get("fee", "0")) if fee_token == "USDC" else Decimal(0)
@@ -2186,7 +2206,7 @@ class HypercoreVaultRouting(RoutingModel):
             or after.spot_free_usdc - snapshot.spot_free_usdc != residual
             or snapshot.perp_withdrawable - after.perp_withdrawable != principal
         ):
-            raise ValueError("Rejected deposit return could not be attributed to Safe USDC")
+            raise RepairAborted("Rejected deposit return could not be attributed to Safe USDC")
         # Core debits spot before the EVM bridge delivers USDC. The native
         # USDC credit is emitted from the CoreDepositWallet, as in trade
         # #1940. Prove the actual transfer as well as the balance increase.
@@ -2199,7 +2219,7 @@ class HypercoreVaultRouting(RoutingModel):
             },
         )
         if len(credits) != 1 or credits[0]["args"]["value"] != reserve_token.convert_to_raw(net_return):
-            raise ValueError("Rejected deposit return lacks a unique HyperEVM system credit")
+            raise RepairAborted("Rejected deposit return lacks a unique HyperEVM system credit")
         audit.update(
             net_return=str(net_return), fee=str(fee), spot_residual=str(residual),
             safe_credit_tx=Web3.to_hex(credits[0]["transactionHash"]),
@@ -3200,7 +3220,12 @@ class HypercoreVaultRouting(RoutingModel):
         started_at: datetime.datetime,
         previous_execution: dict | None,
     ) -> tuple[datetime.datetime, BlockchainTransaction, UserVaultEquity | None, str | None, dict | None, tuple[str, str] | None]:
-        """Submit phase 3 once and classify the receipt and Core execution."""
+        """Submit the already-funded perp-to-vault transfer once.
+
+        Return its receipt time, signed transaction, equity observation or
+        observation error, matching Core execution and any settlement failure.
+        After a rejection, a fill requires the new execution's ledger credit.
+        """
         receipt = None
         execution = None
         equity = None
@@ -3285,26 +3310,18 @@ class HypercoreVaultRouting(RoutingModel):
         spot->perp settled, perp->vault did not, and old generic failure
         accounting briefly treated the still-stranded USDC as Safe cash.
 
-        Earlier phases still require evidence that the requested funds moved;
-        the final equity observation has a different accounting purpose:
+        Verify the phase-1 receipt and escrow release, then confirm the spot
+        debit and perp credit before submitting the vault transfer. Equity
+        can mask a successful top-up, as in Hyper-AI trade #1765. An
+        inconclusive first observation therefore triggers an explorer check.
+        If no rejected execution is observable, the existing advisory policy books
+        the submission and saves an unverified note.
 
-        1. Verifies the phase 1 receipt.
-        2. Waits for EVM escrow to clear.
-        3. Snapshots spot, perp and vault-equity baselines.
-        4. Broadcasts only spot->perp and proves both Info API balance changes.
-        5. Broadcasts perp->vault only after the phase-2 proof succeeds.
-        6. Observes vault equity for at most 60 seconds, then books the amount
-           submitted to the vault even if the equity check could not confirm it.
-
-        Uncertainty in the bridge or spot-to-perp leg retains the allocation
-        and stops execution. After the successful vault-transfer receipt, the
-        equity check is advisory: PnL on a large existing position can mask a
-        small successful top-up, as happened in Hyper-AI trade #1765. Waiting
-        for equity to recover would hold the rest of the basket hostage to
-        market prices. An unverified acceptance is logged and written to the
-        trade's notes, while ordinary valuation remains responsible for market
-        value. This policy deliberately also accepts the risk of a silent
-        HyperCore rejection after an EVM-success receipt.
+        A confirmed rejection can authorise up to three attempts to resend
+        the funded transfer. Each retry requires its own attributed outcome.
+        An unresolved retry retains the allocation. Four confirmed rejections
+        can be repaired by :py:meth:`recover_failed_trade` after the executor
+        has saved the failure and frozen the position.
 
         Activation (if needed) was already handled in :py:meth:`setup_trades`.
         """

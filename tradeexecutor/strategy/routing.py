@@ -154,7 +154,12 @@ class RoutingModel(abc.ABC):
         state: State,
         trade: TradeExecution,
     ) -> None:
-        """Allow a router to repair a checkpointed failure before proceeding with the batch."""
+        """Attempt recovery after the executor has saved a failed trade.
+
+        A router moving funds must checkpoint signed actions before broadcast,
+        guard against duplicate returns and save the linked accounting repair.
+        The sequential batch continues only when the trade is repaired.
+        """
 
     @staticmethod
     def convert_address_dict_to_lower(address_dict) -> dict:

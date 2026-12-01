@@ -259,6 +259,7 @@ class GenericRouting(RoutingModel):
         state: State,
         trade: TradeExecution,
     ) -> None:
+        """Delegate recovery to the same route that settled the trade."""
         router = self.pair_configurator.get_routing(trade.pair)
         router.recover_failed_trade(state, trade)
 

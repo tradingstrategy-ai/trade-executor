@@ -65,10 +65,8 @@ def _execute_two_top_ups(
     sibling_vault: str | None = None,
     *,
     retry_outcomes: list[str | None] | None = None,
-    interrupt_return: bool = False,
     opening_deposit: bool = False,
-    missing_safe_credit: bool = False,
-    missing_spot_proof: bool = False,
+    return_failure: str | None = None,
 ) -> TopUpRun:
     """Settle top-ups, by default 28.175784 and 10 USDC, of an existing 11,144.875437 USDC holding.
 
@@ -119,7 +117,7 @@ def _execute_two_top_ups(
     safe_address = routing.lagoon_vault.safe_address
     reserve_token = routing.lagoon_vault.underlying_token
     reserve_token.convert_to_raw.side_effect = lambda amount: int(amount * 1_000_000)
-    reserve_token.contract.events.Transfer.return_value.get_logs.return_value = [] if missing_safe_credit else [{
+    reserve_token.contract.events.Transfer.return_value.get_logs.return_value = [] if return_failure == "missing_safe_credit" else [{
         "transactionHash": HexBytes("0xe0"), "args": {"value": 28_165_784},
     }]
     routing.chain_id = 999
@@ -172,7 +170,7 @@ def _execute_two_top_ups(
 
     def read_ledger(safe_address, since):
         if pending_return:
-            if missing_spot_proof:
+            if return_failure == "missing_spot_proof":
                 return []
             rows = [{
                 "time": RECEIPT_MS + 41_000,
@@ -206,7 +204,7 @@ def _execute_two_top_ups(
 
     def return_evm(**kwargs):
         tx_hash = kwargs["broadcast"]("spot_to_evm", None)
-        if interrupt_return:
+        if return_failure == "bridge":
             raise TimeoutError("Safe receipt timed out")
         pending_return["evm"] = tx_hash
         return tx_hash
@@ -234,6 +232,8 @@ def _execute_two_top_ups(
             "hypercore_deposit_capital_at_risk": {"phase": "phase1_broadcast_pending"},
             "retain_reserve_allocation_on_failure": True,
         }
+        if return_failure == "capped":
+            trade.other_data["hypercore_capped_deposit_raw"] = DEPOSIT_ACTION["usd"]
 
     def settle(router: MagicMock, state: State, batch: list[TradeExecution], **kwargs: object) -> None:
         """Replace the chain broadcast while retaining production accounting."""
@@ -299,7 +299,9 @@ def test_advisory_deposit_preserves_accounting_and_sequential_progress(observati
         with patch.object(State, "mark_trade_success", side_effect=RuntimeError("accounting error")), pytest.raises(RuntimeError, match="accounting error"):
             _execute_two_top_ups(outcome)
         return
-    run = _execute_two_top_ups(outcome)
+    # A queued first action alone carries no rejection, even when equity is unavailable.
+    queued = {"time": RECEIPT_MS, "block": 200, "user": SAFE_ADDRESS, "hash": "0xqueued", "error": None, "action": DEPOSIT_ACTION}
+    run = _execute_two_top_ups(outcome, explorer_txs=[queued] if observation == "missing" else None)
     trades = run.trades
     assert run.halt is None
 
@@ -400,12 +402,19 @@ def test_rejected_vault_deposit_fails_and_is_repaired(caplog: pytest.LogCaptureF
 
 @pytest.mark.parametrize("rejections", [1, 2, 3])
 def test_retried_deposit_uses_one_allocation_and_one_fill(rejections: int, caplog: pytest.LogCaptureFixture) -> None:
-    caplog.set_level("INFO")
+    """A successful retry must book the original deposit exactly once.
+
+    1. Reject the final action until the chosen retry succeeds.
+    2. Check the allocation, fill and per-attempt diagnostics.
+    """
+    # 1. Reject the final action until the chosen retry succeeds.
+    caplog.set_level("INFO", logger="tradeexecutor.ethereum.vault.hypercore_routing")
     run = _execute_two_top_ups(
         HypercoreDepositVerificationError("price observation timed out"),
         sibling_vault=SIBLING_VAULT,
         retry_outcomes=["Unexpected action error"] * rejections + [None],
     )
+    # 2. Check the allocation, fill and per-attempt diagnostics.
     first, sibling = run.trades
     assert run.halt is None
     assert first.is_success() and sibling.is_success()
@@ -424,7 +433,8 @@ def test_retried_deposit_uses_one_allocation_and_one_fill(rejections: int, caplo
 @pytest.mark.parametrize(
     ("opening_deposit", "same_position", "failure"),
     [(False, False, None), (True, False, None), (True, True, None),
-     (False, False, "bridge"), (False, False, "missing_safe_credit"), (False, False, "missing_spot_proof")],
+     (False, False, "bridge"), (False, False, "missing_safe_credit"), (False, False, "missing_spot_proof"),
+     (False, False, "capped")],
 )
 def test_exhausted_deposit_returns_only_its_cash(
     opening_deposit: bool,
@@ -432,30 +442,44 @@ def test_exhausted_deposit_returns_only_its_cash(
     failure: str | None,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    """After four rejections, the next trade can run only once cash is accounted for.
+
+    1. Exhaust the retries and exercise the indicated return outcome.
+    2. Reload the state and check the original trade, its sibling and reserves.
+    """
+    # 1. Exhaust the retries and exercise the indicated return outcome.
     run = _execute_two_top_ups(
         HypercoreDepositVerificationError("price observation timed out"),
         sibling_vault=None if same_position else SIBLING_VAULT,
         retry_outcomes=["Unexpected action error"] * 4,
-        interrupt_return=failure == "bridge",
         opening_deposit=opening_deposit,
-        missing_safe_credit=failure == "missing_safe_credit",
-        missing_spot_proof=failure == "missing_spot_proof",
+        return_failure=failure,
     )
+    # 2. Reload the state and check the original trade, its sibling and reserves.
     state = State.from_json(run.state.to_json())
     trade = state.portfolio.get_trade_by_id(run.trades[0].trade_id)
     sibling = state.portfolio.get_trade_by_id(run.trades[1].trade_id)
     assert len(trade.other_data["hypercore_deposit_rejections"]) == 4
     assert any(record.levelname == "ERROR" and "Unexpected action error" in record.message for record in caplog.records)
-    audit = trade.other_data["hypercore_rejected_deposit_return"]
+    audit = trade.other_data.get("hypercore_rejected_deposit_return")
     assert state.pending_data_availability_slot == RECEIPT_AT
     assert state.last_cycle_at is None
     assert state.cycle == 1
     if failure:
-        assert run.halt is not None
+        reason = {
+            "missing_spot_proof": "Cannot identify the rejected deposit's perp-to-spot transfer",
+            "missing_safe_credit": "lacks a unique HyperEVM system credit",
+            "bridge": "TimeoutError",
+            "capped": "capped deposit",
+        }[failure]
+        assert reason in str(run.halt) and reason in caplog.text
+        assert "Safe receipt timed out" not in str(run.halt) + caplog.text
         assert sibling.get_status() == TradeStatus.planned
         assert trade.get_status() == TradeStatus.failed
         assert has_unresolved_hypercore_accounting(trade)
-        if failure == "missing_spot_proof":
+        if failure == "capped":
+            assert audit is None
+        elif failure == "missing_spot_proof":
             assert set(audit["submitted"]) == {"perp_to_spot"}
             assert not audit["completed"]
         else:
@@ -484,16 +508,28 @@ def test_exhausted_deposit_returns_only_its_cash(
         assert "0xe0" in correction.notes
 
 
-def test_previous_rejection_cannot_authorise_another_retry() -> None:
+@pytest.mark.parametrize("missing_queue", [False, True])
+def test_unattributed_rejection_cannot_authorise_another_retry(missing_queue: bool) -> None:
+    """A missing queue or a stale execution cannot prove another rejection.
+
+    1. Return a lone rejection or an execution from the previous attempt.
+    2. Check the executor keeps the allocation and stops before the sibling.
+    """
+    # 1. Return a lone rejection or an execution from the previous attempt.
     run = _execute_two_top_ups(
         HypercoreDepositVerificationError("price observation timed out"),
         sibling_vault=SIBLING_VAULT,
-        retry_outcomes=["Unexpected action error"],
+        explorer_txs=[{
+            "time": RECEIPT_MS + 4000, "block": 201, "user": SAFE_ADDRESS,
+            "hash": "0xexecution", "error": "Unexpected action error", "action": DEPOSIT_ACTION,
+        }] if missing_queue else None,
+        retry_outcomes=None if missing_queue else ["Unexpected action error"],
     )
+    # 2. Check the executor keeps the allocation and stops before the sibling.
     first, sibling = run.trades
     assert run.halt is not None and first.is_failed()
-    assert len(first.blockchain_transactions) == 4
-    assert len(first.other_data["hypercore_deposit_rejections"]) == 1
+    assert len(first.blockchain_transactions) == (3 if missing_queue else 4)
+    assert len(first.other_data.get("hypercore_deposit_rejections", [])) == (0 if missing_queue else 1)
     assert first.other_data["hypercore_stranded_usdc"]["location"] == "hypercore_perp_or_vault"
     assert sibling.get_status() == TradeStatus.planned
     assert run.reserve.quantity == Decimal("471.824216")
