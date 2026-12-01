@@ -13,8 +13,8 @@ from eth_defi.erc_4626.vault_protocol.lagoon.vault import LagoonVault
 from eth_defi.lighter.constants import LIGHTER_L1_CONTRACT
 from eth_defi.lighter.lagoon import (
     LIGHTER_L1_WITHDRAW_GAS_LIMIT,
-    LIGHTER_ROUTE_PERP,
     fetch_lighter_withdrawal_baseline,
+    prepare_lighter_withdrawal_call,
     wait_for_lighter_withdrawal,
 )
 from eth_defi.lighter.session import LighterSession
@@ -535,7 +535,7 @@ class LighterRouting(RoutingModel):
     ) -> None:
         """Withdraw from a sub-account to the Safe without its API key.
 
-        The Safe module calls ``ZkLighter.withdraw(subAccountIndex, ...)``.
+        The Safe module calls the Lighter priority contract for the current fork.
         Lighter binds the request to the Safe's master account and adds the
         proceeds to the Safe's onchain pending balance once the batch is
         proven. The executor waits for that balance and prepares the same
@@ -557,18 +557,13 @@ class LighterRouting(RoutingModel):
         web3 = routing_state.tx_builder.web3
         usdc = self._fetch_reserve_token(routing_state, trade)
         amount = abs(trade.planned_quantity)
-        zk = get_deployed_contract(web3, "lighter/ZkLighter.json", self.lighter_contract)
         if not trade.other_data.get("lighter_withdrawal_request_id"):
             from_block, pending_before = fetch_lighter_withdrawal_baseline(web3, owner=vault.safe_address, usdc=usdc, zk_lighter=self.lighter_contract)
-            # USDC has a Lighter tick size of one raw unit, so base amount equals raw USDC.
-            withdraw_call = zk.functions.withdraw(
-                int(trade.pair.get_exchange_account_id()),
-                zk.functions.USDC_ASSET_INDEX().call(),
-                LIGHTER_ROUTE_PERP,
-                usdc.convert_to_raw(amount),
+            priority, withdraw_call = prepare_lighter_withdrawal_call(
+                web3, vault, self.lighter_contract, int(trade.pair.get_exchange_account_id()), usdc.convert_to_raw(amount),
             )
             request_tx = routing_state.tx_builder.sign_transaction(
-                zk,
+                priority,
                 withdraw_call,
                 total_gas_limit=estimate_lighter_gas_limit(routing_state.tx_builder, withdraw_call, LIGHTER_L1_WITHDRAW_GAS_LIMIT),
                 asset_deltas=[],
