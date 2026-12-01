@@ -35,3 +35,12 @@ token amounts in raw units, so the conversion must preserve the count.
   execution context and current pair data when dataset access is available.
 - The full six-chain fork rehearsal is a separate deployment check against an
   executor image containing the fix.
+
+## Follow-up on 1 December 2026
+
+The translation fix did not cover callers that build `AssetIdentifier` from
+pair data directly. The ECO executor on v1486 crashed at startup in the
+satellite-chain branch of `create_uniswap_v3_adapter()`, which passes
+`DEXPair.quote_token_decimals` straight to the identifier. The normalisation
+now lives in `AssetIdentifier.__post_init__`, and the translation helper was
+removed ([#1743](https://github.com/tradingstrategy-ai/trade-executor/pull/1743)).

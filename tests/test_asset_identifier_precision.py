@@ -54,7 +54,7 @@ def test_asset_identifier_restores_integral_float_decimals() -> None:
 
     1. Construct assets with integral float and NumPy decimal counts.
     2. Verify they keep exact integer counts and raw USDC units.
-    3. Verify a fractional count is still rejected.
+    3. Verify fractional counts and NumPy durations are still rejected.
     """
     address = "0xaf88d065e77c8cc2239327c5edb3a432268e5831"
 
@@ -67,6 +67,7 @@ def test_asset_identifier_restores_integral_float_decimals() -> None:
         assert asset.decimals == 6
         assert asset.convert_to_raw_amount(Decimal(1)) == 1_000_000
 
-    # 3. Verify a fractional count is still rejected.
-    with pytest.raises(AssertionError, match="Bad decimals"):
-        AssetIdentifier(42161, address, "USDC", 6.5)
+    # 3. Verify fractional counts and NumPy durations are still rejected.
+    for decimals in [6.5, np.timedelta64(6, "ns")]:
+        with pytest.raises(AssertionError, match="Bad decimals"):
+            AssetIdentifier(42161, address, "USDC", decimals)

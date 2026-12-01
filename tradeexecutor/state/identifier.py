@@ -306,11 +306,12 @@ class AssetIdentifier:
         assert is_good_multichain_address(self.address), f"Bad asset address: {self.address}"
         self.address= self.address.lower()
         assert type(self.chain_id) == int
-        # Pandas promotes integer columns to NumPy integers, or to floats when
-        # a column has gaps, so pair data can carry USDC decimals as 6.0.
-        # Restore exact integer counts here so every construction path is
-        # covered, and still reject fractional counts that corrupt raw amounts.
-        if isinstance(self.decimals, np.integer):
+        # Pair data can carry NumPy integer scalars, or floats such as 6.0 for
+        # USDC when an integer column has missing values. Restore exact integer
+        # counts here so every construction path is covered, and still reject
+        # fractional counts that corrupt raw amounts. NumPy durations subclass
+        # np.integer, so exclude them explicitly.
+        if isinstance(self.decimals, np.integer) and not isinstance(self.decimals, np.timedelta64):
             self.decimals = int(self.decimals)
         elif isinstance(self.decimals, (float, np.floating)) and self.decimals.is_integer():
             self.decimals = int(self.decimals)
