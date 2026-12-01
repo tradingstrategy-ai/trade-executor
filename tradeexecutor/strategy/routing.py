@@ -153,9 +153,8 @@ class RoutingModel(abc.ABC):
         self,
         state: State,
         trade: TradeExecution,
-        expire_remaining: Callable[[], None],
     ) -> None:
-        """Allow a router to recover a checkpointed failure before the batch halts."""
+        """Allow a router to repair a checkpointed failure before proceeding with the batch."""
 
     @staticmethod
     def convert_address_dict_to_lower(address_dict) -> dict:

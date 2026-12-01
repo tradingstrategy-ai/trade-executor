@@ -848,12 +848,12 @@ def correct_accounts(
     # The transit hook can broadcast Safe actions, so validate unfinished
     # trades before building a universe or entering that hook.
     preflight_state_for_account_correction(state, allow_at_risk_hypercore_deposit=bool(at_risk_trades), allow_at_risk_hypercore_withdrawal=withdrawal is not None)
-    completed_top_up = _reconcile_completed_hypercore_top_up(state, sync_model, web3) if at_risk_trades and withdrawal is None else None
     if any(t.other_data.get("hypercore_rejected_deposit_return") for t in at_risk_trades):
         raise RuntimeError(
             "A rejected HyperCore deposit return is unresolved. Reconcile the trade's saved return "
             "evidence using the rejected-deposit runbook before running correct-accounts."
         )
+    completed_top_up = _reconcile_completed_hypercore_top_up(state, sync_model, web3) if at_risk_trades and withdrawal is None else None
     incident = _inspect_interrupted_hypercore_deposit(state, sync_model, web3) if at_risk_trades and completed_top_up is None and withdrawal is None else None
     if completed_top_up and state.pending_data_availability_slot is not None:
         # Validate before generic correction can transfer unknown tokens. The

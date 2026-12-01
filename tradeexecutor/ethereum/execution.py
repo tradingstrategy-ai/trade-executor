@@ -873,14 +873,15 @@ class EthereumExecution(ExecutionModel):
                     f"remaining_trade_ids={remaining_trade_ids}"
                 )
                 try:
-                    routing_model.recover_failed_trade(
-                        state, trade, lambda: _expire_planned_trades(state, trades[idx:]),
-                    )
+                    routing_model.recover_failed_trade(state, trade)
                 except Exception as recovery_error:
                     logger.error(
                         "Automatic recovery of failed trade #%s stopped (%s); inspect the saved trade before resuming",
                         trade.trade_id, type(recovery_error).__name__,
                     )
+                else:
+                    if trade.is_repaired():
+                        continue
                 raise halt
 
             if trade.pair.is_lighter_pool() and trade.is_vault_settlement_in_flight():

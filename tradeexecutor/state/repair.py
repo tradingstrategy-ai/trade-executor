@@ -539,12 +539,51 @@ def repair_unmined_exchange_deposit(portfolio: Portfolio, t: TradeExecution, not
     return counter_trade
 
 
+def preflight_rejected_hypercore_deposit_repair(
+    state: State,
+    trade: TradeExecution,
+    *,
+    consume_slot: bool,
+) -> tuple[TradingPosition, datetime.datetime | None]:
+    """Check that a deposit can be repaired before moving any return funds."""
+    assert trade.is_buy() and trade.pair.is_hyperliquid_vault(), f"Not a HyperCore vault deposit: {trade}"
+    assert trade.get_status() in (TradeStatus.success, TradeStatus.failed), f"Expected a booked or failed deposit: {trade}"
+    # These deposits refunded or charged part of their reserve elsewhere, or
+    # return capital to a bridge position, so crediting the planned reserve
+    # would book the wrong amount.
+    assert trade.bridge_currency_allocated is None, "bridge-funded deposit"
+    assert "hypercore_capped_deposit_raw" not in trade.other_data, "capped deposit"
+    assert not trade.other_data.get("hypercore_activation_cost_raw"), "deposit with activation cost"
+    slot = state.pending_data_availability_slot if consume_slot else None
+    if slot is not None and trade.opened_at == slot:
+        unfinished = [
+            t.trade_id for t in state.portfolio.get_all_trades()
+            if t.opened_at == slot
+            and t.get_status() not in (TradeStatus.success, TradeStatus.failed, TradeStatus.repaired, TradeStatus.expired)
+        ]
+        assert not unfinished, f"Run repair first: decision slot {slot} has unfinished trades {unfinished}"
+    else:
+        slot = None
+
+    position = state.portfolio.get_position_by_id(trade.position_id)
+    if position.is_frozen() and any(
+        other is not trade
+        and not other.is_success()
+        and other.get_status() != TradeStatus.expired
+        and (consume_slot or not _is_unfunded_planned_trade(other))
+        for other in position.trades.values()
+    ):
+        raise RepairAborted("Reconcile other unfinished trades before unfreezing the rejected deposit position")
+    return position, slot
+
+
 def repair_rejected_hypercore_deposit(
     state: State,
     trade: TradeExecution,
     note: str,
     *,
     net_return: Decimal | None = None,
+    consume_slot: bool = True,
 ) -> TradeExecution:
     """Reverse a HyperCore vault deposit that HyperCore rejected after its receipt.
 
@@ -552,7 +591,7 @@ def repair_rejected_hypercore_deposit(
     HyperEVM receipt succeeded, leaving the USDC in the Safe's HyperCore perp
     account. Hyper-AI trade #1931 (2026-11-29) was booked as a fill before
     such rejections were detected; :py:meth:`tradeexecutor.ethereum.vault.hypercore_routing.HypercoreVaultRouting._settle_deposit`
-    now fails the trade, retains its allocation and halts. Either way
+    marks the trade failed and retains its allocation until recovery. Either way
     :py:func:`repair_trade` refuses it, because its capital is at risk. The
     caller must hold the proof, as for :py:func:`repair_unmined_exchange_deposit`:
     the explorer execution error, no ledger ``vaultDeposit`` and the amount
@@ -561,7 +600,8 @@ def repair_rejected_hypercore_deposit(
     repository collects it, calls this from the ``console`` and then runs
     ``correct-accounts``, which returns the perp USDC to the Safe.
 
-    The counter-trade credits the deposit's planned reserve once. The
+    The counter-trade credits the deposit's verified return once, or the
+    planned reserve during legacy manual repair. The
     capital-at-risk markers are cleared; ``hypercore_stranded_usdc`` stays as
     audit metadata, which :py:func:`has_unresolved_hypercore_accounting`
     ignores on a repaired trade. A frozen position is unfrozen, and an empty
@@ -580,52 +620,36 @@ def repair_rejected_hypercore_deposit(
     :param net_return:
         Verified USDC received by the Safe, plus any planned rounding that
         never left it. The manual repair defaults to crediting planned reserve.
+    :param consume_slot:
+        Consume the slot during operator repair. Live recovery leaves the slot
+        to the running decision cycle.
     :return:
         The counter-trade.
     :raise AssertionError:
         The trade is not a supported deposit, or a trade of its decision slot
         is still unfinished and ``repair`` must run first. State is unchanged.
     """
-    assert trade.is_buy() and trade.pair.is_hyperliquid_vault(), f"Not a HyperCore vault deposit: {trade}"
-    assert trade.get_status() in (TradeStatus.success, TradeStatus.failed), f"Expected a booked or failed deposit: {trade}"
-    # These deposits refunded or charged part of their reserve elsewhere, or
-    # return capital to a bridge position, so crediting the planned reserve
-    # would book the wrong amount.
-    assert trade.bridge_currency_allocated is None, "bridge-funded deposit"
-    assert "hypercore_capped_deposit_raw" not in trade.other_data, "capped deposit"
-    assert not trade.other_data.get("hypercore_activation_cost_raw"), "deposit with activation cost"
-    slot = state.pending_data_availability_slot
-    if slot is not None and trade.opened_at == slot:
-        unfinished = [
-            t.trade_id for t in state.portfolio.get_all_trades()
-            if t.opened_at == slot
-            and t.get_status() not in (TradeStatus.success, TradeStatus.failed, TradeStatus.repaired, TradeStatus.expired)
-        ]
-        assert not unfinished, f"Run repair first: decision slot {slot} has unfinished trades {unfinished}"
-    else:
-        slot = None
-
+    position, slot = preflight_rejected_hypercore_deposit_repair(state, trade, consume_slot=consume_slot)
     if trade.other_data.get("hypercore_rejected_deposit_return") and net_return is None:
         raise RepairAborted("Verify the Safe return and supply its net reserve credit")
     if net_return is not None and not 0 < net_return <= trade.get_planned_reserve():
         raise ValueError("Verified reserve credit exceeds the rejected deposit allocation")
 
     portfolio = state.portfolio
-    position = portfolio.get_position_by_id(trade.position_id)
-    if position.is_frozen() and any(
-        other is not trade and not other.is_success() and other.get_status() != TradeStatus.expired
-        for other in position.trades.values()
-    ):
-        raise RepairAborted("Reconcile other unfinished trades before unfreezing the rejected deposit position")
     counter_trade = _repair_trade_accounting(portfolio, trade, reserve_credit=net_return)
+    if net_return is not None:
+        counter_trade.add_note(f"Credited {net_return} {trade.reserve_currency.token_symbol} back to reserves. {note}")
     trade.reserve_currency_allocated = Decimal(0)
     for key in (HYPERCORE_DEPOSIT_CAPITAL_AT_RISK_KEY, HYPERCORE_ACCOUNTING_RECONCILIATION_REQUIRED_KEY, "retain_reserve_allocation_on_failure"):
         trade.other_data.pop(key, None)
     trade.add_note(note)
 
     if position.position_id in portfolio.frozen_positions:
-        unfreeze_position(portfolio, position)
-    if position.position_id in portfolio.open_positions and position.get_quantity() == 0:
+        unfreeze_position(portfolio, position, allow_unfunded_plans=not consume_slot)
+    if (
+        position.position_id in portfolio.open_positions and position.get_quantity() == 0
+        and (consume_slot or not any(_is_unfunded_planned_trade(t) for t in position.trades.values()))
+    ):
         portfolio.close_position(position, native_datetime_utc_now())
 
     if slot is not None:
@@ -916,7 +940,22 @@ def reconfirm_trade(reconfirming_needed_trades: list[TradeExecution]):
         repaired.append(t)
 
 
-def unfreeze_position(portfolio: Portfolio, position: TradingPosition) -> bool:
+def _is_unfunded_planned_trade(trade: TradeExecution) -> bool:
+    """An untouched plan has neither allocated funds nor prepared transactions."""
+    return (
+        trade.get_status() == TradeStatus.planned
+        and not trade.blockchain_transactions
+        and not trade.reserve_currency_allocated
+        and not trade.bridge_currency_allocated
+    )
+
+
+def unfreeze_position(
+    portfolio: Portfolio,
+    position: TradingPosition,
+    *,
+    allow_unfunded_plans: bool = False,
+) -> bool:
     """Attempt to unfreeze positions.
 
     - All failed trades on a position must be cleared
@@ -927,7 +966,11 @@ def unfreeze_position(portfolio: Portfolio, position: TradingPosition) -> bool:
 
     # Double check trade status look good and we have no longer failed trades
     trades = list(position.trades.values())
-    assert all(t.is_success() or t.get_status() == TradeStatus.expired for t in trades), (
+    assert all(
+        t.is_success() or t.get_status() == TradeStatus.expired
+        or (allow_unfunded_plans and _is_unfunded_planned_trade(t))
+        for t in trades
+    ), (
         f"Position has unsettled trades: {trades}"
     )
     assert all([not t.is_failed() for t in trades]), f"Some trades were still failed: {trades}"
@@ -936,7 +979,7 @@ def unfreeze_position(portfolio: Portfolio, position: TradingPosition) -> bool:
     # Based on if the last failing trade was open or close,
     # the position should ended up in open or closed
     total_equity = position.get_quantity_old()
-    if total_equity > 0:
+    if total_equity > 0 or (allow_unfunded_plans and any(_is_unfunded_planned_trade(t) for t in trades)):
         portfolio.open_positions[position.position_id] = position
     elif total_equity == 0:
         assert position.can_be_closed()

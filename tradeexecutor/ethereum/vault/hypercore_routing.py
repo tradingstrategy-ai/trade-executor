@@ -67,7 +67,7 @@ import datetime
 import logging
 import time
 from decimal import Decimal
-from typing import Callable, Dict, TYPE_CHECKING, cast
+from typing import Dict, TYPE_CHECKING, cast
 
 from hexbytes import HexBytes
 from requests.exceptions import RequestException
@@ -139,7 +139,6 @@ from tradeexecutor.state.trade import (
     HYPERCORE_STRANDED_USDC_KEY,
     TradeExecution,
     TradeFlag,
-    TradeStatus,
 )
 from tradeexecutor.state.types import JSONHexAddress
 from tradeexecutor.strategy.routing import RoutingState, RoutingModel
@@ -2077,20 +2076,14 @@ class HypercoreVaultRouting(RoutingModel):
         self,
         state: State,
         trade: TradeExecution,
-        expire_remaining: Callable[[], None],
     ) -> None:
         """Return one exhausted reserve-funded deposit and book its repair."""
-        from tradeexecutor.state.repair import repair_rejected_hypercore_deposit
+        from tradeexecutor.state.repair import preflight_rejected_hypercore_deposit_repair, repair_rejected_hypercore_deposit
 
         exhausted = trade.other_data.get("hypercore_rejected_deposit_exhausted")
         if exhausted is None or "hypercore_rejected_deposit_return" in trade.other_data:
             return
-        if (
-            trade.bridge_currency_allocated is not None
-            or "hypercore_capped_deposit_raw" in trade.other_data
-            or trade.other_data.get("hypercore_activation_cost_raw")
-        ):
-            return
+        preflight_rejected_hypercore_deposit_repair(state, trade, consume_slot=False)
 
         principal = raw_to_usdc(exhausted["amount_raw"])
         if not self._deposit_retry_funding(
@@ -2110,16 +2103,6 @@ class HypercoreVaultRouting(RoutingModel):
         actions = transit.plan_hypercore_transit_recovery_actions(snapshot, principal=principal)
         if len(actions) != 2:
             raise ValueError("Rejected deposit principal is unavailable for a bounded return")
-
-        expire_remaining()
-        slot = state.pending_data_availability_slot
-        if slot is not None and trade.opened_at == slot and any(
-            sibling.opened_at == slot and sibling.get_status() not in (
-                TradeStatus.success, TradeStatus.failed, TradeStatus.repaired, TradeStatus.expired,
-            )
-            for sibling in state.portfolio.get_all_trades()
-        ):
-            raise ValueError("Reconcile unfinished trades in the decision slot before cash return")
 
         started_at = native_datetime_utc_now()
         self.deployer.sync_nonce(self.web3)
@@ -2150,6 +2133,22 @@ class HypercoreVaultRouting(RoutingModel):
             return tx.tx_hash
 
         def record_action(kind: str, tx_hash: str) -> None:
+            if kind == "perp_to_spot":
+                # The shared balance wait has a tolerance and cannot tell
+                # this transfer apart from a concurrent spot credit.
+                ledger = transit.fetch_hypercore_ledger_since(self.safe_address, started_at)
+                if ledger is None or len(ledger) != 1:
+                    raise ValueError("Cannot identify the rejected deposit's perp-to-spot transfer")
+                delta = ledger[0]["delta"]
+                receipt_at = get_block_timestamp(self.web3, return_blocks[kind])
+                receipt_ms = convert_and_validate_timestamp_as_int(receipt_at) * 1000
+                if (
+                    delta.get("type") != "accountClassTransfer"
+                    or delta.get("toPerp") is not False
+                    or Decimal(delta["usdc"]) != principal
+                    or ledger[0]["time"] < receipt_ms
+                ):
+                    raise ValueError("Perp-to-spot transfer does not match the rejected deposit principal")
             audit["completed"][kind] = tx_hash
             self.checkpoint_state()
 
@@ -2208,10 +2207,13 @@ class HypercoreVaultRouting(RoutingModel):
         repair_rejected_hypercore_deposit(
             state, trade,
             f"Returned {net_return} USDC to the Safe after four rejected attempts. "
+            f"Safe credit transaction {audit['safe_credit_tx']}. "
             f"Bridge fee {fee} USDC, spot residual {residual} USDC.",
             net_return=net_return + rounding,
+            consume_slot=False,
         )
         self.checkpoint_state()
+        logger.info("HyperCore deposit trade #%s rejected and repaired after returning %s USDC to Safe %s", trade.trade_id, net_return, self.safe_address)
 
     def diagnose_hyperliquid_vault_redemption_failure(
         self,

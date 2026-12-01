@@ -342,8 +342,10 @@ and logs the EVM and Core identifiers and RPC. A fourth confirmed rejection
 follows the existing sequential failure and freeze path. For eligible
 reserve-funded buys, that path then returns only the trade's principal
 through the existing transit recovery, verifies the Safe receipt and records
-one linked repair for the net amount. The batch still halts. Uncertain return
-legs retain the allocation and block account correction until reconciled.
+one linked repair with the net amount and Safe credit transaction. The executor
+continues with the remaining trades and completes the slot normally. Uncertain
+return legs halt the batch, retain the allocation and block account correction
+until reconciled.
 
 Hyper-AI trades #1931 (Gucky_4coin_2dot5x, 591.379335 USDC) and #1936
 (Buyback Spread Engine, 186.392818 USDC) established this rejection pattern

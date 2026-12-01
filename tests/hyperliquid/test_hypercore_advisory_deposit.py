@@ -6,7 +6,7 @@ real so a warning cannot conceal a reserve refund or stop the next trade.
 """
 
 import datetime
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from unittest.mock import MagicMock, patch
 
@@ -68,6 +68,7 @@ def _execute_two_top_ups(
     interrupt_return: bool = False,
     opening_deposit: bool = False,
     missing_safe_credit: bool = False,
+    missing_spot_proof: bool = False,
 ) -> TopUpRun:
     """Settle top-ups, by default 28.175784 and 10 USDC, of an existing 11,144.875437 USDC holding.
 
@@ -100,10 +101,14 @@ def _execute_two_top_ups(
         _, opening, _ = state.create_trade(RECEIPT_AT, pair, quantity=None, reserve=Decimal("11144.875437"), assumed_price=1.0, trade_type=TradeType.rebalance, reserve_currency=usdc, reserve_currency_price=1.0)
         opening.mark_success(RECEIPT_AT, 1.0, Decimal("11144.875437"), Decimal("11144.875437"), 0, 0, force=True)
     second_pair = create_hypercore_vault_pair(quote=usdc, vault_address=sibling_vault, internal_id=2) if sibling_vault else pair
+    if sibling_vault is not None:
+        # Use a distinct synthetic token for the sibling, as in a live universe.
+        second_pair = replace(second_pair, base=replace(second_pair.base, address=sibling_vault))
     trades: list[TradeExecution] = []
     for trade_pair, amount in ((pair, Decimal("28.175784")), (second_pair, Decimal("10"))):
-        position, trade, _ = state.create_trade(RECEIPT_AT, trade_pair, quantity=None, reserve=amount, assumed_price=1.0, trade_type=TradeType.rebalance, reserve_currency=usdc, reserve_currency_price=1.0)
+        _, trade, _ = state.create_trade(RECEIPT_AT, trade_pair, quantity=None, reserve=amount, assumed_price=1.0, trade_type=TradeType.rebalance, reserve_currency=usdc, reserve_currency_price=1.0)
         trades.append(trade)
+    position = state.portfolio.get_position_by_id(trades[0].position_id)
 
     routing = object.__new__(HypercoreVaultRouting)
     routing.web3 = MagicMock()
@@ -167,18 +172,25 @@ def _execute_two_top_ups(
 
     def read_ledger(safe_address, since):
         if pending_return:
-            return [
-                {"delta": {"type": "accountClassTransfer", "toPerp": False, "usdc": str(funded)}},
-                {"delta": {"type": "send", "destination": USDC_SYSTEM_ADDRESS, "token": "USDC",
-                           "feeToken": "USDC", "amount": str(funded - Decimal("0.01")), "fee": str(fee)}},
-            ]
+            if missing_spot_proof:
+                return []
+            rows = [{
+                "time": RECEIPT_MS + 41_000,
+                "delta": {"type": "accountClassTransfer", "toPerp": False, "usdc": str(funded)},
+            }]
+            if "evm" in pending_return:
+                rows.append({"delta": {
+                    "type": "send", "destination": USDC_SYSTEM_ADDRESS, "token": "USDC",
+                    "feeToken": "USDC", "amount": str(funded - Decimal("0.01")), "fee": str(fee),
+                }})
+            return rows
         if since > RECEIPT_AT and retry_outcomes and retry_outcomes[len(phase3_attempts) - 1] is None:
             return [{"hash": f"0xexecution{len(phase3_attempts) - 1}",
                      "delta": {"type": "vaultDeposit", "vault": pair.pool_address, "usdc": str(funded)}}]
         return [{"delta": {"type": "accountClassTransfer", "toPerp": True, "usdc": str(funded)}}]
 
     def transit_snapshot(**kwargs):
-        if pending_return:
+        if "evm" in pending_return:
             return transit.HypercoreTransitBalanceSnapshot(
                 SAFE_ADDRESS, Decimal("100") + funded - Decimal("0.01"), Decimal("1.009"),
                 Decimal("1.009"), Decimal("1"), Decimal("1"), 0,
@@ -188,13 +200,15 @@ def _execute_two_top_ups(
         )
 
     def return_spot(**kwargs):
-        return kwargs["broadcast"]("perp_to_spot", None)
+        tx_hash = kwargs["broadcast"]("perp_to_spot", None)
+        pending_return["spot"] = tx_hash
+        return tx_hash
 
     def return_evm(**kwargs):
         tx_hash = kwargs["broadcast"]("spot_to_evm", None)
         if interrupt_return:
             raise TimeoutError("Safe receipt timed out")
-        pending_return["tx"] = tx_hash
+        pending_return["evm"] = tx_hash
         return tx_hash
 
     routing._session.post.side_effect = explorer_response
@@ -407,53 +421,67 @@ def test_retried_deposit_uses_one_allocation_and_one_fill(rejections: int, caplo
     assert "private-rpc-key" not in caplog.text
 
 
-@pytest.mark.parametrize(("interrupt_return", "opening_deposit", "missing_safe_credit"), [
-    (False, False, False),
-    (False, True, False),
-    (True, False, False),
-    (False, False, True),
-])
+@pytest.mark.parametrize(
+    ("opening_deposit", "same_position", "failure"),
+    [(False, False, None), (True, False, None), (True, True, None),
+     (False, False, "bridge"), (False, False, "missing_safe_credit"), (False, False, "missing_spot_proof")],
+)
 def test_exhausted_deposit_returns_only_its_cash(
-    interrupt_return: bool,
     opening_deposit: bool,
-    missing_safe_credit: bool,
+    same_position: bool,
+    failure: str | None,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     run = _execute_two_top_ups(
         HypercoreDepositVerificationError("price observation timed out"),
-        sibling_vault=SIBLING_VAULT,
+        sibling_vault=None if same_position else SIBLING_VAULT,
         retry_outcomes=["Unexpected action error"] * 4,
-        interrupt_return=interrupt_return,
+        interrupt_return=failure == "bridge",
         opening_deposit=opening_deposit,
-        missing_safe_credit=missing_safe_credit,
+        missing_safe_credit=failure == "missing_safe_credit",
+        missing_spot_proof=failure == "missing_spot_proof",
     )
     state = State.from_json(run.state.to_json())
     trade = state.portfolio.get_trade_by_id(run.trades[0].trade_id)
-    assert run.halt is not None
+    sibling = state.portfolio.get_trade_by_id(run.trades[1].trade_id)
     assert len(trade.other_data["hypercore_deposit_rejections"]) == 4
+    assert any(record.levelname == "ERROR" and "Unexpected action error" in record.message for record in caplog.records)
     audit = trade.other_data["hypercore_rejected_deposit_return"]
-    assert set(audit["submitted"]) == {"perp_to_spot", "spot_to_evm"}
-    assert run.trades[1].get_status() == TradeStatus.expired
-    if interrupt_return or missing_safe_credit:
+    assert state.pending_data_availability_slot == RECEIPT_AT
+    assert state.last_cycle_at is None
+    assert state.cycle == 1
+    if failure:
+        assert run.halt is not None
+        assert sibling.get_status() == TradeStatus.planned
         assert trade.get_status() == TradeStatus.failed
         assert has_unresolved_hypercore_accounting(trade)
-        assert set(audit["completed"]) == ({"perp_to_spot"} if interrupt_return else {"perp_to_spot", "spot_to_evm"})
-        assert state.pending_data_availability_slot == RECEIPT_AT
+        if failure == "missing_spot_proof":
+            assert set(audit["submitted"]) == {"perp_to_spot"}
+            assert not audit["completed"]
+        else:
+            assert set(audit["submitted"]) == {"perp_to_spot", "spot_to_evm"}
+            assert set(audit["completed"]) == ({"perp_to_spot"} if failure == "bridge" else {"perp_to_spot", "spot_to_evm"})
         assert state.portfolio.get_default_reserve_position().quantity == Decimal("471.824216")
     else:
+        assert run.halt is None
+        assert sibling.get_status() == TradeStatus.success
+        assert set(audit["submitted"]) == {"perp_to_spot", "spot_to_evm"}
         assert trade.get_status() == TradeStatus.repaired
         assert trade.failed_at is not None
+        assert trade.executed_quantity == 0
         assert not has_unresolved_hypercore_accounting(trade)
         assert audit["safe_credit_tx"] == "0xe0"
-        assert state.portfolio.get_default_reserve_position().quantity == Decimal("499.99")
+        assert state.portfolio.get_default_reserve_position().quantity == Decimal("489.99")
         position = state.portfolio.get_position_by_id(trade.position_id)
-        if opening_deposit:
+        if same_position:
+            assert position.is_open() and position.get_quantity() == 10
+        elif opening_deposit:
             assert position.is_closed() and position.get_quantity() == 0
         else:
             assert position.get_quantity() == Decimal("11144.875437")
-        assert sum(t.repaired_trade_id == trade.trade_id for t in state.portfolio.get_all_trades()) == 1
-        assert state.pending_data_availability_slot is None
-        assert state.last_cycle_at == RECEIPT_AT
-
+        correction, = (t for t in state.portfolio.get_all_trades() if t.repaired_trade_id == trade.trade_id)
+        assert "Credited 28.165784 USDC back to reserves" in correction.notes
+        assert "0xe0" in correction.notes
 
 
 def test_previous_rejection_cannot_authorise_another_retry() -> None:
