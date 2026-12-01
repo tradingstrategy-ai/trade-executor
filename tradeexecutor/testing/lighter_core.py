@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from eth_defi.abi import get_deployed_contract
+from eth_defi.lighter.deployment import fetch_lighter_priority_contract
 from eth_defi.lighter.constants import LIGHTER_API_URL, LIGHTER_L1_CONTRACT
 from eth_defi.lighter.execution import API_SUCCESS, LIGHTER_USDC_ASSET_ID
 from eth_defi.lighter.session import LighterSession
@@ -391,11 +392,11 @@ class FakeLighterCore:
         module = get_deployed_contract(web3, "safe-integration/TradingStrategyModuleV0.json", tx["to"])
         function, arguments = module.decode_function_input(tx["input"])
         target = Web3.to_checksum_address(next(value for value in arguments.values() if isinstance(value, str)))
-        if function.fn_name != "performCall" or target != Web3.to_checksum_address(LIGHTER_L1_CONTRACT):
+        priority = fetch_lighter_priority_contract(web3)
+        if function.fn_name != "performCall" or target != priority.address:
             return
         call_data = next(value for value in arguments.values() if isinstance(value, (bytes, bytearray)))
-        zk = get_deployed_contract(web3, "lighter/ZkLighter.json", target)
-        zk_function, zk_arguments = zk.decode_function_input(call_data)
+        zk_function, zk_arguments = priority.decode_function_input(call_data)
         if zk_function.fn_name == "withdraw":
             account_index = int(zk_arguments["_accountIndex"])
             amount = Decimal(int(zk_arguments["_baseAmount"])) / _USDC_SCALE
