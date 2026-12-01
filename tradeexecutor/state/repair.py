@@ -587,28 +587,26 @@ def repair_rejected_hypercore_deposit(
 ) -> TradeExecution:
     """Reverse a HyperCore vault deposit that HyperCore rejected after its receipt.
 
-    HyperCore can reject the final perp-to-vault ``vaultTransfer`` after its
-    HyperEVM receipt succeeded, leaving the USDC in the Safe's HyperCore perp
-    account. Hyper-AI trade #1931 (2026-11-29) was booked as a fill before
-    such rejections were detected; :py:meth:`tradeexecutor.ethereum.vault.hypercore_routing.HypercoreVaultRouting._settle_deposit`
-    marks the trade failed and retains its allocation until recovery. Either way
-    :py:func:`repair_trade` refuses it, because its capital is at risk. The
-    caller must hold the proof, as for :py:func:`repair_unmined_exchange_deposit`:
-    the explorer execution error, no ledger ``vaultDeposit`` and the amount
-    still in perp. The operator runbook
-    ``docs/runbooks/hypercore-rejected-deposit-recovery.md`` in the strategies
-    repository collects it, calls this from the ``console`` and then runs
-    ``correct-accounts``, which returns the perp USDC to the Safe.
+    Hyper-AI trade #1931 was booked as an opening fill although its USDC
+    remained in perp. Trade #1936 failed on a top-up and its position still
+    owned shares from earlier buys. Both need the same accounting correction:
+    give the rejected trade zero executed quantity and link it to a repair
+    trade, preserving the position's earlier fills. The incident transactions
+    and affected executor versions are in
+    `PR #1740 <https://github.com/tradingstrategy-ai/trade-executor/pull/1740>`_.
 
-    The counter-trade credits the deposit's verified return once, or the
-    planned reserve during legacy manual repair. The
-    capital-at-risk markers are cleared; ``hypercore_stranded_usdc`` stays as
-    audit metadata, which :py:func:`has_unresolved_hypercore_accounting`
-    ignores on a repaired trade. A frozen position is unfrozen, and an empty
-    open position closed. When the trade belongs to the pending HyperCore
-    decision slot, the slot is consumed as ``correct-accounts`` does after its
-    own deposit recovery: the executor then restarts at the next slot instead
-    of refusing, or replaying sibling trades that already executed.
+    The caller establishes custody before calling this state-only helper.
+    :py:meth:`tradeexecutor.ethereum.vault.hypercore_routing.HypercoreVaultRouting.recover_failed_trade`
+    verifies the Safe receipt and passes the net reserve credit. This excludes
+    bridge fees and USDC left in spot. In the legacy manual procedure the
+    operator proves the rejection and perp balance, credits the planned reserve
+    here, then sweeps and reconciles the Safe with ``correct-accounts``. See
+    the strategies runbook ``docs/runbooks/hypercore-rejected-deposit-recovery.md``.
+
+    Slot ownership depends on who completes recovery. After a halt the operator
+    first resolves unsent siblings and consumes the slot here to prevent a
+    replay. During live recovery the running cycle still owns those siblings
+    and completes its slot after the batch.
 
     :param state:
         State holding the trade. Modified in place; the caller saves it.
@@ -635,6 +633,8 @@ def repair_rejected_hypercore_deposit(
     if net_return is not None and not 0 < net_return <= trade.get_planned_reserve():
         raise ValueError("Verified reserve credit exceeds the rejected deposit allocation")
 
+    # The framework records the opposing TradeExecution and adjusts reserves
+    # together. A separate cash adjustment here would credit the return twice.
     portfolio = state.portfolio
     counter_trade = _repair_trade_accounting(portfolio, trade, reserve_credit=net_return)
     if net_return is not None:

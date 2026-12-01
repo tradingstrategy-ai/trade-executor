@@ -873,6 +873,10 @@ class EthereumExecution(ExecutionModel):
                     f"pair={trade.pair.get_ticker()}, revert_reason={trade.get_revert_reason()}, "
                     f"remaining_trade_ids={remaining_trade_ids}"
                 )
+                # After Hyper-AI trade #1936, three planned trades were still unsent. The
+                # protocol router can prove where the failed trade's cash went.
+                # Only its saved accounting repair makes it safe to continue
+                # this batch with the portfolio's updated spendable balance.
                 try:
                     routing_model.recover_failed_trade(state, trade)
                 except Exception as recovery_error:

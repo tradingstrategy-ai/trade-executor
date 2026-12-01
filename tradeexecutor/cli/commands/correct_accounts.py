@@ -848,6 +848,10 @@ def correct_accounts(
     # The transit hook can broadcast Safe actions, so validate unfinished
     # trades before building a universe or entering that hook.
     preflight_state_for_account_correction(state, allow_at_risk_hypercore_deposit=bool(at_risk_trades), allow_at_risk_hypercore_withdrawal=withdrawal is not None)
+    # PR #1740 checkpoints a signed return before the RPC sees it. After a
+    # crash that leg may still settle. An account-wide sweep or reserve
+    # adjustment here could move or credit the same principal a second time.
+    # Reconcile the saved hashes and the Safe receipt first.
     if any(t.other_data.get("hypercore_rejected_deposit_return") for t in at_risk_trades):
         raise RuntimeError(
             "A rejected HyperCore deposit return is unresolved. Reconcile the trade's saved return "

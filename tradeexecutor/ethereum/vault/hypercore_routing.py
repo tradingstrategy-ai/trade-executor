@@ -2002,10 +2002,17 @@ class HypercoreVaultRouting(RoutingModel):
     ) -> dict | None:
         """Match the signed vault action to the Safe's queue and execution.
 
-        Trade #1931 received an EVM receipt before HyperCore rejected it.
-        Use the raw USDC amount, receipt block time and previous execution to
-        distinguish subsequent submissions of the same action. Ambiguous
-        rejection evidence cannot authorise another submission.
+        In Hyper-AI trades #1931 and #1936, the successful HyperEVM receipt
+        identified the queued request. HyperCore reported the rejection under
+        a separate hash and block. The incident traces in
+        `PR #1740 <https://github.com/tradingstrategy-ai/trade-executor/pull/1740>`_
+        show both identifiers for each deposit.
+
+        Each retry uses the same Safe, vault and raw USDC amount, so those
+        fields alone would also match the previous rejection. Match this
+        receipt's CoreWriter event to the queue entry in its block second,
+        then require a later execution distinct from the preceding attempt.
+        An ambiguous match cannot authorise another transfer.
         """
         if self.is_testnet:
             return None
@@ -2093,9 +2100,18 @@ class HypercoreVaultRouting(RoutingModel):
     ) -> None:
         """Return the rejected trade's principal and book the verified Safe credit.
 
-        The sequential executor has already frozen the position. Save each
-        signed leg on the trade before sending it. If interrupted, the saved
-        return prevents a second transfer and supports manual reconciliation.
+        Hyper-AI trade #1936 left 186.392818 USDC in perp while position #569
+        still held its earlier vault shares. A full-position sale would dispose
+        of those shares. Refunding the trade in state while the cash was still
+        in perp would let a later buy spend reserves the Safe did not hold.
+
+        The sequential executor has already saved the failed trade and frozen
+        its position. Use the existing transit helpers to return this deposit's
+        principal through spot. Once the ledger, Safe balance and native USDC
+        transfer agree, :py:func:`tradeexecutor.state.repair.repair_rejected_hypercore_deposit`
+        records the linked counter-trade. A saved but incomplete return needs
+        reconciliation before either leg can be sent again. See the custody
+        evidence in `PR #1740 <https://github.com/tradingstrategy-ai/trade-executor/pull/1740>`_.
         """
         exhausted = trade.other_data.get("hypercore_rejected_deposit_exhausted")
         if exhausted is None or "hypercore_rejected_deposit_return" in trade.other_data:
@@ -2111,6 +2127,9 @@ class HypercoreVaultRouting(RoutingModel):
             principal, Decimal(exhausted["perp_baseline"]),
         ):
             raise RepairAborted("Rejected deposit funding changed before return")
+        # USDC has six decimals. The sub-unit remainder of a higher-precision
+        # reserve allocation never left the Safe and can be released with the
+        # verified receipt. A larger difference needs its own explanation.
         reserved = trade.reserve_currency_allocated
         rounding = reserved - principal
         if not 0 <= rounding < Decimal("0.000001"):
@@ -2143,6 +2162,9 @@ class HypercoreVaultRouting(RoutingModel):
         def broadcast_return(kind: str, fn: ContractFunction) -> str:
             tx = self._sign_module_call(fn, notes=f"Return rejected HyperCore deposit: {kind}")
             trade.blockchain_transactions.append(tx)
+            # A node may accept the signed transaction before the process sees
+            # its receipt. Keeping its hash and nonce on disk lets an operator
+            # resolve that exact leg after a crash without signing a duplicate.
             audit["submitted"][kind] = tx.tx_hash
             self.checkpoint_state()
             receipt = self._broadcast_and_confirm_settlement_tx(tx)
@@ -3263,6 +3285,9 @@ class HypercoreVaultRouting(RoutingModel):
                                 "See docs/runbooks/hypercore-rejected-deposit-recovery.md.",
                             )
                         elif previous_execution is not None:
+                            # Market gains on the shares already held can hide a
+                            # second rejection. Only a vaultDeposit for this
+                            # execution proves that the retry bought more shares.
                             ledger = transit.fetch_hypercore_ledger_since(self.safe_address, ts)
                             if execution is None or ledger is None or not any(
                                 row["hash"] == execution["hash"] and row["delta"].get("type") == "vaultDeposit"
@@ -3532,8 +3557,10 @@ class HypercoreVaultRouting(RoutingModel):
             report_failure(ts, state, trade, stop_on_execution_failure)
             return
 
-        # Repeat only the final CoreWriter action. Phase 2 is already funded
-        # and verified, and the original TradeExecution owns that allocation.
+        # In #1936 the full top-up had reached perp before the vault rejected
+        # it. Repeating the bridge or the spot-to-perp transfer would fund the
+        # same buy twice. All four possible submissions therefore share the
+        # original TradeExecution, its funding receipt and its reserve allocation.
         funded_since = ts
         rejected_attempts = []
         actual_deposit_human = raw_to_usdc(deposit_raw)
@@ -3563,6 +3590,9 @@ class HypercoreVaultRouting(RoutingModel):
                 rejected_attempts.append(execution)
                 trade.other_data["hypercore_deposit_rejections"] = rejected_attempts
                 self.checkpoint_state()
+                # HyperCore did not identify the failed validation in either
+                # incident. A repeat is allowed only while this principal is
+                # still attributable to the trade and the vault accepts buys.
                 if execution["error"] == "Unexpected action error":
                     try:
                         funded = self._deposit_retry_funding(funded_since, actual_deposit_human, perp_baseline)
