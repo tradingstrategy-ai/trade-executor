@@ -19,7 +19,7 @@ import pytest
 from eth_defi.provider.anvil import AnvilLaunch
 from eth_defi.testing.anvil_fork_pool import AnvilForkPool
 from eth_defi.testing.evm_snapshot_fixture import evm_snapshot_revert
-from eth_defi.testing.fork_blocks import ETHEREUM_MIDNIGHT_BLOCK
+from eth_defi.lighter.constants import LIGHTER_L1_CORE_MESSAGING_BLOCK
 from eth_defi.token import USDC_WHALE
 
 from tradeexecutor.exchange_account.lighter import LIGHTER_MASTER_ACCOUNT_ID
@@ -39,7 +39,7 @@ pytestmark = [
         reason="JSON_RPC_ETHEREUM and TRADING_STRATEGY_API_KEY are required",
     ),
     pytest.mark.warm_rpc_test_group,
-    pytest.mark.xdist_group("fork:ethereum:midnight"),
+    pytest.mark.xdist_group("fork:ethereum:lighter-upgrade"),
 ]
 
 #: Tutorial under test.
@@ -57,7 +57,7 @@ def anvil_ethereum(anvil_fork_pool: AnvilForkPool) -> AnvilLaunch:
     """Reset the shared fixed Ethereum fork around the test."""
     launch = anvil_fork_pool.get_launch(
         JSON_RPC_ETHEREUM,
-        ETHEREUM_MIDNIGHT_BLOCK,
+        LIGHTER_L1_CORE_MESSAGING_BLOCK,
         unlocked_addresses=[USDC_WHALE[1]],
         inherit_stdio=True,
     )
