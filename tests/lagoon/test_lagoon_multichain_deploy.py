@@ -119,7 +119,7 @@ def test_cli_lagoon_deploy_multichain_vault(
     - Two Anvil forks created externally (Arbitrum + Base)
     - CLI receives Anvil RPC URLs as JSON_RPC_ARBITRUM / JSON_RPC_BASE
     - STRATEGY_FILE drives the multichain universe
-    - Verifies deployment record: source chain + satellite chain
+    - Both chains omit the external vault library when grouped registration has no vaults
     """
 
     # Fund deployer with ETH on both forks
@@ -154,13 +154,17 @@ def test_cli_lagoon_deploy_multichain_vault(
     cli = get_command(app)
     mocker.patch.dict("os.environ", environment, clear=True)
 
-    cli.main(args=["lagoon-deploy-vault"], standalone_mode=False)
+    cli.main(args=["lagoon-deploy-vault", "--group-generic-vaults"], standalone_mode=False)
 
     # Read multichain deployment record
     deploy_record = json.load(vault_record_file.with_suffix(".json").open("rt"))
     assert deploy_record["multichain"] is True
     assert deploy_record["safe_salt_nonce"] == SAFE_SALT_NONCE
     assert len(deploy_record["deployments"]) == 2
+    for chain in deploy_record["deployments"].values():
+        assert chain["config"]["group_generic_vaults"] is True
+        assert chain["deployment_data"]["Group generic vaults"] is True
+        assert chain["deployment_data"]["ERC4626Lib linked"] is False
 
     # Source chain (Arbitrum) has a vault
     arb_dep = deploy_record["deployments"]["arbitrum"]

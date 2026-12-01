@@ -212,6 +212,9 @@ def test_cli_lagoon_deploy_vault(
         "safe-integration/TradingStrategyModuleV0.json",
         deployment_data["Trading strategy module"],
     )
+    assert deployment_data["Group generic vaults"] is False
+    assert deployment_data["ERC4626Lib linked"] is True
+    assert module.functions.supportsGenericVaultGroup().call() is True
     allowed, limit_enabled, _, _, max_settlement_amount, settlement_window, *_ = module.functions.getLagoonSettlementSafetyConfig(
         deployment_data["Vault"],
     ).call()
