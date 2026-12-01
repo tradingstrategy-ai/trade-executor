@@ -149,6 +149,18 @@ class RoutingModel(abc.ABC):
         if callback is not None:
             callback()
 
+    def recover_failed_trade(
+        self,
+        state: State,
+        trade: TradeExecution,
+    ) -> None:
+        """Attempt recovery after the executor has saved a failed trade.
+
+        A router moving funds must checkpoint signed actions before broadcast,
+        guard against duplicate returns and save the linked accounting repair.
+        The sequential batch continues only when the trade is repaired.
+        """
+
     @staticmethod
     def convert_address_dict_to_lower(address_dict) -> dict:
         """Convert all key addresses to lowercase to avoid mix up with Ethereum address checksums"""

@@ -5,6 +5,7 @@ withdraws live vault equity. Untracked vault dust remains the responsibility of
 ``hypercore_dust_claim``.
 """
 
+import datetime
 import logging
 import time
 from collections.abc import Callable
@@ -26,6 +27,7 @@ from eth_defi.hyperliquid.core_writer import (
 from eth_defi.provider.broken_provider import get_almost_latest_block_number
 from eth_defi.token import TokenDetails
 from eth_defi.trace import assert_transaction_success_with_explanation
+import requests
 from web3 import Web3
 
 
@@ -37,6 +39,7 @@ HYPERCORE_TRANSIT_RECOVERY_DUST_USDC = Decimal("0.50")
 POLL_INTERVAL = 2.0
 BALANCE_TIMEOUT = 60.0
 SAFE_GAS_LIMIT = 650_000
+HYPERLIQUID_INFO_PAGE_ROWS = 500
 
 
 @dataclass(slots=True)
@@ -59,6 +62,34 @@ class HypercoreTransitRecoveryAction:
     action_kind: str
     amount: Decimal
     reason: str
+
+
+def fetch_hypercore_ledger_since(safe_address: str, since: datetime.datetime) -> list[dict] | None:
+    """Read complete Safe ledger rows or return None when pagination is inconclusive."""
+    start_ms = int((since - datetime.datetime(1970, 1, 1)).total_seconds() * 1000)
+    ledger = []
+    seen = set()
+    # Time-range info responses are capped at 500 rows. Page forward from the
+    # last returned timestamp inclusively, as Hyperliquid documents, and drop
+    # rows already seen, so rows sharing a page's final millisecond are kept.
+    while True:
+        response = requests.post("https://api.hyperliquid.xyz/info", json={
+            "type": "userNonFundingLedgerUpdates", "user": safe_address, "startTime": start_ms,
+        }, timeout=15)
+        response.raise_for_status()
+        rows = response.json()
+        for row in rows:
+            key = (row["time"], row.get("hash"), repr(row["delta"]))
+            if key in seen:
+                continue
+            seen.add(key)
+            ledger.append(row)
+        if len(rows) < HYPERLIQUID_INFO_PAGE_ROWS:
+            return ledger
+        if rows[-1]["time"] <= start_ms:
+            # A full page within one millisecond cannot be paged further.
+            return None
+        start_ms = rows[-1]["time"]
 
 
 def get_spot_usdc_balances(spot_state) -> tuple[Decimal, Decimal]:
@@ -101,6 +132,7 @@ def plan_hypercore_transit_recovery_actions(
     snapshot: HypercoreTransitBalanceSnapshot,
     *,
     leave_dust: Decimal = HYPERCORE_TRANSIT_RECOVERY_DUST_USDC,
+    principal: Decimal | None = None,
 ) -> list[HypercoreTransitRecoveryAction]:
     """Plan recovery actions for Safe-level HyperCore spot/perp USDC.
 
@@ -114,7 +146,10 @@ def plan_hypercore_transit_recovery_actions(
     original spot balance also exceeds ``leave_dust``, it is planned as a
     separate later spot-to-EVM action.
 
-    This behaviour exists for HyperAI trade #1486 (Citadel, 2026-07-30;
+    For a rejected deposit, the caller supplies its verified USDC principal.
+    Both legs are limited to that amount and the fee margin comes from it.
+
+    The default sweep exists for HyperAI trade #1486 (Citadel, 2026-07-30;
     PR #1593). Its state snapshot predated the failed CoreWriter request, but
     the live account showed 48.884068 USDC newly present in perp. The default
     plan therefore uses authoritative live balances, not an incident marker or
@@ -134,6 +169,12 @@ def plan_hypercore_transit_recovery_actions(
     perp_recovery_amount = _positive_recovery_amount(
         snapshot.perp_withdrawable - leave_dust
     )
+    if principal is not None:
+        # This trade owns only its deposit principal. Keep any other perp or
+        # spot money in place and fund the bridge fee from that principal.
+        if not 0 < principal <= snapshot.perp_withdrawable:
+            return []
+        perp_recovery_amount = principal
     if perp_recovery_amount > 0:
         # HyperAI #1486 proved that a successful CoreWriter receipt can leave
         # the exact deposit amount in perp.  Bridge that same amount after the
@@ -149,6 +190,8 @@ def plan_hypercore_transit_recovery_actions(
             Decimal(0),
             HYPERCORE_BRIDGE_FEE_MARGIN - snapshot.spot_free_usdc,
         )
+        if principal is not None:
+            bridge_fee_shortfall = HYPERCORE_BRIDGE_FEE_MARGIN
         perp_to_evm_amount = perp_recovery_amount - bridge_fee_shortfall
         if perp_to_evm_amount > BALANCE_TOLERANCE:
             actions.extend(
@@ -157,8 +200,9 @@ def plan_hypercore_transit_recovery_actions(
                         action_kind="perp_to_spot",
                         amount=perp_recovery_amount,
                         reason=(
-                            f"Recover HyperCore perp USDC back to HyperCore spot, "
-                            f"leaving {leave_dust} USDC perp dust"
+                            "Move the rejected deposit principal to HyperCore spot"
+                            if principal is not None else
+                            f"Recover HyperCore perp USDC back to HyperCore spot, leaving {leave_dust} USDC perp dust"
                         ),
                     ),
                     HypercoreTransitRecoveryAction(
@@ -176,6 +220,9 @@ def plan_hypercore_transit_recovery_actions(
         # would strand a first leg and fail before accounting correction, e.g.
         # 0.521 USDC perp with no spot headroom becomes a 0.011 USDC bridge
         # after the required 0.01 margin.
+
+    if principal is not None:
+        return actions
 
     spot_recovery_amount = _positive_recovery_amount(
         snapshot.spot_free_usdc - leave_dust
@@ -301,6 +348,7 @@ def execute_perp_to_spot(
     session: HyperliquidSession,
     reserve_token: TokenDetails,
     amount: Decimal,
+    broadcast: Callable[[str, object], str] | None = None,
 ) -> str:
     """Recover stranded USDC from HyperCore perp back to spot."""
     safe_address = lagoon_vault.safe_address
@@ -320,7 +368,7 @@ def execute_perp_to_spot(
         hypercore_usdc_amount=reserve_token.convert_to_raw(amount),
         to_perp=False,
     )
-    tx_hash = broadcast_bound_call(web3, hot_wallet, fn)
+    tx_hash = broadcast("perp_to_spot", fn) if broadcast else broadcast_bound_call(web3, hot_wallet, fn)
     wait_for_spot_free_balance(
         session,
         safe_address,
@@ -338,6 +386,7 @@ def execute_spot_to_evm(
     session: HyperliquidSession,
     reserve_token: TokenDetails,
     amount: Decimal,
+    broadcast: Callable[[str, object], str] | None = None,
 ) -> str:
     """Recover stranded USDC from HyperCore spot back to HyperEVM."""
     safe_address = lagoon_vault.safe_address
@@ -367,7 +416,7 @@ def execute_spot_to_evm(
         lagoon_vault,
         evm_usdc_amount=reserve_token.convert_to_raw(withdraw_amount),
     )
-    tx_hash = broadcast_bound_call(web3, hot_wallet, fn)
+    tx_hash = broadcast("spot_to_evm", fn) if broadcast else broadcast_bound_call(web3, hot_wallet, fn)
     wait_for_evm_usdc_balance(
         reserve_token,
         safe_address,
@@ -386,6 +435,7 @@ def execute_hypercore_transit_recovery_actions(
     reserve_token: TokenDetails,
     actions: list[HypercoreTransitRecoveryAction],
     on_completed: Callable[[str, str], None] | None = None,
+    broadcast: Callable[[str, object], str] | None = None,
 ) -> list[str]:
     """Execute Safe-side HyperCore transit recovery actions in order."""
     executed: list[str] = []
@@ -398,6 +448,7 @@ def execute_hypercore_transit_recovery_actions(
                 session=session,
                 reserve_token=reserve_token,
                 amount=action.amount,
+                broadcast=broadcast,
             )
         elif action.action_kind == "spot_to_evm":
             tx_hash = execute_spot_to_evm(
@@ -407,6 +458,7 @@ def execute_hypercore_transit_recovery_actions(
                 session=session,
                 reserve_token=reserve_token,
                 amount=action.amount,
+                broadcast=broadcast,
             )
         else:
             raise NotImplementedError(

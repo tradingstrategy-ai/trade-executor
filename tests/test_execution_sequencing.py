@@ -101,6 +101,7 @@ def _make_trade(trade_id: int) -> MagicMock:
     trade.get_status.return_value = SimpleNamespace(value="planned")
     trade.is_paid_without_transaction.return_value = False
     trade.is_failed.return_value = False
+    trade.is_repaired.return_value = False
     trade.get_revert_reason.return_value = None
     return trade
 
