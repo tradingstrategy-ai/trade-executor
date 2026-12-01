@@ -1,8 +1,6 @@
 """Helper functions to translate Trading Strategy client data to trade executor data format."""
 from math import isnan
 
-import numpy as np
-
 from eth_defi.erc_4626.core import GENERIC_ERC4626_PROTOCOL_SLUG
 
 from tradeexecutor.state.identifier import AssetIdentifier, AssetType, TradingPairIdentifier, TradingPairKind
@@ -18,16 +16,6 @@ from tradingstrategy.vault import VaultMetadata
 
 
 LEGACY_UNKNOWN_VAULT_PROTOCOL_SLUG = "<protocol-not-yet-identified>"
-
-
-def _normalise_token_decimals(decimals: int | float) -> int | float:
-    """Restore integer token decimal counts when Pandas promotes them to floats.
-
-    Pass other values through so AssetIdentifier still rejects invalid counts.
-    """
-    if isinstance(decimals, (float, np.floating)) and decimals.is_integer():
-        return int(decimals)
-    return decimals
 
 
 def translate_token(
@@ -70,7 +58,7 @@ def translate_token(
         token.chain_id.value,
         token.address,
         token.symbol,
-        _normalise_token_decimals(token.decimals),
+        token.decimals,
         underlying=underlying,
         type=type,
         liquidation_threshold=liquidation_threshold,
@@ -152,13 +140,13 @@ def translate_trading_pair(dex_pair: DEXPair, cache: dict | None = None) -> Trad
         chain_id=base_chain_id,
         address=base_addr,
         token_symbol=dex_pair.base_token_symbol,
-        decimals=_normalise_token_decimals(base_token_decimals),
+        decimals=base_token_decimals,
     )
     quote = AssetIdentifier(
         chain_id=quote_chain_id,
         address=quote_addr,
         token_symbol=dex_pair.quote_token_symbol,
-        decimals=_normalise_token_decimals(dex_pair.quote_token_decimals),
+        decimals=dex_pair.quote_token_decimals,
     )
 
     if dex_pair.fee and isnan(dex_pair.fee):
