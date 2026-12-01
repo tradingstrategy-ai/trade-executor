@@ -862,6 +862,7 @@ def _serialise_lagoon_config(config: Any) -> dict[str, Any]:
         "use_forge": config.use_forge,
         "between_contracts_delay_seconds": config.between_contracts_delay_seconds,
         "group_generic_vaults": config.group_generic_vaults,
+        "link_erc4626_lib": config.link_erc4626_lib,
         "erc_4626_vaults": _serialise_erc_4626_vaults(config.erc_4626_vaults),
         "guard_only": config.guard_only,
         "existing_vault_address": config.existing_vault_address,
