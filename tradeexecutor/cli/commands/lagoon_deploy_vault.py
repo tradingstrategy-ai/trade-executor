@@ -861,6 +861,7 @@ def _serialise_lagoon_config(config: Any) -> dict[str, Any]:
         "verifier_url": config.verifier_url,
         "use_forge": config.use_forge,
         "between_contracts_delay_seconds": config.between_contracts_delay_seconds,
+        "group_generic_vaults": config.group_generic_vaults,
         "erc_4626_vaults": _serialise_erc_4626_vaults(config.erc_4626_vaults),
         "guard_only": config.guard_only,
         "existing_vault_address": config.existing_vault_address,
@@ -1320,6 +1321,7 @@ def lagoon_deploy_vault(
     uniswap_v2: bool = Option(False, envvar="UNISWAP_V2", help="Whitelist Uniswap v2"),
     uniswap_v3: bool = Option(False, envvar="UNISWAP_V3", help="Whitelist Uniswap v3"),
     cowswap: bool = Option(False, envvar="COWSWAP", help="Whitelist CoW Swap"),
+    group_generic_vaults: bool = Option(False, "--group-generic-vaults", help="Register generic ERC-4626 vaults using the fixed v7 guard policy"),
     erc_4626_vaults: str | None = Option(None, envvar="ERC_4626_VAULTS", help="Whitelist ERC-4626 vaults, a comma separated list of addresses"),
     verbose: bool = Option(False, envvar="VERBOSE", help="Extra verbosity with deploy commands"),
     performance_fee: int = Option(DEFAULT_PERFORMANCE_RATE, envvar="PERFORMANCE_FEE", help="Performance fee in BPS"),
@@ -1471,6 +1473,7 @@ def lagoon_deploy_vault(
             unit_testing=unit_testing,
             logger=logger,
             any_asset=any_asset,
+            group_generic_vaults=group_generic_vaults,
             whitelist_known_hyperliquid_vaults=whitelist_known_hyperliquid_vaults,
             max_settlement_amount=max_settlement_amount,
             settlement_window=lagoon_settlement_window,
@@ -1704,6 +1707,7 @@ def lagoon_deploy_vault(
         existing_vault_address=existing_vault_address,
         existing_safe_address=existing_safe_address,
         erc_4626_vaults=erc_4626_vaults,
+        group_generic_vaults=group_generic_vaults,
         factory_contract=lagoon_chain_config.factory_contract,
         from_the_scratch=lagoon_chain_config.from_the_scratch,
         cowswap=cowswap,
@@ -1978,6 +1982,7 @@ def _deploy_multichain(
     logger,
     any_asset: bool = False,
     whitelist_known_hyperliquid_vaults: bool = False,
+    group_generic_vaults: bool = False,
     max_settlement_amount: Decimal | None = None,
     settlement_window: int = DEFAULT_LAGOON_SETTLEMENT_WINDOW,
     trading_strategy_api_key: str | None = None,
@@ -2116,6 +2121,9 @@ def _deploy_multichain(
         performance_fee=performance_fee,
         management_fee=management_fee,
     )
+
+    for config in configs.values():
+        config.group_generic_vaults = group_generic_vaults
 
     proposal_contexts = {}
     if guard_only and not simulate and not manual_safe_migration:

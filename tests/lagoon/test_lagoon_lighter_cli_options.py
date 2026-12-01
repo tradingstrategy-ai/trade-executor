@@ -173,7 +173,8 @@ def test_lighter_cli_options_reach_strategy_deployment(
     monkeypatch.setenv("LOG_LEVEL", "disabled")
 
     # 2. Invoke the real Typer command with environment options.
-    get_command(app).main(args=["lagoon-deploy-vault"], standalone_mode=False)
+    get_command(app).main(args=["lagoon-deploy-vault", "--group-generic-vaults"], standalone_mode=False)
+    assert captured["group_generic_vaults"] is True
 
     # 3. Verify the selected key slot and generation flag are forwarded.
     assert captured["generate_lighter_api_key"] is True
