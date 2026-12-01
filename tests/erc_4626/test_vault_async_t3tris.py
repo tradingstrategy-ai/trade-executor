@@ -11,6 +11,7 @@ import os
 from collections.abc import Iterator
 from decimal import Decimal
 
+import flaky
 import pytest
 from web3 import Web3
 
@@ -59,6 +60,11 @@ def web3() -> Iterator[Web3]:
         launch.close(log_level=logging.ERROR)
 
 
+# Flaky since 2026-12-01: CI run 46748796556 timed out waiting for a fork
+# transaction receipt (TimeExhausted), while other fork tests in the run hit
+# pruned-node errors from dRPC. It passed in run 46733752883 and on the rerun.
+# A rerun gets a fresh Anvil process from the function-scoped fixture.
+@flaky.flaky
 @pytest.mark.timeout(300)
 def test_t3tris_guarded_async_round_trip(web3: Web3) -> None:
     """Shared routing must persist and claim T3tris tickets through Safe custody.

@@ -10,6 +10,7 @@ import os
 from decimal import Decimal
 from pathlib import Path
 
+import flaky
 import pytest
 from eth_account import Account
 from eth_defi.erc_4626.vault_protocol.lagoon.config import get_lagoon_chain_config
@@ -134,6 +135,11 @@ def _lighter_equity(total: Decimal) -> LighterEquity:
     )
 
 
+# Flaky since 2026-12-01: in the rerun of CI run 46748796556, dRPC answered a
+# lazy fork read with "old data not available due to pruning". It passed in the
+# first attempt. web3-ethereum-defi now retries this error in the fork proxy,
+# and a rerun starts from the fixture's snapshot of the shared fork.
+@flaky.flaky
 @pytest.mark.timeout(600)
 def test_cli_lagoon_lighter_cash_management_uses_normal_pipeline(
     anvil_ethereum: AnvilLaunch,
