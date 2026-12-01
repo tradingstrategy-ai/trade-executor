@@ -173,6 +173,7 @@ def test_build_multichain_artifact_payload_omits_safe_salt_nonce_when_reusing_ex
         safe_threshold=1,
         asset_managers=[asset_manager],
         guard_only=True,
+        link_erc4626_lib=True,
         existing_safe_address=safe_address,
         existing_vault_address=_addr(203),
         satellite_chain=False,
@@ -226,6 +227,7 @@ def test_build_multichain_artifact_payload_omits_safe_salt_nonce_when_reusing_ex
     assert f"{safe_address}.disableModule(0x0000000000000000000000000000000000000001, {old_guard_address})" in text_payload
     assert f"{safe_address}.enableModule({module_address})" in text_payload
     assert json_payload["deployment_mode"] == "guard redeploy"
+    assert json_payload["deployments"]["arbitrum"]["config"]["link_erc4626_lib"] is True
     assert json_payload["safe_salt_nonce"] is None
     assert json_payload["deployments"]["arbitrum"]["deployment_mode"] == "guard redeploy"
     assert json_payload["deployments"]["arbitrum"]["guard_migration"]["old_guard_address"] == old_guard_address

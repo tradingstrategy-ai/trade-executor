@@ -237,6 +237,8 @@ def test_multichain_private_record_survives_report_generation(tmp_path: Path) ->
         use_forge=False,
         between_contracts_delay_seconds=5,
         erc_4626_vaults=None,
+        group_generic_vaults=False,
+        link_erc4626_lib=None,
         guard_only=False,
         existing_vault_address=None,
         existing_safe_address=None,

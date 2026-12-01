@@ -116,8 +116,8 @@ def test_lighter_cli_options_reach_strategy_deployment(
     """Parse Lighter options through the registered Typer command.
 
     1. Replace network/bootstrap work with a small strategy-path stub.
-    2. Invoke the real Typer command with environment options.
-    3. Verify the selected key slot and generation flag are forwarded.
+    2. Invoke the Typer command with default and grouped vault registration.
+    3. Verify the vault policy, key slot and generation flag are forwarded.
     """
     # 1. Replace network/bootstrap work with a small strategy-path stub.
     captured = {}
@@ -172,10 +172,13 @@ def test_lighter_cli_options_reach_strategy_deployment(
     monkeypatch.setenv("UNIT_TESTING", "true")
     monkeypatch.setenv("LOG_LEVEL", "disabled")
 
-    # 2. Invoke the real Typer command with environment options.
+    # 2. Invoke the Typer command with default and grouped vault registration.
     get_command(app).main(args=["lagoon-deploy-vault"], standalone_mode=False)
+    assert captured["group_generic_vaults"] is False
+    get_command(app).main(args=["lagoon-deploy-vault", "--group-generic-vaults"], standalone_mode=False)
 
-    # 3. Verify the selected key slot and generation flag are forwarded.
+    # 3. Verify the vault policy, key slot and generation flag are forwarded.
+    assert captured["group_generic_vaults"] is True
     assert captured["generate_lighter_api_key"] is True
     assert captured["lighter_api_key_index"] == CUSTOM_LIGHTER_API_KEY_INDEX
     assert captured["private_json_path"] == tmp_path / "record.json"
