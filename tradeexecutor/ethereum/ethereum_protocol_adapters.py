@@ -38,8 +38,9 @@ from tradeexecutor.exchange_account.valuation import ExchangeAccountValuator
 from tradingstrategy.chain import ChainId
 from tradingstrategy.exchange import ExchangeUniverse, ExchangeType
 
-from tradeexecutor.state.identifier import AssetIdentifier, TradingPairIdentifier
+from tradeexecutor.state.identifier import TradingPairIdentifier
 from tradeexecutor.strategy.default_routing_options import TradeRouting
+from tradeexecutor.strategy.dex_data_translation import translate_token
 from tradeexecutor.strategy.generic.pair_configurator import PairConfigurator, ProtocolRoutingId, ProtocolRoutingConfig
 from tradeexecutor.strategy.generic.default_protocols import default_match_router, default_supported_routers
 from tradeexecutor.strategy.reserve_currency import ReserveCurrency
@@ -235,12 +236,7 @@ def create_uniswap_v3_adapter(
         reserve_asset = None
         for dex_pair in strategy_universe.data_universe.pairs.iterate_pairs():
             if dex_pair.chain_id == chain_id and dex_pair.exchange_id in exchange_ids:
-                reserve_asset = AssetIdentifier(
-                    chain_id=chain_id.value,
-                    address=dex_pair.quote_token_address,
-                    token_symbol=dex_pair.quote_token_symbol,
-                    decimals=dex_pair.quote_token_decimals,
-                )
+                reserve_asset = translate_token(dex_pair.get_quote_token(), require_decimals=False, type=None)
                 break
         if reserve_asset is None:
             reserve_asset = strategy_universe.get_reserve_asset()
