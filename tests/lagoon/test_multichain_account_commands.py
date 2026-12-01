@@ -14,6 +14,7 @@ from decimal import Decimal
 from functools import partial
 from unittest import mock
 
+import flaky
 import pytest
 from eth_defi.compat import native_datetime_utc_fromtimestamp
 from typer.main import get_command
@@ -194,6 +195,10 @@ def test_settled_accounts_and_atomic_correction(driver: MultiVaultStartDriver) -
     strategy.write_text(original_strategy)
 
 
+# Flaky since 2026-12-01: CI run 46748796556 timed out after 60 seconds while
+# deploying the fixture vault on its forks. It passed on the rerun. A rerun
+# deploys fresh forks through the function-scoped driver.
+@flaky.flaky
 def test_incomplete_account_observations(driver: MultiVaultStartDriver) -> None:
     """Refuse incomplete custody observations without altering financial state.
 

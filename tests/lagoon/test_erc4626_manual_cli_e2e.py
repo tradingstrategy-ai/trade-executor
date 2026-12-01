@@ -13,6 +13,7 @@ from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
+import flaky
 import pytest
 from eth_defi.erc_4626.vault_protocol.lagoon.vault import LagoonVault
 from eth_defi.hotwallet import HotWallet
@@ -99,6 +100,12 @@ def manual_environment(manual_runtime: tuple[dict, Web3], monkeypatch: MonkeyPat
             web3.provider.make_request("evm_revert", [snapshot])
 
 
+# Flaky since 2026-12-01: in CI run 46748796556, dRPC answered a lazy fork read
+# with "historical state ... is not available" and the module fixture failed.
+# The module passed on the rerun. web3-ethereum-defi now retries this error in
+# the fork proxy. A rerun restores the snapshot and state file, but cannot
+# rebuild the module-scoped deployment if its own setup fails.
+@flaky.flaky
 def test_perform_test_trade_erc4626_round_trip(manual_environment: dict, manual_runtime: tuple[dict, Web3]) -> None:
     """Run the manual tutorial matrix and return the investor capital through the public CLI.
 
@@ -166,6 +173,8 @@ def test_perform_test_trade_erc4626_round_trip(manual_environment: dict, manual_
     assert token.fetch_balance_of(wallet.address) == pytest.approx(Decimal(20) + protocol_cash_flow, abs=Decimal("0.000002"))
 
 
+# Flaky for the reason recorded above test_perform_test_trade_erc4626_round_trip.
+@flaky.flaky
 def test_erc4626_interrupted_buy_requires_reconciliation(manual_environment: dict, manual_runtime: tuple[dict, Web3], monkeypatch: MonkeyPatch) -> None:
     """Use normal state persistence and refuse to retry an unresolved deposit.
 
@@ -207,6 +216,8 @@ def test_erc4626_interrupted_buy_requires_reconciliation(manual_environment: dic
     assert [t.tx_hash for t in next(result.portfolio.get_all_trades()).blockchain_transactions] == hashes
 
 
+# Flaky for the reason recorded above test_perform_test_trade_erc4626_round_trip.
+@flaky.flaky
 def test_erc4626_refuses_ordinary_position_and_simulation_isolated(manual_environment: dict, manual_runtime: tuple[dict, Web3], monkeypatch: MonkeyPatch) -> None:
     """Refuse ordinary holdings and retain the source state after a failed simulation.
 

@@ -2,6 +2,7 @@
 
 from decimal import Decimal, localcontext
 
+import numpy as np
 import pytest
 
 from tradeexecutor.state.identifier import AssetIdentifier
@@ -42,3 +43,31 @@ def test_asset_conversion_preserves_raw_units(decimals: int, precision: int) -> 
             assert actual_raw == expected_raw
             assert asset.convert_to_decimal(actual_raw) == pytest.approx(amount, rel=0, abs=quantum)
             assert context.prec == precision
+
+
+def test_asset_identifier_restores_integral_float_decimals() -> None:
+    """Accept pair-data decimal counts that Pandas stored as floats.
+
+    The satellite-chain Uniswap v3 adapter builds its reserve asset straight
+    from ``DEXPair.quote_token_decimals``, bypassing pair translation, and
+    crashed the ECO executor at startup with USDC decimals of ``6.0``.
+
+    1. Construct assets with integral float and NumPy decimal counts.
+    2. Verify they keep exact integer counts and raw USDC units.
+    3. Verify fractional counts and NumPy durations are still rejected.
+    """
+    address = "0xaf88d065e77c8cc2239327c5edb3a432268e5831"
+
+    # 1. Construct assets with integral float and NumPy decimal counts.
+    for decimals in [6.0, np.float64(6.0), np.float32(6.0), np.int32(6), np.int64(6)]:
+        asset = AssetIdentifier(42161, address, "USDC", decimals)
+
+        # 2. Verify they keep exact integer counts and raw USDC units.
+        assert type(asset.decimals) is int
+        assert asset.decimals == 6
+        assert asset.convert_to_raw_amount(Decimal(1)) == 1_000_000
+
+    # 3. Verify fractional counts and NumPy durations are still rejected.
+    for decimals in [6.5, np.timedelta64(6, "ns")]:
+        with pytest.raises(AssertionError, match="Bad decimals"):
+            AssetIdentifier(42161, address, "USDC", decimals)
