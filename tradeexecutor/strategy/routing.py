@@ -149,6 +149,14 @@ class RoutingModel(abc.ABC):
         if callback is not None:
             callback()
 
+    def recover_failed_trade(
+        self,
+        state: State,
+        trade: TradeExecution,
+        expire_remaining: Callable[[], None],
+    ) -> None:
+        """Allow a router to recover a checkpointed failure before the batch halts."""
+
     @staticmethod
     def convert_address_dict_to_lower(address_dict) -> dict:
         """Convert all key addresses to lowercase to avoid mix up with Ethereum address checksums"""

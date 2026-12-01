@@ -325,39 +325,31 @@ is no requirement to spend the full minute. On
 unverified acceptance it skips optional HYPE/USD price telemetry so another
 Info retry window cannot postpone accounting; gas units are still recorded.
 
-When equity does not confirm, `_fetch_rejected_vault_deposit()` reads the
-Safe's recent actions from the Hyperliquid explorer (`userDetails` at
-`rpc.hyperliquid.xyz/explorer`, mainnet only), the only public source of a
-HyperCore execution error. A `vaultTransfer` deposit by the Safe to the same
-vault for the exact raw amount, executed between ten seconds before and two
-minutes after the phase-3 receipt, that carries an `error` is a
-**rejection**. Anything else, including an unavailable explorer, keeps the
-advisory booking above, so an outage cannot halt trading.
+When the first equity observation cannot confirm a deposit,
+`_find_deposit_execution()` reads the Safe's recent mainnet explorer actions.
+It matches the exact CoreWriter payload in the HyperEVM receipt to a unique
+queue/execution pair for the Safe, vault, direction and amount. The queue
+appears in the receipt's EVM second and the execution appears in a later Core
+block. An unobservable first submission retains the existing advisory
+behaviour. Once the executor has seen a rejection and retried, a later fill
+requires Core ledger proof. An ambiguous attempt stops with the allocation
+retained.
 
-Known limits of this check: equity movement that meets the confirmation
-threshold skips the explorer read, and an equity read error that ends the
-observation within a few seconds can read the explorer before HyperCore has
-executed the action. Both cases keep the advisory `UNVERIFIED` booking, which
-the manual repair below can reverse. The read uses the routing's
-`HyperliquidSession`, whose adapter retries can extend it beyond its
-15-second per-request timeout during an outage.
+A confirmed `Unexpected action error` can retry the perp-to-vault step
+three times after verifying the original spot-to-perp credit, available perp
+balance and vault admission. Each attempt checkpoints the signed transaction
+and logs the EVM and Core identifiers and RPC. A fourth confirmed rejection
+follows the existing sequential failure and freeze path. For eligible
+reserve-funded buys, that path then returns only the trade's principal
+through the existing transit recovery, verifies the Safe receipt and records
+one linked repair for the net amount. The batch still halts. Uncertain return
+legs retain the allocation and block account correction until reconciled.
 
-**Production incident (Hyper-AI trade #1931, Gucky_4coin_2dot5x vault,
-2026-11-29).** HyperCore rejected a 591.379335 USDC `vaultTransfer` with
-`Unexpected action error` after its receipt succeeded. The advisory policy
-booked it as a fill; valued against 6.5 USDC of old dust in the vault, the
-position showed −98.9%, and the USDC sat unbooked in perp. A rejection is now
-failed like a reverted phase-3 receipt: no fill, the allocation retained as
-`hypercore_perp` stranded USDC, and the failure diagnosis for phase
-`deposit_perp_to_vault_rejected`, whose original error carries the execution
-hash, HyperCore's error and the runbook path. It becomes the trade's revert
-reason and the sequential halt message.
+Hyper-AI trades #1931 (Gucky_4coin_2dot5x, 591.379335 USDC) and #1936
+(Buyback Spread Engine, 186.392818 USDC) established this rejection pattern
+after successful HyperEVM receipts. The protocol validation reason is
+unknown. [Implementation tracker](https://github.com/tradingstrategy-ai/trade-executor/issues/1739)
 
-Recovery is manual. After verifying the rejection by hand, an operator calls
-`repair_rejected_hypercore_deposit()` in `tradeexecutor/state/repair.py` from
-the console, then runs `correct-accounts` to return the perp USDC to the Safe.
-The helper credits the planned reserve once, clears the capital-at-risk
-markers, unfreezes or closes the position and consumes a halted decision slot.
 The operator runbook is `docs/runbooks/hypercore-rejected-deposit-recovery.md`
 in the strategies repository.
 

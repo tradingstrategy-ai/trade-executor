@@ -866,12 +866,22 @@ class EthereumExecution(ExecutionModel):
 
             if trade.is_failed():
                 remaining_trade_ids = [remaining.trade_id for remaining in trades[idx:]]
-                raise ExecutionHaltableIssue(
+                halt = ExecutionHaltableIssue(
                     "Sequential trade execution stopped after trade failure. "
                     f"Failed trade_id={trade.trade_id}, route={trade.route or '-'}, "
                     f"pair={trade.pair.get_ticker()}, revert_reason={trade.get_revert_reason()}, "
                     f"remaining_trade_ids={remaining_trade_ids}"
                 )
+                try:
+                    routing_model.recover_failed_trade(
+                        state, trade, lambda: _expire_planned_trades(state, trades[idx:]),
+                    )
+                except Exception as recovery_error:
+                    logger.error(
+                        "Automatic recovery of failed trade #%s stopped (%s); inspect the saved trade before resuming",
+                        trade.trade_id, type(recovery_error).__name__,
+                    )
+                raise halt
 
             if trade.pair.is_lighter_pool() and trade.is_vault_settlement_in_flight():
                 # One operation owns the dedicated account until it settles.

@@ -148,6 +148,7 @@ def test_deposit_confirmation_timeout_accepts_submitted_amount_with_warning(
         action_order.append("perp_to_vault")
         # Crucially do not debit perp or increase vault_equity. This is the
         # asynchronous HyperCore no-op the old bundled transaction concealed.
+        mock_trade.blockchain_transactions.append(phase3_tx)
         return phase3_tx, {"status": 1, "blockNumber": 102}
 
     def confirm_unchanged_vault(session: MagicMock, **kwargs) -> UserVaultEquity:

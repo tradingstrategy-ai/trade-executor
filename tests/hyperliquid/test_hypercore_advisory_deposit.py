@@ -13,9 +13,12 @@ from unittest.mock import MagicMock, patch
 import pytest
 import requests
 from eth_defi.hyperliquid.api import HypercoreDepositVerificationError, UserVaultEquity
+from eth_defi.hyperliquid.core_writer import CORE_WRITER_ADDRESS, USDC_SYSTEM_ADDRESS, encode_vault_deposit
 from hexbytes import HexBytes
+from web3 import HTTPProvider
 
 from tradeexecutor.ethereum.execution import EthereumExecution
+from tradeexecutor.ethereum.vault import hypercore_transit_recovery as transit
 from tradeexecutor.ethereum.vault.hypercore_routing import HypercoreVaultRouting
 from tradeexecutor.ethereum.vault.hypercore_vault import HLP_VAULT_ADDRESS, create_hypercore_vault_pair
 from tradeexecutor.state.blockhain_transaction import BlockchainTransaction
@@ -39,6 +42,7 @@ DEPOSIT_ACTION = {"type": "vaultTransfer", "vaultAddress": HLP_VAULT_ADDRESS["ma
 
 #: Another vault, for a sibling trade of the same decision cycle.
 SIBLING_VAULT = "0x73f6553d3a6b570ab37957b32a75c7fc0ebff6e9"
+SAFE_ADDRESS = "0x1111111111111111111111111111111111111111"
 
 
 @dataclass
@@ -59,6 +63,11 @@ def _execute_two_top_ups(
     first_observation: object,
     explorer_txs: list[dict] | None = None,
     sibling_vault: str | None = None,
+    *,
+    retry_outcomes: list[str | None] | None = None,
+    interrupt_return: bool = False,
+    opening_deposit: bool = False,
+    missing_safe_credit: bool = False,
 ) -> TopUpRun:
     """Settle top-ups, by default 28.175784 and 10 USDC, of an existing 11,144.875437 USDC holding.
 
@@ -83,36 +92,124 @@ def _execute_two_top_ups(
     usdc = AssetIdentifier(999, "0x0000000000000000000000000000000000000002", "USDC", 6)
     pair = create_hypercore_vault_pair(quote=usdc, vault_address=HLP_VAULT_ADDRESS["mainnet"], internal_id=1)
     state = State()
+    if retry_outcomes:
+        state.pending_data_availability_slot = RECEIPT_AT
     reserve = state.portfolio.initialise_reserves(usdc, reserve_token_price=1.0)
     reserve.quantity = Decimal(500)
-    position, opening, _ = state.create_trade(RECEIPT_AT, pair, quantity=None, reserve=Decimal("11144.875437"), assumed_price=1.0, trade_type=TradeType.rebalance, reserve_currency=usdc, reserve_currency_price=1.0)
-    opening.mark_success(RECEIPT_AT, 1.0, Decimal("11144.875437"), Decimal("11144.875437"), 0, 0, force=True)
+    if not opening_deposit:
+        _, opening, _ = state.create_trade(RECEIPT_AT, pair, quantity=None, reserve=Decimal("11144.875437"), assumed_price=1.0, trade_type=TradeType.rebalance, reserve_currency=usdc, reserve_currency_price=1.0)
+        opening.mark_success(RECEIPT_AT, 1.0, Decimal("11144.875437"), Decimal("11144.875437"), 0, 0, force=True)
     second_pair = create_hypercore_vault_pair(quote=usdc, vault_address=sibling_vault, internal_id=2) if sibling_vault else pair
     trades: list[TradeExecution] = []
     for trade_pair, amount in ((pair, Decimal("28.175784")), (second_pair, Decimal("10"))):
-        _, trade, _ = state.create_trade(RECEIPT_AT, trade_pair, quantity=None, reserve=amount, assumed_price=1.0, trade_type=TradeType.rebalance, reserve_currency=usdc, reserve_currency_price=1.0)
+        position, trade, _ = state.create_trade(RECEIPT_AT, trade_pair, quantity=None, reserve=amount, assumed_price=1.0, trade_type=TradeType.rebalance, reserve_currency=usdc, reserve_currency_price=1.0)
         trades.append(trade)
 
     routing = object.__new__(HypercoreVaultRouting)
     routing.web3 = MagicMock()
+    routing.web3.provider = HTTPProvider("https://evm.example/private-rpc-key")
     routing.deployer = MagicMock()
     routing.lagoon_vault = MagicMock()
-    routing.lagoon_vault.safe_address = "0xSAFE"
+    routing.lagoon_vault.safe_address = SAFE_ADDRESS
+    safe_address = routing.lagoon_vault.safe_address
+    reserve_token = routing.lagoon_vault.underlying_token
+    reserve_token.convert_to_raw.side_effect = lambda amount: int(amount * 1_000_000)
+    reserve_token.contract.events.Transfer.return_value.get_logs.return_value = [] if missing_safe_credit else [{
+        "transactionHash": HexBytes("0xe0"), "args": {"value": 28_165_784},
+    }]
     routing.chain_id = 999
     routing.simulate = False
     routing.is_testnet = False
     routing._session = MagicMock()
     routing._session.post.return_value.json.return_value = {"txs": explorer_txs or []}
     phase2 = BlockchainTransaction(tx_hash="0xbbb", status=True)
-    phase3 = BlockchainTransaction(tx_hash="0xccc", status=True)
     baseline = UserVaultEquity(pair.pool_address, Decimal("11144.875437"), datetime.datetime(2030, 1, 1))
     confirmed = UserVaultEquity(pair.pool_address, Decimal("11173.051221"), datetime.datetime(2030, 1, 1))
-    verification = MagicMock(side_effect=[first_observation, confirmed])
+    verification = MagicMock(side_effect=(
+        [first_observation] * len(retry_outcomes) + [confirmed] if retry_outcomes else [first_observation, confirmed]
+    ))
+    phase3_attempts = []
+    funded = Decimal("28.175784")
+    fee = Decimal("0.001")
+    pending_return = {}
+
+    def sign(fn, *, notes, logical_function_name=None):
+        tx = BlockchainTransaction(tx_hash=f"0xccc{len(phase3_attempts) + 1}", status=True, notes=notes)
+        if notes.startswith("Return"):
+            tx.tx_hash = "0xddd1" if notes.endswith("perp_to_spot") else "0xddd2"
+        else:
+            phase3_attempts.append(tx)
+        return tx
+
+    def receipt_for(tx):
+        return {"status": 1, "blockNumber": 101 + len(phase3_attempts)}
+
+    def block_timestamp(web3, block):
+        return RECEIPT_AT + datetime.timedelta(seconds=(block - 102) * 10 if retry_outcomes and block > 102 else 0)
+
+    def explorer_response(url, **kwargs):
+        response = MagicMock()
+        if not retry_outcomes or kwargs["json"].get("type") != "userDetails":
+            response.json.return_value = {"txs": explorer_txs or []}
+            return response
+
+        rows = []
+        for index, error in enumerate(retry_outcomes[:len(phase3_attempts)]):
+            enqueue_time = RECEIPT_MS + max(0, index) * 10_000
+            rows.extend([
+                {"time": enqueue_time, "block": 200 + index * 10, "user": safe_address.lower(),
+                 "hash": f"0xqueue{index}", "error": None, "action": DEPOSIT_ACTION},
+                {"time": enqueue_time + 4000, "block": 201 + index * 10, "user": safe_address.lower(),
+                 "hash": f"0xexecution{index}", "error": error, "action": DEPOSIT_ACTION},
+            ])
+        response.json.return_value = {"txs": list(reversed(rows))}
+        return response
+
+    def read_ledger(safe_address, since):
+        if pending_return:
+            return [
+                {"delta": {"type": "accountClassTransfer", "toPerp": False, "usdc": str(funded)}},
+                {"delta": {"type": "send", "destination": USDC_SYSTEM_ADDRESS, "token": "USDC",
+                           "feeToken": "USDC", "amount": str(funded - Decimal("0.01")), "fee": str(fee)}},
+            ]
+        if since > RECEIPT_AT and retry_outcomes and retry_outcomes[len(phase3_attempts) - 1] is None:
+            return [{"hash": f"0xexecution{len(phase3_attempts) - 1}",
+                     "delta": {"type": "vaultDeposit", "vault": pair.pool_address, "usdc": str(funded)}}]
+        return [{"delta": {"type": "accountClassTransfer", "toPerp": True, "usdc": str(funded)}}]
+
+    def transit_snapshot(**kwargs):
+        if pending_return:
+            return transit.HypercoreTransitBalanceSnapshot(
+                SAFE_ADDRESS, Decimal("100") + funded - Decimal("0.01"), Decimal("1.009"),
+                Decimal("1.009"), Decimal("1"), Decimal("1"), 0,
+            )
+        return transit.HypercoreTransitBalanceSnapshot(
+            SAFE_ADDRESS, Decimal("100"), Decimal(1), Decimal(1), funded + Decimal(1), funded + Decimal(1), 0,
+        )
+
+    def return_spot(**kwargs):
+        return kwargs["broadcast"]("perp_to_spot", None)
+
+    def return_evm(**kwargs):
+        tx_hash = kwargs["broadcast"]("spot_to_evm", None)
+        if interrupt_return:
+            raise TimeoutError("Safe receipt timed out")
+        pending_return["tx"] = tx_hash
+        return tx_hash
+
+    routing._session.post.side_effect = explorer_response
+    routing.check_trade_before_execution = MagicMock(return_value=None)
+    writer = MagicMock()
+    writer.events.RawAction.return_value.process_receipt.return_value = [{
+        "address": CORE_WRITER_ADDRESS,
+        "args": {"sender": safe_address, "data": encode_vault_deposit(pair.pool_address, DEPOSIT_ACTION["usd"])},
+    }]
 
     execution = MagicMock(spec=EthereumExecution)
     execution.max_slippage = None
     router = MagicMock()
     router.check_trade_before_execution.return_value = None
+    router.recover_failed_trade.side_effect = routing.recover_failed_trade
 
     def prepare(**kwargs: object) -> None:
         """Model the existing durable bridge marker before any broadcast."""
@@ -133,15 +230,24 @@ def _execute_two_top_ups(
     router.setup_trades.side_effect = prepare
     execution._execute_trade_batch.side_effect = settle
     with (
-        patch("tradeexecutor.ethereum.vault.hypercore_routing.get_block_timestamp", return_value=RECEIPT_AT),
+        patch("tradeexecutor.ethereum.vault.hypercore_routing.get_block_timestamp", side_effect=block_timestamp),
+        patch("tradeexecutor.ethereum.vault.hypercore_routing.get_core_writer_contract", return_value=writer),
+        patch.object(transit, "fetch_hypercore_ledger_since", side_effect=read_ledger),
+        patch.object(transit, "fetch_hypercore_transit_balances", side_effect=transit_snapshot),
+        patch.object(transit, "execute_perp_to_spot", side_effect=return_spot),
+        patch.object(transit, "execute_spot_to_evm", side_effect=return_evm),
         patch("tradeexecutor.ethereum.vault.hypercore_routing.wait_for_evm_escrow_clear"),
         patch("tradeexecutor.ethereum.vault.hypercore_routing.fetch_user_vault_equity", return_value=baseline),
         patch("tradeexecutor.ethereum.vault.hypercore_routing.wait_for_vault_deposit_confirmation", verification),
         patch.object(routing, "_fetch_safe_spot_free_usdc_balance", return_value=Decimal("28.183913")),
-        patch.object(routing, "_fetch_safe_perp_withdrawable_balance", return_value=Decimal("3.498677")),
+        patch.object(routing, "_fetch_safe_perp_withdrawable_balance",
+                     side_effect=([Decimal(1)] + [funded + Decimal(1)] * 5 + [Decimal(1)]) if retry_outcomes else None,
+                     return_value=Decimal("3.498677")),
         patch.object(routing, "_wait_for_deposit_spot_to_perp_transfer"),
         patch.object(routing, "_broadcast_deposit_spot_to_perp", return_value=(phase2, {"status": 1, "blockNumber": 101})),
-        patch.object(routing, "_broadcast_deposit_perp_to_vault", return_value=(phase3, {"status": 1, "blockNumber": 102})),
+        patch.object(routing, "_sign_module_call", side_effect=sign),
+        patch.object(routing, "_broadcast_and_confirm_settlement_tx", side_effect=receipt_for),
+        patch("tradeexecutor.ethereum.vault.hypercore_routing.build_hypercore_deposit_to_vault_call"),
         patch.object(routing, "_fetch_hype_usd_price", return_value=30.0) as price_read,
     ):
         try:
@@ -210,7 +316,7 @@ def test_advisory_deposit_preserves_accounting_and_sequential_progress(observati
     else:
         assert len(warnings) == 1
         assert "28.175784" in warnings[0]
-        assert "0xSAFE" in warnings[0] and "0xccc" in warnings[0]
+        assert SAFE_ADDRESS in warnings[0] and "0xccc" in warnings[0]
         assert warnings[0] in saved.notes
         assert run.price_read.call_count == 1
 
@@ -235,8 +341,8 @@ def test_rejected_vault_deposit_fails_and_is_repaired(caplog: pytest.LogCaptureF
     # execution with one, as it did for trade #1931.
     falling = HypercoreDepositVerificationError("could not be verified within 60.0s")
     run = _execute_two_top_ups(falling, [
-        {"time": RECEIPT_MS, "user": "0xsafe", "hash": "0xqueued", "error": None, "action": DEPOSIT_ACTION},
-        {"time": RECEIPT_MS + 4000, "user": "0xsafe", "hash": "0xexecution", "error": "Unexpected action error", "action": DEPOSIT_ACTION},
+        {"time": RECEIPT_MS, "block": 200, "user": SAFE_ADDRESS, "hash": "0xqueued", "error": None, "action": DEPOSIT_ACTION},
+        {"time": RECEIPT_MS + 4000, "block": 201, "user": SAFE_ADDRESS, "hash": "0xexecution", "error": "Unexpected action error", "action": DEPOSIT_ACTION},
     ], sibling_vault=SIBLING_VAULT)
 
     # 2. Nothing reached the vault: no fill, the executor halts before the
@@ -253,7 +359,7 @@ def test_rejected_vault_deposit_fails_and_is_repaired(caplog: pytest.LogCaptureF
     assert trade.other_data["hypercore_stranded_usdc"]["location"] == "hypercore_perp"
     assert has_unresolved_hypercore_accounting(trade)
     reason = trade.get_revert_reason()
-    for expected in ("deposit_perp_to_vault_rejected", "0xexecution", "Unexpected action error", "0xccc", "docs/runbooks/hypercore-rejected-deposit-recovery.md"):
+    for expected in ("deposit_perp_to_vault_rejected", "0xexecution", "Unexpected action error", "0xccc1", "docs/runbooks/hypercore-rejected-deposit-recovery.md"):
         assert expected in reason
     assert not [record for record in caplog.records if record.message.startswith("UNVERIFIED")]
     with pytest.raises(RuntimeError, match="already created trades"):
@@ -275,6 +381,94 @@ def test_rejected_vault_deposit_fails_and_is_repaired(caplog: pytest.LogCaptureF
     assert state.pending_data_availability_slot is None
     assert state.last_cycle_at == RECEIPT_AT
     assert calculate_hypercore_slot_schedule(RECEIPT_AT + datetime.timedelta(days=1), CycleDuration.cycle_2d, state) > RECEIPT_AT
+
+
+
+@pytest.mark.parametrize("rejections", [1, 2, 3])
+def test_retried_deposit_uses_one_allocation_and_one_fill(rejections: int, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level("INFO")
+    run = _execute_two_top_ups(
+        HypercoreDepositVerificationError("price observation timed out"),
+        sibling_vault=SIBLING_VAULT,
+        retry_outcomes=["Unexpected action error"] * rejections + [None],
+    )
+    first, sibling = run.trades
+    assert run.halt is None
+    assert first.is_success() and sibling.is_success()
+    assert len(first.blockchain_transactions) == 3 + rejections
+    assert len(first.other_data["hypercore_deposit_rejections"]) == rejections
+    assert run.reserve.quantity == Decimal("461.824216")
+    assert first.executed_quantity == Decimal("28.175784")
+    assert any(
+        f"attempt {rejections + 1}/4" in record.message
+        and "evm_block" in record.message and "core_block" in record.message and "evm_rpc evm.example" in record.message
+        for record in caplog.records
+    )
+    assert "private-rpc-key" not in caplog.text
+
+
+@pytest.mark.parametrize(("interrupt_return", "opening_deposit", "missing_safe_credit"), [
+    (False, False, False),
+    (False, True, False),
+    (True, False, False),
+    (False, False, True),
+])
+def test_exhausted_deposit_returns_only_its_cash(
+    interrupt_return: bool,
+    opening_deposit: bool,
+    missing_safe_credit: bool,
+) -> None:
+    run = _execute_two_top_ups(
+        HypercoreDepositVerificationError("price observation timed out"),
+        sibling_vault=SIBLING_VAULT,
+        retry_outcomes=["Unexpected action error"] * 4,
+        interrupt_return=interrupt_return,
+        opening_deposit=opening_deposit,
+        missing_safe_credit=missing_safe_credit,
+    )
+    state = State.from_json(run.state.to_json())
+    trade = state.portfolio.get_trade_by_id(run.trades[0].trade_id)
+    assert run.halt is not None
+    assert len(trade.other_data["hypercore_deposit_rejections"]) == 4
+    audit = trade.other_data["hypercore_rejected_deposit_return"]
+    assert set(audit["submitted"]) == {"perp_to_spot", "spot_to_evm"}
+    assert run.trades[1].get_status() == TradeStatus.expired
+    if interrupt_return or missing_safe_credit:
+        assert trade.get_status() == TradeStatus.failed
+        assert has_unresolved_hypercore_accounting(trade)
+        assert set(audit["completed"]) == ({"perp_to_spot"} if interrupt_return else {"perp_to_spot", "spot_to_evm"})
+        assert state.pending_data_availability_slot == RECEIPT_AT
+        assert state.portfolio.get_default_reserve_position().quantity == Decimal("471.824216")
+    else:
+        assert trade.get_status() == TradeStatus.repaired
+        assert trade.failed_at is not None
+        assert not has_unresolved_hypercore_accounting(trade)
+        assert audit["safe_credit_tx"] == "0xe0"
+        assert state.portfolio.get_default_reserve_position().quantity == Decimal("499.99")
+        position = state.portfolio.get_position_by_id(trade.position_id)
+        if opening_deposit:
+            assert position.is_closed() and position.get_quantity() == 0
+        else:
+            assert position.get_quantity() == Decimal("11144.875437")
+        assert sum(t.repaired_trade_id == trade.trade_id for t in state.portfolio.get_all_trades()) == 1
+        assert state.pending_data_availability_slot is None
+        assert state.last_cycle_at == RECEIPT_AT
+
+
+
+def test_previous_rejection_cannot_authorise_another_retry() -> None:
+    run = _execute_two_top_ups(
+        HypercoreDepositVerificationError("price observation timed out"),
+        sibling_vault=SIBLING_VAULT,
+        retry_outcomes=["Unexpected action error"],
+    )
+    first, sibling = run.trades
+    assert run.halt is not None and first.is_failed()
+    assert len(first.blockchain_transactions) == 4
+    assert len(first.other_data["hypercore_deposit_rejections"]) == 1
+    assert first.other_data["hypercore_stranded_usdc"]["location"] == "hypercore_perp_or_vault"
+    assert sibling.get_status() == TradeStatus.planned
+    assert run.reserve.quantity == Decimal("471.824216")
 
 
 def test_repair_rejected_deposit_reverses_booked_fill() -> None:

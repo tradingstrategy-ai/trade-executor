@@ -26,9 +26,6 @@ from tradeexecutor.state.trade import HYPERCORE_STRANDED_USDC_KEY, TradeExecutio
 
 logger = logging.getLogger(__name__)
 
-#: Row cap of Hyperliquid time-range info responses; a full page means more rows follow.
-HYPERLIQUID_INFO_PAGE_ROWS = 500
-
 #: ``hypercore_failure_diagnosis`` prefixes written when phase 1 never reached perp.
 PHASE1_PERP_WAIT_DIAGNOSES = ("HyperCore phase1_perp_wait:", "HyperCore phase1_retry_perp_wait:")
 
@@ -50,42 +47,15 @@ class PartialWithdrawalRecovery:
 
 
 def fetch_vault_withdrawals_since(safe_address: str, vault_address: str, since: datetime.datetime) -> list[dict] | None:
-    """Return the Safe's HyperCore ``vaultWithdraw`` ledger rows for one vault.
-
-    A paid ``vaultTransfer`` withdrawal always writes such a row, so their
-    absence is action-specific evidence that a timed-out request never paid.
-
-    :param safe_address: Safe whose ledger is read.
-    :param vault_address: HyperCore vault the trade withdrew from.
-    :param since: Naive UTC time before the withdrawal was broadcast.
-    :return: Matching ledger deltas, newest last, or ``None`` when pagination
-        cannot prove the history is complete.
-    """
-    start_ms = int((since - datetime.datetime(1970, 1, 1)).total_seconds() * 1000)
-    withdrawals = []
-    seen = set()
-    # Time-range info responses are capped at 500 rows. Page forward from the
-    # last returned timestamp inclusively, as Hyperliquid documents, and drop
-    # rows already seen, so rows sharing a page's final millisecond are kept.
-    while True:
-        response = requests.post("https://api.hyperliquid.xyz/info", json={
-            "type": "userNonFundingLedgerUpdates", "user": safe_address, "startTime": start_ms,
-        }, timeout=15)
-        response.raise_for_status()
-        rows = response.json()
-        for row in rows:
-            key = (row["time"], row.get("hash"), repr(row["delta"]))
-            if key in seen:
-                continue
-            seen.add(key)
-            if row["delta"].get("type") == "vaultWithdraw" and row["delta"].get("vault", "").lower() == vault_address.lower():
-                withdrawals.append(row["delta"])
-        if len(rows) < HYPERLIQUID_INFO_PAGE_ROWS:
-            return withdrawals
-        if rows[-1]["time"] == start_ms:
-            # A full page within one millisecond cannot be paged further.
-            return None
-        start_ms = rows[-1]["time"]
+    """Return vault withdrawal deltas or None when the ledger is incomplete."""
+    ledger = transit.fetch_hypercore_ledger_since(safe_address, since)
+    if ledger is None:
+        return None
+    return [
+        row["delta"] for row in ledger
+        if row["delta"].get("type") == "vaultWithdraw"
+        and row["delta"].get("vault", "").lower() == vault_address.lower()
+    ]
 
 
 def clear_rejected_first_stage_withdrawals(

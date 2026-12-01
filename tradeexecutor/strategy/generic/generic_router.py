@@ -3,7 +3,7 @@
 See :py:mod:`tradeexecutor.ethereum.routing_data` for per-chain and per-protocol configuration data.
 """
 
-from typing import Dict, TypeAlias, List, Tuple
+from typing import Callable, Dict, TypeAlias, List, Tuple
 import logging
 
 from tradingstrategy.chain import ChainId
@@ -253,6 +253,15 @@ class GenericRouting(RoutingModel):
         """
         router, _ = self.get_router(trade.pair)
         return router.check_trade_before_execution(trade)
+
+    def recover_failed_trade(
+        self,
+        state: State,
+        trade: TradeExecution,
+        expire_remaining: Callable[[], None],
+    ) -> None:
+        router = self.pair_configurator.get_routing(trade.pair)
+        router.recover_failed_trade(state, trade, expire_remaining)
 
     def settle_trade(
         self,

@@ -67,19 +67,22 @@ import datetime
 import logging
 import time
 from decimal import Decimal
-from typing import Dict, TYPE_CHECKING, cast
+from typing import Callable, Dict, TYPE_CHECKING, cast
 
 from hexbytes import HexBytes
 from requests.exceptions import RequestException
 from web3 import Web3
+from web3.logs import DISCARD
 from web3.contract.contract import ContractFunction
 
 from eth_defi.confirmation import wait_and_broadcast_multiple_nodes
 from eth_defi.gas import GasPriceMethod, GasPriceSuggestion, apply_gas
 from eth_defi.hotwallet import HotWallet, SignedTransactionWithNonce
 from eth_defi.provider.fallback import get_fallback_provider
+from eth_defi.provider.named import get_provider_name
 from eth_defi.revert_reason import fetch_transaction_revert_reason
 from eth_defi.hyperliquid.api import (
+    UserVaultEquity,
     fetch_perp_clearinghouse_state,
     fetch_spot_clearinghouse_state,
     fetch_user_abstraction_mode,
@@ -88,7 +91,12 @@ from eth_defi.hyperliquid.api import (
     wait_for_vault_deposit_confirmation,
 )
 from eth_defi.hyperliquid.core_writer import (
+    CORE_DEPOSIT_WALLET,
+    CORE_WRITER_ADDRESS,
     MINIMUM_VAULT_DEPOSIT,
+    USDC_SYSTEM_ADDRESS,
+    encode_vault_deposit,
+    get_core_writer_contract,
     build_hypercore_approve_deposit_wallet_call,
     build_hypercore_deposit_multicall,
     build_hypercore_deposit_to_spot_call,
@@ -117,6 +125,7 @@ from eth_defi.hyperliquid.constants import (
 )
 
 from tradeexecutor.ethereum.swap import report_failure
+from tradeexecutor.ethereum.vault import hypercore_transit_recovery as transit
 from tradeexecutor.state.blockhain_transaction import (
     BlockchainTransaction,
     BlockchainTransactionType,
@@ -130,6 +139,7 @@ from tradeexecutor.state.trade import (
     HYPERCORE_STRANDED_USDC_KEY,
     TradeExecution,
     TradeFlag,
+    TradeStatus,
 )
 from tradeexecutor.state.types import JSONHexAddress
 from tradeexecutor.strategy.routing import RoutingState, RoutingModel
@@ -1982,43 +1992,16 @@ class HypercoreVaultRouting(RoutingModel):
         )
         self.checkpoint_state()
 
-    def _fetch_rejected_vault_deposit(
+    def _find_deposit_execution(
         self,
         vault_address: str,
         deposit_raw: int,
         receipt_at: datetime.datetime,
+        receipt: dict,
+        previous_execution: dict | None,
     ) -> dict | None:
-        """Find HyperCore's execution error for a phase-3 vault deposit.
-
-        A successful HyperEVM receipt only shows that CoreWriter queued the
-        ``vaultTransfer``; HyperCore can still reject it. Trade #1931
-        (Gucky_4coin_2dot5x, 2026-11-29) failed with ``Unexpected action
-        error`` and was booked as a fill. The explorer's ``userDetails``
-        lists the Safe's recent actions with their execution errors, which
-        vault equity cannot show.
-
-        Called by :py:meth:`_settle_deposit` only after the equity
-        observation did not confirm the deposit. Any read or parse failure
-        returns ``None``, so the caller keeps its advisory booking and an
-        explorer outage cannot halt trading.
-
-        :param vault_address:
-            HyperCore vault the deposit was sent to.
-        :param deposit_raw:
-            Submitted deposit in raw 6-decimal USDC.
-        :param receipt_at:
-            Naive UTC block time of the phase-3 receipt. HyperCore executes
-            the action a few seconds later. Only entries from ten seconds
-            before to two minutes after it are considered, the window the
-            withdrawal evidence check in
-            :py:func:`tradeexecutor.ethereum.vault.hypercore_withdrawal_recovery.inspect_partial_withdrawal`
-            also uses, so an older rejection of the same size cannot match.
-        :return:
-            The failed explorer entry, with ``hash`` and ``error``, or
-            ``None`` when no rejection was found.
-        """
+        """Match a CoreWriter receipt to a distinct HyperCore queue/execution pair."""
         if self.is_testnet:
-            # The explorer endpoint serves mainnet only.
             return None
 
         receipt_ms = convert_and_validate_timestamp_as_int(receipt_at) * 1000
@@ -2029,23 +2012,206 @@ class HypercoreVaultRouting(RoutingModel):
                 timeout=15,
             )
             response.raise_for_status()
-            # The explorer lists a queued action and its execution separately;
-            # only the execution carries the error.
-            for tx in response.json()["txs"]:
-                action = tx["action"]
-                if (
-                    receipt_ms - 10_000 <= tx["time"] <= receipt_ms + 120_000
-                    and tx["user"].lower() == self.safe_address.lower()
-                    and tx.get("error")
-                    and action.get("type") == "vaultTransfer"
-                    and action.get("isDeposit") is True
-                    and action.get("vaultAddress", "").lower() == vault_address.lower()
-                    and int(action.get("usd", -1)) == deposit_raw
-                ):
-                    return tx
-        except Exception as e:
-            logger.warning("Cannot read the Hyperliquid explorer for a vault deposit to %s: %s", vault_address, e)
-        return None
+            same_action = [
+                tx for tx in response.json()["txs"]
+                if tx["user"].lower() == self.safe_address.lower()
+                and tx["action"]["type"] == "vaultTransfer"
+                and tx["action"]["vaultAddress"].lower() == vault_address.lower()
+                and tx["action"]["isDeposit"] is True
+                and int(tx["action"]["usd"]) == deposit_raw
+            ]
+        except Exception:
+            logger.warning("Cannot read HyperCore deposit execution from %s", HYPERLIQUID_EXPLORER_URL)
+            return None
+
+        # A retry is submitted only after the preceding Core execution was
+        # observed. This excludes older same-amount actions even in a shared
+        # explorer window. The queue entry is in the receipt's EVM second.
+        window = sorted(
+            (
+                tx for tx in same_action
+                if receipt_ms <= tx["time"] <= receipt_ms + 120_000
+                and (previous_execution is None or tx["block"] > previous_execution["block"])
+            ),
+            key=lambda tx: (tx["block"], tx["time"]),
+        )
+        if not window:
+            return None
+        if len(window) != 2:
+            raise ValueError("HyperCore deposit queue or execution is ambiguous")
+        queued, executed = window
+        if (
+            queued.get("error")
+            or queued["time"] >= receipt_ms + 1_000
+            or executed["block"] <= queued["block"]
+            or executed["hash"] == queued["hash"]
+            or (previous_execution is not None and executed["hash"] == previous_execution["hash"])
+        ):
+            raise ValueError("HyperCore deposit queue and execution do not match the receipt")
+        events = get_core_writer_contract(self.web3).events.RawAction().process_receipt(receipt, errors=DISCARD)
+        if len(events) != 1 or (
+            events[0]["address"].lower() != CORE_WRITER_ADDRESS.lower()
+            or events[0]["args"]["sender"].lower() != self.safe_address.lower()
+            or events[0]["args"]["data"] != encode_vault_deposit(vault_address, deposit_raw)
+        ):
+            raise ValueError("HyperEVM receipt has no unique matching CoreWriter deposit")
+        return executed
+
+    def _deposit_retry_funding(self, since: datetime.datetime, principal: Decimal, perp_baseline: Decimal) -> bool:
+        """Prove the deposit's funding still sits in the Safe's perp account."""
+        ledger = transit.fetch_hypercore_ledger_since(self.safe_address, since)
+        if ledger is None:
+            return False
+        # This operation owns the account until settlement. Unexpected
+        # activity can invalidate attribution even if cash totals still agree.
+        deltas = [row["delta"] for row in ledger]
+        return (
+            len(deltas) == 1
+            and deltas[0].get("type") == "accountClassTransfer"
+            and deltas[0].get("toPerp") is True
+            and Decimal(deltas[0]["usdc"]) == principal
+            and self._fetch_safe_perp_withdrawable_balance() >= perp_baseline + principal
+        )
+
+    def recover_failed_trade(
+        self,
+        state: State,
+        trade: TradeExecution,
+        expire_remaining: Callable[[], None],
+    ) -> None:
+        """Return one exhausted reserve-funded deposit and book its repair."""
+        from tradeexecutor.state.repair import repair_rejected_hypercore_deposit
+
+        exhausted = trade.other_data.get("hypercore_rejected_deposit_exhausted")
+        if exhausted is None or "hypercore_rejected_deposit_return" in trade.other_data:
+            return
+        if (
+            trade.bridge_currency_allocated is not None
+            or "hypercore_capped_deposit_raw" in trade.other_data
+            or trade.other_data.get("hypercore_activation_cost_raw")
+        ):
+            return
+
+        principal = raw_to_usdc(exhausted["amount_raw"])
+        if not self._deposit_retry_funding(
+            datetime.datetime.fromisoformat(exhausted["funded_since"]),
+            principal, Decimal(exhausted["perp_baseline"]),
+        ):
+            raise ValueError("Rejected deposit funding changed before return")
+        reserved = trade.reserve_currency_allocated
+        rounding = reserved - principal
+        if not 0 <= rounding < Decimal("0.000001"):
+            raise ValueError("Rejected deposit allocation does not match the funded principal")
+        session = self._get_session()
+        reserve_token = self.lagoon_vault.underlying_token
+        snapshot = transit.fetch_hypercore_transit_balances(
+            session=session, safe_address=self.safe_address, reserve_token=reserve_token,
+        )
+        actions = transit.plan_hypercore_transit_recovery_actions(snapshot, principal=principal)
+        if len(actions) != 2:
+            raise ValueError("Rejected deposit principal is unavailable for a bounded return")
+
+        expire_remaining()
+        slot = state.pending_data_availability_slot
+        if slot is not None and trade.opened_at == slot and any(
+            sibling.opened_at == slot and sibling.get_status() not in (
+                TradeStatus.success, TradeStatus.failed, TradeStatus.repaired, TradeStatus.expired,
+            )
+            for sibling in state.portfolio.get_all_trades()
+        ):
+            raise ValueError("Reconcile unfinished trades in the decision slot before cash return")
+
+        started_at = native_datetime_utc_now()
+        self.deployer.sync_nonce(self.web3)
+        audit = {
+            "started_at": started_at.isoformat(),
+            "safe_before": str(snapshot.evm_usdc_balance),
+            "spot_before": str(snapshot.spot_free_usdc),
+            "perp_before": str(snapshot.perp_withdrawable),
+            "expected_return": str(actions[-1].amount),
+            "submitted": {},
+            "completed": {},
+        }
+        trade.other_data["hypercore_rejected_deposit_return"] = audit
+        self.checkpoint_state()
+
+        return_blocks = {}
+
+        def broadcast_return(kind: str, fn: ContractFunction) -> str:
+            tx = self._sign_module_call(fn, notes=f"Return rejected HyperCore deposit: {kind}")
+            trade.blockchain_transactions.append(tx)
+            audit["submitted"][kind] = tx.tx_hash
+            self.checkpoint_state()
+            receipt = self._broadcast_and_confirm_settlement_tx(tx)
+            if receipt["status"] != 1:
+                raise ValueError(f"Rejected deposit return leg {kind} reverted")
+            return_blocks[kind] = receipt["blockNumber"]
+            logger.info("HyperCore deposit return trade #%s leg %s tx %s block %s", trade.trade_id, kind, tx.tx_hash, receipt["blockNumber"])
+            return tx.tx_hash
+
+        def record_action(kind: str, tx_hash: str) -> None:
+            audit["completed"][kind] = tx_hash
+            self.checkpoint_state()
+
+        completed = transit.execute_hypercore_transit_recovery_actions(
+            web3=self.web3, hot_wallet=self.deployer, lagoon_vault=self.lagoon_vault,
+            session=session, reserve_token=reserve_token, actions=actions,
+            on_completed=record_action, broadcast=broadcast_return,
+        )
+        if completed != ["perp_to_spot", "spot_to_evm"]:
+            raise ValueError("Rejected deposit return is incomplete")
+        after = transit.fetch_hypercore_transit_balances(
+            session=session, safe_address=self.safe_address, reserve_token=reserve_token,
+        )
+        net_return = after.evm_usdc_balance - snapshot.evm_usdc_balance
+        # Balance deltas alone cannot attribute an unrelated Safe inflow.
+        ledger = transit.fetch_hypercore_ledger_since(self.safe_address, started_at)
+        if ledger is None or len(ledger) != 2:
+            raise ValueError("Rejected deposit return ledger is incomplete or has other activity")
+        perp_to_spot, spot_to_evm = (row["delta"] for row in ledger)
+        fee_token = spot_to_evm.get("feeToken")
+        fee = Decimal(spot_to_evm.get("fee", "0")) if fee_token == "USDC" else Decimal(0)
+        residual = principal - net_return - fee
+        if (
+            perp_to_spot.get("type") != "accountClassTransfer"
+            or perp_to_spot.get("toPerp") is not False
+            or Decimal(perp_to_spot["usdc"]) != principal
+            or spot_to_evm.get("type") != "send"
+            or spot_to_evm.get("destination", "").lower() != USDC_SYSTEM_ADDRESS.lower()
+            or spot_to_evm.get("token") != "USDC"
+            or fee_token not in ("USDC", "HYPE", "", None)
+            or Decimal(spot_to_evm["amount"]) != net_return
+            or net_return != actions[-1].amount
+            or fee < 0
+            or residual < 0
+            or after.spot_free_usdc - snapshot.spot_free_usdc != residual
+            or snapshot.perp_withdrawable - after.perp_withdrawable != principal
+        ):
+            raise ValueError("Rejected deposit return could not be attributed to Safe USDC")
+        # Core debits spot before the EVM bridge delivers USDC. The native
+        # USDC credit is emitted from the CoreDepositWallet, as in trade
+        # #1940. Prove the actual transfer as well as the balance increase.
+        credits = reserve_token.contract.events.Transfer().get_logs(
+            from_block=return_blocks["spot_to_evm"],
+            to_block="latest",
+            argument_filters={
+                "from": CORE_DEPOSIT_WALLET[self.chain_id],
+                "to": Web3.to_checksum_address(self.safe_address),
+            },
+        )
+        if len(credits) != 1 or credits[0]["args"]["value"] != reserve_token.convert_to_raw(net_return):
+            raise ValueError("Rejected deposit return lacks a unique HyperEVM system credit")
+        audit.update(
+            net_return=str(net_return), fee=str(fee), spot_residual=str(residual),
+            safe_credit_tx=Web3.to_hex(credits[0]["transactionHash"]),
+        )
+        repair_rejected_hypercore_deposit(
+            state, trade,
+            f"Returned {net_return} USDC to the Safe after four rejected attempts. "
+            f"Bridge fee {fee} USDC, spot residual {residual} USDC.",
+            net_return=net_return + rounding,
+        )
+        self.checkpoint_state()
 
     def diagnose_hyperliquid_vault_redemption_failure(
         self,
@@ -2663,6 +2829,8 @@ class HypercoreVaultRouting(RoutingModel):
             logical_function_name="sendRawAction",
         )
 
+        trade.blockchain_transactions.append(tx)
+        self.checkpoint_state()
         try:
             receipt = self._broadcast_and_confirm_settlement_tx(tx)
         except Exception as e:
@@ -3019,6 +3187,85 @@ class HypercoreVaultRouting(RoutingModel):
             executed_reserve,
         )
 
+    def _attempt_vault_deposit(
+        self,
+        web3: Web3,
+        trade: TradeExecution,
+        vault_address: str,
+        deposit_raw: int,
+        existing_equity: Decimal | None,
+        attempt: int,
+        started_at: datetime.datetime,
+        previous_execution: dict | None,
+    ) -> tuple[datetime.datetime, BlockchainTransaction, UserVaultEquity | None, str | None, dict | None, tuple[str, str] | None]:
+        """Submit phase 3 once and classify the receipt and Core execution."""
+        receipt = None
+        execution = None
+        equity = None
+        observation_error = None
+        ts = started_at
+        failure = None
+        try:
+            self.deployer.sync_nonce(web3)
+            tx, receipt = self._broadcast_deposit_perp_to_vault(trade, vault_address, deposit_raw)
+        except SettlementBroadcastError as error:
+            tx = error.tx
+            failure = ("deposit_perp_to_vault_broadcast", type(error.__cause__).__name__)
+        else:
+            ts = get_block_timestamp(web3, receipt["blockNumber"])
+            if receipt["status"] != 1:
+                failure = ("deposit_perp_to_vault_reverted", f"tx {tx.tx_hash} reverted")
+            else:
+                try:
+                    equity = wait_for_vault_deposit_confirmation(
+                        self._get_session(),
+                        user=self.safe_address, vault_address=vault_address,
+                        expected_deposit=raw_to_usdc(deposit_raw), existing_equity=existing_equity,
+                        timeout=60.0, poll_interval=2.0,
+                    )
+                except Exception as error:
+                    observation_error = type(error).__name__
+                if equity is None or previous_execution is not None:
+                    try:
+                        execution = self._find_deposit_execution(vault_address, deposit_raw, ts, receipt, previous_execution)
+                        if execution and execution.get("error"):
+                            failure = (
+                                "deposit_perp_to_vault_rejected",
+                                f"HyperCore rejected vaultTransfer execution {execution['hash']}: {execution['error']}, "
+                                f"although phase-3 tx {tx.tx_hash} succeeded. "
+                                "See docs/runbooks/hypercore-rejected-deposit-recovery.md.",
+                            )
+                        elif previous_execution is not None:
+                            ledger = transit.fetch_hypercore_ledger_since(self.safe_address, ts)
+                            if execution is None or ledger is None or not any(
+                                row["hash"] == execution["hash"] and row["delta"].get("type") == "vaultDeposit"
+                                and row["delta"]["vault"].lower() == vault_address.lower()
+                                and Decimal(row["delta"]["usdc"]) == raw_to_usdc(deposit_raw)
+                                for row in ledger
+                            ):
+                                raise ValueError("Retried vault deposit has no matching ledger credit")
+                    except Exception:
+                        failure = ("deposit_perp_to_vault_unresolved", "Cannot reconcile the HyperCore queue, execution and ledger")
+
+        try:
+            provider = get_fallback_provider(web3).get_active_provider()
+        except AssertionError:
+            provider = web3.provider
+        if isinstance(getattr(provider, "endpoint_uri", None), str):
+            rpc_name = get_provider_name(provider)
+        else:
+            rpc_name = type(provider).__name__
+        logger.log(
+            logging.WARNING if failure else logging.INFO,
+            "HyperCore vault deposit trade #%s attempt %s/4 Safe %s vault %s amount_raw %s "
+            "evm_tx %s evm_block %s evm_rpc %s core_tx %s core_block %s explorer %s outcome %s",
+            trade.trade_id, attempt, self.safe_address, vault_address, deposit_raw,
+            tx.tx_hash, receipt["blockNumber"] if receipt else None, rpc_name,
+            execution["hash"] if execution else None, execution["block"] if execution else None,
+            HYPERLIQUID_EXPLORER_URL, failure or ("verified" if equity is not None or execution else "unverified"),
+        )
+        return ts, tx, equity, observation_error, execution, failure
+
     def _settle_deposit(
         self,
         web3: Web3,
@@ -3266,127 +3513,63 @@ class HypercoreVaultRouting(RoutingModel):
             report_failure(ts, state, trade, stop_on_execution_failure)
             return
 
-        # --- Phase 3: perp -> vault ---
-        # Reaching this point means phase 2 was observed in both balances. This
-        # is the crucial ordering rule that the former bundled implementation
-        # lacked: vaultTransfer is never requested against unverified perp USDC.
-        self.deployer.sync_nonce(web3)
-        try:
-            phase3_tx, phase3_receipt = self._broadcast_deposit_perp_to_vault(
-                trade,
-                vault_address,
-                deposit_raw,
-            )
-        except SettlementBroadcastError as e:
-            logger.error("Deposit perp-to-vault broadcast failed: %s", e.__cause__)
-            trade.blockchain_transactions.append(e.tx)
-            self._mark_stranded_usdc(trade, deposit_raw, "hypercore_perp_or_vault")
-            self.diagnose_hyperliquid_vault_redemption_failure(
-                trade,
-                vault_address,
-                "deposit_perp_to_vault_broadcast",
-                str(e.__cause__),
-            )
-            report_failure(ts, state, trade, stop_on_execution_failure)
-            return
-
-        trade.blockchain_transactions.append(phase3_tx)
-
-        if phase3_receipt["status"] != 1:
-            logger.error("Hypercore deposit perp-to-vault reverted: tx %s", phase3_tx.tx_hash)
-            self._mark_stranded_usdc(trade, deposit_raw, "hypercore_perp")
-            self.diagnose_hyperliquid_vault_redemption_failure(
-                trade,
-                vault_address,
-                "deposit_perp_to_vault_reverted",
-                f"tx {phase3_tx.tx_hash} reverted",
-            )
-            report_failure(ts, state, trade, stop_on_execution_failure)
-            return
-
-        ts = get_block_timestamp(web3, phase3_receipt["blockNumber"])
-        logger.info("Hypercore deposit perp-to-vault EVM receipt succeeded (tx %s)", phase3_tx.tx_hash)
-
-        # --- Best-effort final equity observation ---
-        # Equity combines deposited capital with trading PnL. For #1765,
-        # movement on an existing ~11,145 USDC holding hid a 28.18 USDC
-        # deposit that HyperCore had already credited. A bounded observation
-        # is useful for diagnostics, but must not become a market-price gate
-        # for this trade or the remaining sequential basket.
-        # If the deposit was capped, executed_reserve is the capped deposit
-        # plus activation cost (the total USDC that left the Safe for this
-        # trade).  Otherwise use the full planned_reserve.
-        if "hypercore_capped_deposit_raw" in trade.other_data:
-            executed_reserve = raw_to_usdc(deposit_raw + activation_cost)
-        else:
-            executed_reserve = planned_reserve
+        # Repeat only the final CoreWriter action. Phase 2 is already funded
+        # and verified, and the original TradeExecution owns that allocation.
+        funded_since = ts
+        rejected_attempts = []
         actual_deposit_human = raw_to_usdc(deposit_raw)
-        # The fill is the submitted principal, after caps and activation cost,
-        # rather than total equity or its noisy change during confirmation.
-        # Keeping this outside the try also preserves exactly the same reserve
-        # accounting when verification is accepted with a warning.
+        for attempt in range(1, 5):
+            ts, phase3_tx, observed_eq, verification_error, execution, failure = self._attempt_vault_deposit(
+                web3, trade, vault_address, deposit_raw, existing_equity, attempt, ts,
+                rejected_attempts[-1] if rejected_attempts else None,
+            )
+            if failure is None:
+                if observed_eq is None and execution is None:
+                    warning = (
+                        f"UNVERIFIED HyperCore deposit: trade #{trade.trade_id}, "
+                        f"Safe {self.safe_address}, vault {vault_address}, tx {phase3_tx.tx_hash}; "
+                        f"accepting submitted {actual_deposit_human} USDC without HyperCore equity confirmation. "
+                        f"Baseline equity: {existing_equity}; verification details: {verification_error}"
+                    )
+                    logger.warning("%s", warning)
+                    trade.add_note(warning)
+                break
+
+            phase, description = failure
+            location = "hypercore_perp_or_vault"
+            if phase == "deposit_perp_to_vault_reverted":
+                location = "hypercore_perp"
+            if phase == "deposit_perp_to_vault_rejected":
+                location = "hypercore_perp"
+                rejected_attempts.append(execution)
+                trade.other_data["hypercore_deposit_rejections"] = rejected_attempts
+                self.checkpoint_state()
+                if execution["error"] == "Unexpected action error":
+                    try:
+                        funded = self._deposit_retry_funding(funded_since, actual_deposit_human, perp_baseline)
+                        if funded and attempt < 4:
+                            if self.check_trade_before_execution(trade) is None:
+                                continue
+                        elif funded:
+                            trade.other_data["hypercore_rejected_deposit_exhausted"] = {
+                                "amount_raw": deposit_raw,
+                                "funded_since": funded_since.isoformat(),
+                                "perp_baseline": str(perp_baseline),
+                            }
+                    except Exception:
+                        logger.warning("Cannot verify retry or return prerequisites for trade #%s", trade.trade_id)
+
+            self._mark_stranded_usdc(trade, deposit_raw, location)
+            self.diagnose_hyperliquid_vault_redemption_failure(trade, vault_address, phase, description)
+            report_failure(ts, state, trade, stop_on_execution_failure)
+            return
+
         executed_amount = actual_deposit_human
-        verification_started = time.monotonic()
-        observed_eq = None
-        verification_error = None
-
-        try:
-            observed_eq = wait_for_vault_deposit_confirmation(
-                session,
-                user=self.safe_address,
-                vault_address=vault_address,
-                expected_deposit=actual_deposit_human,
-                existing_equity=existing_equity,
-                timeout=60.0,
-                poll_interval=2.0,
-            )
-        except Exception as error:
-            # Catch only this read-only observation, including malformed API
-            # responses. Sending transactions and marking settlement success
-            # stay outside the catch: their failures must still propagate.
-            # KeyboardInterrupt/SystemExit are intentionally not swallowed.
-            verification_error = error
-
-        if observed_eq is not None:
-            logger.info(
-                "Vault equity observation after submitted deposit: %s (submitted %s USDC, activation cost %s USDC)",
-                observed_eq.equity,
-                actual_deposit_human,
-                raw_to_usdc(activation_cost),
-            )
-        else:
-            # Equity cannot tell a credited deposit from a rejected one, so ask
-            # the explorer whether HyperCore executed the action. A rejected
-            # action moved no USDC out of perp: fail the trade exactly as a
-            # reverted phase-3 receipt does, retaining the allocation, so
-            # nothing is booked and the executor halts for manual recovery.
-            rejected = self._fetch_rejected_vault_deposit(vault_address, deposit_raw, ts)
-            if rejected is not None:
-                self._mark_stranded_usdc(trade, deposit_raw, "hypercore_perp")
-                self.diagnose_hyperliquid_vault_redemption_failure(
-                    trade,
-                    vault_address,
-                    "deposit_perp_to_vault_rejected",
-                    f"HyperCore rejected vaultTransfer execution {rejected.get('hash')}: {rejected['error']}, "
-                    f"although phase-3 tx {phase3_tx.tx_hash} succeeded. No fill booked; "
-                    f"recover with docs/runbooks/hypercore-rejected-deposit-recovery.md in the strategies repository",
-                )
-                report_failure(ts, state, trade, stop_on_execution_failure)
-                return
-
-            warning = (
-                f"UNVERIFIED HyperCore deposit: trade #{trade.trade_id}, "
-                f"Safe {self.safe_address}, vault {vault_address}, tx {phase3_tx.tx_hash}; "
-                f"accepting submitted {actual_deposit_human} USDC without HyperCore equity confirmation "
-                f"after {time.monotonic() - verification_started:.2f}s. "
-                f"Baseline equity: {existing_equity}; "
-                f"verification details (last equity unknown unless reported): {verification_error or 'no equity result'}"
-            )
-            logger.warning("%s", warning)
-            # Reuse the persisted note rather than introducing another trade
-            # status or an operator confirmation step. Do not resend funds:
-            # absence of an equity increase is not evidence of non-execution.
-            trade.add_note(warning)
+        executed_reserve = (
+            raw_to_usdc(deposit_raw + activation_cost)
+            if "hypercore_capped_deposit_raw" in trade.other_data
+            else planned_reserve
+        )
 
         price = float(executed_reserve / executed_amount) if executed_amount else 1.0
 

@@ -539,7 +539,13 @@ def repair_unmined_exchange_deposit(portfolio: Portfolio, t: TradeExecution, not
     return counter_trade
 
 
-def repair_rejected_hypercore_deposit(state: State, trade: TradeExecution, note: str) -> TradeExecution:
+def repair_rejected_hypercore_deposit(
+    state: State,
+    trade: TradeExecution,
+    note: str,
+    *,
+    net_return: Decimal | None = None,
+) -> TradeExecution:
     """Reverse a HyperCore vault deposit that HyperCore rejected after its receipt.
 
     HyperCore can reject the final perp-to-vault ``vaultTransfer`` after its
@@ -571,6 +577,9 @@ def repair_rejected_hypercore_deposit(state: State, trade: TradeExecution, note:
     :param note:
         Evidence for the repair, saved on the trade, such as the HyperCore
         execution hash.
+    :param net_return:
+        Verified USDC received by the Safe, plus any planned rounding that
+        never left it. The manual repair defaults to crediting planned reserve.
     :return:
         The counter-trade.
     :raise AssertionError:
@@ -596,9 +605,19 @@ def repair_rejected_hypercore_deposit(state: State, trade: TradeExecution, note:
     else:
         slot = None
 
+    if trade.other_data.get("hypercore_rejected_deposit_return") and net_return is None:
+        raise RepairAborted("Verify the Safe return and supply its net reserve credit")
+    if net_return is not None and not 0 < net_return <= trade.get_planned_reserve():
+        raise ValueError("Verified reserve credit exceeds the rejected deposit allocation")
+
     portfolio = state.portfolio
     position = portfolio.get_position_by_id(trade.position_id)
-    counter_trade = _repair_trade_accounting(portfolio, trade)
+    if position.is_frozen() and any(
+        other is not trade and not other.is_success() and other.get_status() != TradeStatus.expired
+        for other in position.trades.values()
+    ):
+        raise RepairAborted("Reconcile other unfinished trades before unfreezing the rejected deposit position")
+    counter_trade = _repair_trade_accounting(portfolio, trade, reserve_credit=net_return)
     trade.reserve_currency_allocated = Decimal(0)
     for key in (HYPERCORE_DEPOSIT_CAPITAL_AT_RISK_KEY, HYPERCORE_ACCOUNTING_RECONCILIATION_REQUIRED_KEY, "retain_reserve_allocation_on_failure"):
         trade.other_data.pop(key, None)
@@ -617,7 +636,12 @@ def repair_rejected_hypercore_deposit(state: State, trade: TradeExecution, note:
     return counter_trade
 
 
-def _repair_trade_accounting(portfolio: Portfolio, t: TradeExecution) -> TradeExecution:
+def _repair_trade_accounting(
+    portfolio: Portfolio,
+    t: TradeExecution,
+    *,
+    reserve_credit: Decimal | None = None,
+) -> TradeExecution:
     """Make the counter-trade of a trade that moved nothing, and return its capital.
 
     :param portfolio:
@@ -649,7 +673,7 @@ def _repair_trade_accounting(portfolio: Portfolio, t: TradeExecution) -> TradeEx
             # only need to adjust reserve for spot trades
             portfolio.adjust_reserves(
                 t.reserve_currency,
-                +t.planned_reserve,
+                t.planned_reserve if reserve_credit is None else reserve_credit,
                 f"Repairing position {p}",
             )
         t.planned_reserve = 0
@@ -903,7 +927,9 @@ def unfreeze_position(portfolio: Portfolio, position: TradingPosition) -> bool:
 
     # Double check trade status look good and we have no longer failed trades
     trades = list(position.trades.values())
-    assert all([t.is_success() for t in trades]), f"All trades where not successful: {trades}"
+    assert all(t.is_success() or t.get_status() == TradeStatus.expired for t in trades), (
+        f"Position has unsettled trades: {trades}"
+    )
     assert all([not t.is_failed() for t in trades]), f"Some trades were still failed: {trades}"
     assert any([t.is_repaired() for t in trades])
 
