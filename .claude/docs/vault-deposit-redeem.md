@@ -329,11 +329,12 @@ settlement-aware:
   shares. Check redemptions before the cash caps so a refused sale funds no
   buys. Check deposits and top-ups after the caps with the amount they would
   actually spend. The decision records the refusal in missed-vault events.
-  An unavailable minimum read leaves existing closed-window reservations
-  open. When a known minimum prevents a parked deposit from promoting,
-  release its reservation for the next allocation. An adapter can return
-  no minimum when the venue exposes none. Historical decisions do not read
-  current minimums.
+  An unknown deposit minimum defaults to zero and records
+  `minimum_deposit_unknown` separately from the readable message. The order
+  still passes through ordinary admission and funding checks. A failed check
+  of a known floor leaves existing closed-window reservations open. When a
+  confirmed below-minimum amount prevents promotion, release its reservation
+  for the next allocation. Historical decisions do not read current minimums.
 - For an order that passes the venue's preflight checks, sequential execution
   reads the minimum again before it reserves cash or signs. If a sale fails
   this check, expire the remaining planned buys and bridge transfers in both

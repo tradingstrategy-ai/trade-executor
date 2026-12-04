@@ -17,6 +17,7 @@ from tradeexecutor.strategy.alpha_model import AlphaModel, TradingPairSignal
 from tradeexecutor.strategy.execution_context import ExecutionContext, ExecutionMode
 from tradeexecutor.strategy.generic.generic_pricing_model import GenericPricing
 from tradeexecutor.strategy.pandas_trader.position_manager import PositionManager
+from tradeexecutor.strategy.redemption import VaultTradeMinimumReason
 from tradeexecutor.testing.unit_test_trader import UnitTestTrader
 from tradeexecutor.testing.vault_protocol_universe import create_vault_protocol_universe
 
@@ -34,9 +35,8 @@ def test_live_vault_trade_minimums_recheck_exact_amounts(monkeypatch: pytest.Mon
     2. Run redemption against a distinct share-token floor with 18 decimals.
        A USDC-unit or notional-value comparison would get this wrong.
        Reconcile a planned equality that is one raw share short in custody.
-    3. Refuse an unavailable min read with a distinct safe diagnostic and
-       allow the same order when the provider recovers. A missing floor
-       preserves the existing behaviour.
+    3. Refuse a redemption when the minimum read errors. Allow a deposit
+       with an unknown floor and verify the separate enum and message.
     """
     # 1. Route checks through the same pricing interface used by live alpha.
     pair = next(create_vault_protocol_universe().iterate_pairs())
@@ -49,18 +49,19 @@ def test_live_vault_trade_minimums_recheck_exact_amounts(monkeypatch: pytest.Mon
     live_pricing = VaultPricing(None)
     monkeypatch.setattr(live_pricing, "get_vault", lambda pair: vault)
     pricing = GenericPricing(SimpleNamespace(get_pricing=lambda pair: live_pricing))
-    assert "235608859 below minimum 1000000000" in pricing.check_vault_trade_minimum(
-        pair, Decimal("235.608859"), is_buy=True,
-    )
-    assert "999999999 below minimum 1000000000" in pricing.check_vault_trade_minimum(
-        pair, Decimal("999.999999999"), is_buy=True,
-    )
+    check = pricing.check_vault_trade_minimum(pair, Decimal("235.608859"), is_buy=True)
+    assert check.is_refusal
+    assert check.reason_code is VaultTradeMinimumReason.below_minimum
+    assert "235608859 below minimum 1000000000" in check.message
+    check = pricing.check_vault_trade_minimum(pair, Decimal("999.999999999"), is_buy=True)
+    assert "999999999 below minimum 1000000000" in check.message
     assert pricing.check_vault_trade_minimum(pair, Decimal(1000), is_buy=True) is None
 
     # 2. An executable redemption must reach the share floor in raw units.
-    assert "10000 below minimum 10001" in pricing.check_vault_trade_minimum(
-        pair, Decimal("0.00000000000001"), is_buy=False,
-    )
+    check = pricing.check_vault_trade_minimum(pair, Decimal("0.00000000000001"), is_buy=False)
+    assert check.is_refusal
+    assert check.reason_code is VaultTradeMinimumReason.below_minimum
+    assert "10000 below minimum 10001" in check.message
     exact_minimum = vault.fetch_minimum_redemption.return_value
     assert pricing.check_vault_trade_minimum(pair, exact_minimum, is_buy=False) is None
     owner = "0x" + "9" * 40
@@ -69,7 +70,8 @@ def test_live_vault_trade_minimums_recheck_exact_amounts(monkeypatch: pytest.Mon
     assert pricing.check_vault_trade_minimum(pair, exact_minimum, is_buy=False) is None
     vault.share_token.fetch_raw_balance_of.assert_called_once_with(owner)
     vault.share_token.fetch_raw_balance_of.return_value = 10000
-    assert "10000 below minimum 10001" in pricing.check_vault_trade_minimum(pair, exact_minimum, is_buy=False)
+    check = pricing.check_vault_trade_minimum(pair, exact_minimum, is_buy=False)
+    assert "10000 below minimum 10001" in check.message
     vault.share_token.fetch_raw_balance_of.reset_mock()
     live_pricing.owner_address_resolver.reset_mock()
     assert pricing.check_vault_trade_minimum(pair, Decimal("0.00000000000001"), is_buy=False) is not None
@@ -79,13 +81,33 @@ def test_live_vault_trade_minimums_recheck_exact_amounts(monkeypatch: pytest.Mon
 
     # 3. Retry after a provider failure and keep credentials out of diagnostics.
     vault.fetch_minimum_redemption.side_effect = ConnectionError("provider URL with credentials")
-    reason = pricing.check_vault_trade_minimum(pair, Decimal(1), is_buy=False)
-    assert "minimum unavailable (ConnectionError)" in reason
-    assert "credentials" not in reason
+    check = pricing.check_vault_trade_minimum(pair, Decimal(1), is_buy=False)
+    assert check.is_refusal
+    assert check.reason_code is VaultTradeMinimumReason.minimum_unavailable
+    assert "minimum unavailable (ConnectionError)" in check.message
+    assert "credentials" not in check.message
     vault.fetch_minimum_redemption.side_effect = None
     assert pricing.check_vault_trade_minimum(pair, Decimal(1), is_buy=False) is None
     vault.fetch_minimum_deposit.return_value = None
+    check = pricing.check_vault_trade_minimum(pair, Decimal(1), is_buy=True)
+    assert check.reason_code is VaultTradeMinimumReason.minimum_deposit_unknown
+    assert not check.is_refusal
+    assert check.message == "Deposit minimum unknown. Using a zero minimum."
+    vault.fetch_minimum_deposit.side_effect = ConnectionError("provider URL with credentials")
+    check = pricing.check_vault_trade_minimum(pair, Decimal(1), is_buy=True)
+    assert check.reason_code is VaultTradeMinimumReason.minimum_deposit_unknown
+    assert not check.is_refusal
+    assert "ConnectionError" in check.message and "credentials" not in check.message
+    vault.fetch_minimum_deposit.side_effect = None
+    vault.fetch_minimum_deposit.return_value = Decimal(0)
     assert pricing.check_vault_trade_minimum(pair, Decimal(1), is_buy=True) is None
+
+    # A verified floor remains binding when token units cannot be validated.
+    vault.fetch_minimum_deposit.return_value = Decimal(1000)
+    vault.denomination_token.convert_to_raw = Mock(side_effect=ConnectionError("token read timed out"))
+    check = pricing.check_vault_trade_minimum(pair, Decimal(1), is_buy=True)
+    assert check.reason_code is VaultTradeMinimumReason.minimum_unavailable
+    assert check.is_refusal
 
 
 def test_vault_rebalance_floors_use_cash_capped_adjustments(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -97,8 +119,8 @@ def test_vault_rebalance_floors_use_cash_capped_adjustments(monkeypatch: pytest.
        The supported cash cap must remove the false proceeds even without
        opt-in. The resulting top-up is below the deposit floor and must also
        be refused although the existing position is large enough.
-    3. Let both orders reach their own floor on the next decision and check
-       both concrete trades. In historical mode no live minimum read runs.
+    3. Let the capped top-up through if its deposit minimum is unknown.
+    4. Check equality and verify historical mode performs no live minimum read.
     """
     # 1. Two existing positions and $700 real cash. The intended $1,000
     # top-up depends on a $400 sale and would otherwise pass its minimum.
@@ -161,11 +183,26 @@ def test_vault_rebalance_floors_use_cash_capped_adjustments(monkeypatch: pytest.
     assert len(held_position.trades) == len(buy_position.trades) == 1
     missed = {row["event_type"]: row for row in alpha.get_missed_vault_events()}
     assert missed["redemption"]["missed_usd"] == pytest.approx(400)
+    assert missed["redemption"]["reason_code"] == VaultTradeMinimumReason.below_minimum.value
     assert "below minimum" in missed["redemption"]["reason_message"]
     assert missed["deposit"]["missed_usd"] == pytest.approx(700)
+    assert missed["deposit"]["reason_code"] == VaultTradeMinimumReason.below_minimum.value
     assert "700000000 below minimum 1000000000" in missed["deposit"]["reason_message"]
 
-    # 3. Keep the historical simulation independent of the failing live floor.
+    # 3. The same funded top-up can proceed when the minimum read fails.
+    unknown_manager = PositionManager(ts, universe, deepcopy(state), historical_prices)
+    buy_minimum.side_effect = ConnectionError("read timed out")
+    alpha = make_alpha()
+    top_up, = alpha.generate_rebalance_trades_and_triggers(unknown_manager, execution_context=live)
+    assert top_up.is_buy()
+    assert top_up.get_planned_reserve() == Decimal(700)
+    signal_data = alpha.signals[buy_pair.internal_id].other_data
+    assert signal_data["vault_trade_minimum_reason_code"] == VaultTradeMinimumReason.minimum_deposit_unknown.value
+    assert signal_data["vault_trade_minimum_reason"].endswith("Using a zero minimum.")
+    assert "missed_deposit_usd" not in signal_data
+    buy_minimum.side_effect = None
+
+    # 4. Keep the historical simulation independent of the failing live floor.
     historical = ExecutionContext(ExecutionMode.backtesting)
     for reader in (sell_minimum, buy_minimum):
         reader.reset_mock()

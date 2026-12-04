@@ -1,4 +1,4 @@
-"""Structured redemption diagnostics for pricing and alpha-model decisions."""
+"""Structured vault trade diagnostics for pricing and alpha-model decisions."""
 
 import datetime
 import enum
@@ -57,6 +57,27 @@ class DepositBlockReason(enum.Enum):
     deposit_request_unavailable = "deposit_request_unavailable"
     deposit_window_closed = "deposit_window_closed"
     unknown = "unknown"
+
+
+class VaultTradeMinimumReason(enum.Enum):
+    """Stable codes for a vault minimum check outcome."""
+
+    below_minimum = "below_minimum"
+    minimum_unavailable = "minimum_unavailable"
+    minimum_deposit_unknown = "minimum_deposit_unknown"
+
+
+@dataclass(frozen=True, slots=True)
+class VaultTradeMinimumCheckResult:
+    """Separate the minimum check outcome from its operator-facing message."""
+
+    reason_code: VaultTradeMinimumReason
+    message: str
+
+    @property
+    def is_refusal(self) -> bool:
+        """An unknown deposit floor is recorded and treated as zero."""
+        return self.reason_code is not VaultTradeMinimumReason.minimum_deposit_unknown
 
 
 @dataclass_json

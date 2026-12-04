@@ -2545,18 +2545,22 @@ class AlphaModel:
         *,
         is_buy: bool,
     ) -> bool:
-        """Skip a sized vault adjustment and preserve its missed-allocation reason."""
+        """Record the minimum check and skip the adjustment if it was refused."""
         pair = signal.synthetic_pair or signal.pair
         if not pair.is_vault():
             return False
 
-        reason = position_manager.pricing_model.check_vault_trade_minimum(pair, amount, is_buy=is_buy)
-        if reason is None:
+        check = position_manager.pricing_model.check_vault_trade_minimum(pair, amount, is_buy=is_buy)
+        if check is None:
             return False
 
-        logger.info("Skipping vault rebalance for %s: %s", pair, reason)
+        signal.other_data["vault_trade_minimum_reason_code"] = check.reason_code.value
+        signal.other_data["vault_trade_minimum_reason"] = check.message
+        if not check.is_refusal:
+            return False
+
+        logger.info("Skipping vault rebalance for %s: %s", pair, check.message)
         signal.flags.add(TradingPairSignalFlags.cannot_deposit if is_buy else TradingPairSignalFlags.cannot_redeem)
-        signal.other_data["vault_trade_minimum_reason"] = reason
         missed_key = "missed_deposit_usd" if is_buy else "missed_redemption_usd"
         signal.other_data[missed_key] = abs(signal.position_adjust_usd)
         signal.position_adjust_ignored = True
@@ -3170,6 +3174,7 @@ class AlphaModel:
                 "vault_address": signal.pair.pool_address,
             }
 
+            minimum_reason_code = signal.other_data.get("vault_trade_minimum_reason_code")
             minimum_reason = signal.other_data.get("vault_trade_minimum_reason")
             missed_deposit_usd = signal.other_data.get("missed_deposit_usd")
             if missed_deposit_usd:
@@ -3181,7 +3186,7 @@ class AlphaModel:
                     **base_row,
                     "event_type": "deposit",
                     "missed_usd": float(missed_deposit_usd),
-                    "reason_code": deposit_check.reason_code.value if deposit_check and deposit_check.reason_code else None,
+                    "reason_code": minimum_reason_code or (deposit_check.reason_code.value if deposit_check and deposit_check.reason_code else None),
                     "reason_message": minimum_reason or (deposit_check.message if deposit_check else None),
                     "max_deposit": deposit_check.max_deposit if deposit_check else None,
                 })
@@ -3192,7 +3197,7 @@ class AlphaModel:
                     **base_row,
                     "event_type": "redemption",
                     "missed_usd": float(missed_redemption_usd),
-                    **({"reason_message": minimum_reason} if minimum_reason else {}),
+                    **({"reason_code": minimum_reason_code, "reason_message": minimum_reason} if minimum_reason else {}),
                 })
 
         return rows

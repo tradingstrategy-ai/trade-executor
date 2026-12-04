@@ -15,6 +15,7 @@ from tradeexecutor.strategy.redemption import (
     DepositCheckStage,
     RedemptionCheckResult,
     RedemptionCheckStage,
+    VaultTradeMinimumCheckResult,
 )
 from tradeexecutor.strategy.routing import RoutingModel
 from tradeexecutor.strategy.universe_model import StrategyExecutionUniverse
@@ -22,13 +23,6 @@ from tradeexecutor.strategy.trade_pricing import TradePricing
 
 
 logger = logging.getLogger(__name__)
-
-
-#: Identify a size preflight refusal so sequential execution can withhold
-#: purchases and bridges that could have depended on a refused sale.
-VAULT_TRADE_MINIMUM_REASON_PREFIX = "vault_trade_minimum:"
-VAULT_TRADE_BELOW_MINIMUM_REASON = f"{VAULT_TRADE_MINIMUM_REASON_PREFIX} below_minimum"
-VAULT_TRADE_MINIMUM_UNAVAILABLE_REASON = f"{VAULT_TRADE_MINIMUM_REASON_PREFIX} unavailable"
 
 
 class PricingModel(abc.ABC):
@@ -332,14 +326,15 @@ class PricingModel(abc.ABC):
         amount: Decimal,
         *,
         is_buy: bool,
-    ) -> str | None:
+    ) -> VaultTradeMinimumCheckResult | None:
         """Check the sized vault order against the venue's current minimum.
 
         :param pair: Vault whose adapter determines the minimum.
         :param amount: Positive denomination-token units for a deposit or shares for a redemption.
         :param is_buy: Whether the order is a deposit.
-        :return: Refusal reason, or ``None`` if permitted or unsupported. The
-            default also preserves historical simulation without live reads.
+        :return: A refusal or an advisory for an unknown deposit minimum.
+            ``None`` means the order can proceed without a diagnostic. The
+            default preserves historical simulation without live reads.
         """
         return None
 

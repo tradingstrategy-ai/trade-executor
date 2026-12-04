@@ -27,10 +27,7 @@ from tradeexecutor.state.position import TradingPosition
 from tradeexecutor.state.types import USDollarAmount
 from tradeexecutor.strategy.alpha_model import AlphaModel, TradingPairSignal, TradingPairSignalFlags
 from tradeexecutor.strategy.pandas_trader.position_manager import PositionManager
-from tradeexecutor.strategy.pricing_model import (
-    VAULT_TRADE_BELOW_MINIMUM_REASON,
-    VAULT_TRADE_MINIMUM_UNAVAILABLE_REASON,
-)
+from tradeexecutor.strategy.redemption import VaultTradeMinimumReason
 
 
 #: ``state.other_data`` key under which the park/promote event log is stored.
@@ -507,7 +504,7 @@ class PhaseAwareAlphaModel(AlphaModel):
             if signal is not None and (
                 signal.carry_forward_position
                 or TradingPairSignalFlags.parked_in_queue_vault in signal.flags
-                or signal.other_data.get("vault_trade_minimum_reason", "").startswith(VAULT_TRADE_MINIMUM_UNAVAILABLE_REASON)
+                or signal.other_data.get("vault_trade_minimum_reason_code") == VaultTradeMinimumReason.minimum_unavailable.value
             ):
                 # Preserve earlier earmarks when the provider could not
                 # establish a minimum. An outage alone cannot reject the intent.
@@ -542,7 +539,10 @@ class PhaseAwareAlphaModel(AlphaModel):
         for vault_id in self._promote_candidates:
             signal = self.signals.get(vault_id)
             if vault_id not in deposited:
-                if signal is not None and signal.other_data.get("vault_trade_minimum_reason", "").startswith(VAULT_TRADE_BELOW_MINIMUM_REASON):
+                if (
+                    signal is not None
+                    and signal.other_data.get("vault_trade_minimum_reason_code") == VaultTradeMinimumReason.below_minimum.value
+                ):
                     self._log_phase_aware_event(other_data, EVENT_CLOSE, vault_id, 0.0)
                 continue
             if signal is not None:

@@ -12,6 +12,7 @@ from web3 import Web3
 from tradeexecutor.state.identifier import TradingPairIdentifier, normalise_custody_chain_id
 from tradeexecutor.state.state import State
 from tradeexecutor.state.trade import TradeExecution
+from tradeexecutor.strategy.redemption import VaultTradeMinimumCheckResult
 from tradeexecutor.strategy.generic.pair_configurator import PairConfigurator
 from tradeexecutor.strategy.routing import RoutingModel, RoutingState
 from tradeexecutor.strategy.trading_strategy_universe import TradingStrategyUniverse
@@ -241,7 +242,7 @@ class GenericRouting(RoutingModel):
                 return reason
         return None
 
-    def check_trade_before_execution(self, trade: TradeExecution) -> str | None:
+    def check_trade_before_execution(self, trade: TradeExecution) -> str | VaultTradeMinimumCheckResult | None:
         """Run amount and protocol checks before reserving any capital.
 
         :param trade: Planned trade about to start.
@@ -258,7 +259,14 @@ class GenericRouting(RoutingModel):
         # trade legs since they may differ from the terms used to size it.
         is_buy = trade.is_buy()
         amount = trade.get_planned_reserve() if is_buy else -trade.planned_quantity
-        return config.pricing_model.check_vault_trade_minimum(pair, amount, is_buy=is_buy)
+        check = config.pricing_model.check_vault_trade_minimum(pair, amount, is_buy=is_buy)
+        if check is None or check.is_refusal:
+            return check
+
+        # Preserve the unknown-floor observation without expiring the deposit.
+        trade.other_data["vault_trade_minimum_reason_code"] = check.reason_code.value
+        trade.other_data["vault_trade_minimum_reason"] = check.message
+        return None
 
     def recover_failed_trade(
         self,

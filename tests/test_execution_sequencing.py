@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from requests.exceptions import ConnectionError
 
 from tradingstrategy.chain import ChainId
 
@@ -19,6 +20,7 @@ from tradeexecutor.ethereum.vault.vault_live_pricing import VaultPricing
 from tradeexecutor.state.trade import TradeStatus
 from tradeexecutor.strategy.execution_model import ExecutionHaltableIssue
 from tradeexecutor.strategy.generic.generic_router import GenericRouting
+from tradeexecutor.strategy.redemption import VaultTradeMinimumReason
 
 
 class DummyTransactionBuilder(TransactionBuilder):
@@ -272,16 +274,17 @@ def test_execute_trades_stops_sequential_batch_after_failed_trade(
     assert execution.logged_outcomes == [21]
 
 
-@pytest.mark.parametrize("refused_buy", [True, False], ids=["buy", "sell"])
-def test_sequential_vault_minimum_preflight(monkeypatch: pytest.MonkeyPatch, refused_buy: bool) -> None:
+@pytest.mark.parametrize("is_buy", [True, False], ids=["buy", "sell"])
+@pytest.mark.parametrize("minimum_available", [True, False], ids=["known_floor", "read_error"])
+def test_sequential_vault_minimum_preflight(
+    monkeypatch: pytest.MonkeyPatch, is_buy: bool, minimum_available: bool,
+) -> None:
     """ECO's aHYPERLOOP trade reached transaction setup below its venue minimum.
 
-    1. Model an accepted plan whose vault raises its floor before execution.
-    2. Run real generic preflight and sequential orchestration. The refused
-       order cannot start, sign or broadcast. A refused sale also expires
-       still-planned buys and both directions of bridge funding.
-    3. Verify other exits continue and a refused buy leaves a sibling buy
-       alone. Each expired trade retains a diagnostic for operators.
+    1. Model a live minimum that rejects the order or cannot be read.
+    2. Run the same preflight and execution sequence that ECO uses.
+    3. Check that a refusal expires the right trades with a code and message,
+       while an unknown deposit minimum permits the buy and records a marker.
     """
     # 1. An order sized earlier in the cycle now falls below live terms.
     execution = RecordingExecution()
@@ -292,13 +295,18 @@ def test_sequential_vault_minimum_preflight(monkeypatch: pytest.MonkeyPatch, ref
     inner_router.needs_sequential_trade_execution.return_value = True
     inner_router.check_trade_before_execution.return_value = None
     inner_router.get_sequential_trade_execution_reason.return_value = None
-    token = SimpleNamespace(symbol="USDC" if refused_buy else "VAULT", convert_to_raw=lambda amount: int(amount * 10**6))
+    token = SimpleNamespace(symbol="USDC" if is_buy else "VAULT", convert_to_raw=lambda amount: int(amount * 10**6))
     live_pricing = VaultPricing(None)
+    def fetch_minimum() -> Decimal:
+        if not minimum_available:
+            raise ConnectionError("read timed out")
+        return Decimal(1000)
+
     vault = SimpleNamespace(
         denomination_token=token,
         share_token=token,
-        fetch_minimum_deposit=lambda: Decimal(1000),
-        fetch_minimum_redemption=lambda: Decimal(1000),
+        fetch_minimum_deposit=fetch_minimum,
+        fetch_minimum_redemption=fetch_minimum,
     )
     monkeypatch.setattr(live_pricing, "get_vault", lambda pair: vault)
     router = GenericRouting(None)
@@ -311,12 +319,12 @@ def test_sequential_vault_minimum_preflight(monkeypatch: pytest.MonkeyPatch, ref
     refused, other_exit, bridge_back, bridge_out, downstream_buy = [
         _make_trade(trade_id) for trade_id in (24, 25, 26, 27, 28)
     ]
-    trades = [refused, downstream_buy] if refused_buy else [
+    trades = [refused, downstream_buy] if is_buy else [
         refused, other_exit, bridge_back, bridge_out, downstream_buy,
     ]
     for trade in trades:
         trade.pair.is_vault.return_value = trade is refused
-        trade.is_buy.return_value = trade in (bridge_out, downstream_buy) or (trade is refused and refused_buy)
+        trade.is_buy.return_value = trade in (bridge_out, downstream_buy) or (trade is refused and is_buy)
         trade.is_sell.return_value = not trade.is_buy.return_value
         trade.pair.is_cctp_bridge.return_value = trade in (bridge_back, bridge_out)
         trade.get_status.return_value = TradeStatus.planned
@@ -337,14 +345,29 @@ def test_sequential_vault_minimum_preflight(monkeypatch: pytest.MonkeyPatch, ref
         routing_state=SimpleNamespace(),
     )
 
-    # 3. Only unrelated work reached start, setup and broadcast.
-    executed = downstream_buy if refused_buy else other_exit
+    # 3. An unreadable deposit floor defaults to zero. The order and its
+    # sibling both proceed, and the unknown reading remains in trade state.
+    if is_buy and not minimum_available:
+        assert execution.executed_batches == [[refused.trade_id], [downstream_buy.trade_id]]
+        refused.mark_expired.assert_not_called()
+        assert refused.other_data["vault_trade_minimum_reason_code"] == VaultTradeMinimumReason.minimum_deposit_unknown.value
+        assert refused.other_data["vault_trade_minimum_reason"].endswith("Using a zero minimum.")
+        assert "execution_preflight_reason" not in refused.other_data
+        return
+
+    # A refused buy leaves a sibling alone. A refused sale blocks funding.
+    executed = downstream_buy if is_buy else other_exit
     assert [call.args[1] for call in state.start_execution.call_args_list] == [executed]
     assert [call.kwargs["trades"] for call in setup_trades.call_args_list] == [[executed]]
     assert execution.executed_batches == [[executed.trade_id]]
     assert refused.get_status() == TradeStatus.expired
-    assert "235608859 below minimum 1000000000" in refused.other_data["execution_preflight_reason"]
-    if not refused_buy:
+    if minimum_available:
+        assert refused.other_data["execution_preflight_reason_code"] == VaultTradeMinimumReason.below_minimum.value
+        assert "235608859 below minimum 1000000000" in refused.other_data["execution_preflight_reason"]
+    else:
+        assert refused.other_data["execution_preflight_reason_code"] == VaultTradeMinimumReason.minimum_unavailable.value
+        assert "Redemption minimum unavailable" in refused.other_data["execution_preflight_reason"]
+    if not is_buy:
         for trade in (bridge_back, bridge_out, downstream_buy):
             assert trade.get_status() == TradeStatus.expired
             assert "refused vault redemption #24" in trade.other_data["execution_preflight_reason"]

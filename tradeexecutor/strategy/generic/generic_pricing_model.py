@@ -19,6 +19,7 @@ from tradeexecutor.strategy.redemption import (
     DepositCheckStage,
     RedemptionCheckResult,
     RedemptionCheckStage,
+    VaultTradeMinimumCheckResult,
 )
 from tradeexecutor.strategy.vault_closure import get_vault_closure
 from tradeexecutor.strategy.trade_pricing import TradePricing
@@ -225,7 +226,8 @@ class GenericPricing(PricingModel):
         amount: Decimal,
         *,
         is_buy: bool,
-    ) -> str | None:
+    ) -> VaultTradeMinimumCheckResult | None:
+        """Delegate the sized order check to the protocol pricing model."""
         return self.route(pair).check_vault_trade_minimum(pair, amount, is_buy=is_buy)
 
     def check_redemption(

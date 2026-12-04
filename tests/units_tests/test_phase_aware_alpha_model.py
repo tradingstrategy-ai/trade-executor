@@ -20,8 +20,6 @@ from decimal import Decimal
 
 import pytest
 
-from tradeexecutor.strategy.redemption import DepositCheckResult
-
 from tradeexecutor.state.identifier import AssetIdentifier, TradingPairIdentifier, TradingPairKind
 from tradeexecutor.state.other_data import OtherData
 from tradeexecutor.strategy.alpha_model import AlphaModel, TradingPairSignal, TradingPairSignalFlags
@@ -37,9 +35,10 @@ from tradeexecutor.strategy.phase_aware import (
     read_open_park_events,
     read_open_redeem_block_events,
 )
-from tradeexecutor.strategy.pricing_model import (
-    VAULT_TRADE_BELOW_MINIMUM_REASON,
-    VAULT_TRADE_MINIMUM_UNAVAILABLE_REASON,
+from tradeexecutor.strategy.redemption import (
+    DepositCheckResult,
+    VaultTradeMinimumCheckResult,
+    VaultTradeMinimumReason,
 )
 from tradeexecutor.testing.synthetic_ethereum_data import generate_random_ethereum_address
 from tradingstrategy.chain import ChainId
@@ -102,13 +101,18 @@ class _StubPortfolio:
 @dataclasses.dataclass
 class _StubPricing:
     open_pairs: set
-    minimum_deposit: Decimal | None = Decimal(0)
+    minimum_deposit: Decimal = Decimal(0)
+    minimum_check: VaultTradeMinimumCheckResult | None = None
 
-    def check_vault_trade_minimum(self, pair, amount, *, is_buy):
-        if self.minimum_deposit is None:
-            return f"{VAULT_TRADE_MINIMUM_UNAVAILABLE_REASON} provider error"
+    def check_vault_trade_minimum(self, pair, amount: Decimal, *, is_buy: bool) -> VaultTradeMinimumCheckResult | None:
+        if self.minimum_check is not None:
+            return self.minimum_check
         if is_buy and amount < self.minimum_deposit:
-            return f"{VAULT_TRADE_BELOW_MINIMUM_REASON} deposit amount {amount} below minimum {self.minimum_deposit}"
+            return VaultTradeMinimumCheckResult(
+                VaultTradeMinimumReason.below_minimum,
+                f"Deposit amount {amount} below minimum {self.minimum_deposit}",
+            )
+        return None
 
     def can_deposit(self, timestamp, pair) -> bool:
         return pair.internal_id in self.open_pairs
@@ -267,15 +271,16 @@ def test_apply_does_not_park_below_vault_minimum():
 
 
 @pytest.mark.parametrize("window_open", [True, False], ids=["promotion", "park"])
-@pytest.mark.parametrize("minimum_available", [True, False], ids=["known_floor", "provider_outage"])
-def test_minimum_check_reconciles_existing_park(window_open: bool, minimum_available: bool):
+@pytest.mark.parametrize("floor_verified", [True, False], ids=["verified_floor", "cannot_validate_amount"])
+def test_minimum_check_reconciles_existing_park(window_open: bool, floor_verified: bool):
     """ECO's aHYPERLOOP incident made a 235 USDC intent insufficient against an observed floor.
 
     1. Start with a reserved deposit intent, in an open or closed deposit window.
     2. Run the pre-trade park pass, strategy trade generation and promotion
-       reconciliation with either a rejecting floor or a provider failure.
-    3. Release the existing reservation for a confirmed floor. Keep the
-       reservation at its previous size if the provider is unavailable.
+       reconciliation with a known floor that either rejects the amount
+       or cannot be compared in raw units because the token read failed.
+    3. Release the reservation for a confirmed below-minimum amount and
+       retain it when a known minimum could not be checked.
     """
     # 1. Cash from a previous cycle was already reserved for this vault.
     other_data = OtherData()
@@ -286,7 +291,11 @@ def test_minimum_check_reconciles_existing_park(window_open: bool, minimum_avail
     signal.synthetic_pair = pair
     signal.normalised_weight = 1.0
     pm = _make_pm(other_data, open_pairs={101} if window_open else set())
-    pm.pricing_model.minimum_deposit = Decimal(1000) if minimum_available else None
+    pm.pricing_model.minimum_deposit = Decimal(1000)
+    if not floor_verified:
+        pm.pricing_model.minimum_check = VaultTradeMinimumCheckResult(
+            VaultTradeMinimumReason.minimum_unavailable, "Could not read the denomination token.",
+        )
     alpha = PhaseAwareAlphaModel(
         datetime.datetime(2024, 1, 2),
         cycle=2,
@@ -305,9 +314,11 @@ def test_minimum_check_reconciles_existing_park(window_open: bool, minimum_avail
 
     # 3. A confirmed floor frees cash. A transient read failure leaves the
     # previous event intact so later cycles can retry the intent.
-    assert read_open_park_events(other_data) == ({} if minimum_available else {101: old_park})
-    expected_reason = VAULT_TRADE_BELOW_MINIMUM_REASON if minimum_available else VAULT_TRADE_MINIMUM_UNAVAILABLE_REASON
-    assert signal.other_data["vault_trade_minimum_reason"].startswith(expected_reason)
+    assert read_open_park_events(other_data) == ({} if floor_verified else {101: old_park})
+    expected_reason = (
+        VaultTradeMinimumReason.below_minimum if floor_verified else VaultTradeMinimumReason.minimum_unavailable
+    )
+    assert signal.other_data["vault_trade_minimum_reason_code"] == expected_reason.value
 
 
 def test_apply_does_not_park_closed_vault_without_explicit_window_gate():
