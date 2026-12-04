@@ -24,6 +24,13 @@ from tradeexecutor.strategy.trade_pricing import TradePricing
 logger = logging.getLogger(__name__)
 
 
+#: Identify a size preflight refusal so sequential execution can withhold
+#: purchases and bridges that could have depended on a refused sale.
+VAULT_TRADE_MINIMUM_REASON_PREFIX = "vault_trade_minimum:"
+VAULT_TRADE_BELOW_MINIMUM_REASON = f"{VAULT_TRADE_MINIMUM_REASON_PREFIX} below_minimum"
+VAULT_TRADE_MINIMUM_UNAVAILABLE_REASON = f"{VAULT_TRADE_MINIMUM_REASON_PREFIX} unavailable"
+
+
 class PricingModel(abc.ABC):
     """Get a price for the asset.
 
@@ -318,6 +325,23 @@ class PricingModel(abc.ABC):
         Pricing models with live gating should override this method.
         """
         return self.check_redemption(ts, pair).can_redeem
+
+    def check_vault_trade_minimum(
+        self,
+        pair: TradingPairIdentifier,
+        amount: Decimal,
+        *,
+        is_buy: bool,
+    ) -> str | None:
+        """Check the sized vault order against the venue's current minimum.
+
+        :param pair: Vault whose adapter determines the minimum.
+        :param amount: Positive denomination-token units for a deposit or shares for a redemption.
+        :param is_buy: Whether the order is a deposit.
+        :return: Refusal reason, or ``None`` if permitted or unsupported. The
+            default also preserves historical simulation without live reads.
+        """
+        return None
 
     def check_redemption(
         self,

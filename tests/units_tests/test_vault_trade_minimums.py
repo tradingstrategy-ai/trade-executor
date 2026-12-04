@@ -1,0 +1,187 @@
+"""Sized live vault orders use the venue's current denomination or share floor."""
+
+import datetime
+from copy import deepcopy
+from decimal import Decimal
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from requests.exceptions import ConnectionError
+
+from tradeexecutor.backtest.backtest_pricing import BacktestPricing
+from tradeexecutor.ethereum.vault.vault_live_pricing import VaultPricing
+from tradeexecutor.state.identifier import AssetIdentifier
+from tradeexecutor.state.state import State
+from tradeexecutor.strategy.alpha_model import AlphaModel, TradingPairSignal
+from tradeexecutor.strategy.execution_context import ExecutionContext, ExecutionMode
+from tradeexecutor.strategy.generic.generic_pricing_model import GenericPricing
+from tradeexecutor.strategy.pandas_trader.position_manager import PositionManager
+from tradeexecutor.testing.unit_test_trader import UnitTestTrader
+from tradeexecutor.testing.vault_protocol_universe import create_vault_protocol_universe
+
+
+def _token_conversion(asset: AssetIdentifier) -> SimpleNamespace:
+    """Supply the same raw-unit conversion contract as the adapter token."""
+    return SimpleNamespace(symbol=asset.token_symbol, convert_to_raw=asset.convert_to_raw_amount)
+
+
+def test_live_vault_trade_minimums_recheck_exact_amounts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ECO tried to deposit 235.608859 USDC into aHYPERLOOP with a 1,000 USDC floor.
+
+    1. Route the deposit through generic and live vault pricing. Check the
+       actual refused amount, one raw unit under the floor, and equality.
+    2. Run redemption against a distinct share-token floor with 18 decimals.
+       A USDC-unit or notional-value comparison would get this wrong.
+       Reconcile a planned equality that is one raw share short in custody.
+    3. Refuse an unavailable min read with a distinct safe diagnostic and
+       allow the same order when the provider recovers. A missing floor
+       preserves the existing behaviour.
+    """
+    # 1. Route checks through the same pricing interface used by live alpha.
+    pair = next(create_vault_protocol_universe().iterate_pairs())
+    vault = SimpleNamespace(
+        denomination_token=_token_conversion(pair.quote),
+        share_token=_token_conversion(pair.base),
+        fetch_minimum_deposit=Mock(return_value=Decimal(1000)),
+        fetch_minimum_redemption=Mock(return_value=Decimal("0.000000000000010001")),
+    )
+    live_pricing = VaultPricing(None)
+    monkeypatch.setattr(live_pricing, "get_vault", lambda pair: vault)
+    pricing = GenericPricing(SimpleNamespace(get_pricing=lambda pair: live_pricing))
+    assert "235608859 below minimum 1000000000" in pricing.check_vault_trade_minimum(
+        pair, Decimal("235.608859"), is_buy=True,
+    )
+    assert "999999999 below minimum 1000000000" in pricing.check_vault_trade_minimum(
+        pair, Decimal("999.999999999"), is_buy=True,
+    )
+    assert pricing.check_vault_trade_minimum(pair, Decimal(1000), is_buy=True) is None
+
+    # 2. An executable redemption must reach the share floor in raw units.
+    assert "10000 below minimum 10001" in pricing.check_vault_trade_minimum(
+        pair, Decimal("0.00000000000001"), is_buy=False,
+    )
+    exact_minimum = vault.fetch_minimum_redemption.return_value
+    assert pricing.check_vault_trade_minimum(pair, exact_minimum, is_buy=False) is None
+    owner = "0x" + "9" * 40
+    live_pricing.owner_address_resolver = Mock(return_value=owner)
+    vault.share_token.fetch_raw_balance_of = Mock(return_value=10001)
+    assert pricing.check_vault_trade_minimum(pair, exact_minimum, is_buy=False) is None
+    vault.share_token.fetch_raw_balance_of.assert_called_once_with(owner)
+    vault.share_token.fetch_raw_balance_of.return_value = 10000
+    assert "10000 below minimum 10001" in pricing.check_vault_trade_minimum(pair, exact_minimum, is_buy=False)
+    vault.share_token.fetch_raw_balance_of.reset_mock()
+    live_pricing.owner_address_resolver.reset_mock()
+    assert pricing.check_vault_trade_minimum(pair, Decimal("0.00000000000001"), is_buy=False) is not None
+    vault.share_token.fetch_raw_balance_of.assert_not_called()
+    live_pricing.owner_address_resolver.assert_not_called()
+    live_pricing.owner_address_resolver = None
+
+    # 3. Retry after a provider failure and keep credentials out of diagnostics.
+    vault.fetch_minimum_redemption.side_effect = ConnectionError("provider URL with credentials")
+    reason = pricing.check_vault_trade_minimum(pair, Decimal(1), is_buy=False)
+    assert "minimum unavailable (ConnectionError)" in reason
+    assert "credentials" not in reason
+    vault.fetch_minimum_redemption.side_effect = None
+    assert pricing.check_vault_trade_minimum(pair, Decimal(1), is_buy=False) is None
+    vault.fetch_minimum_deposit.return_value = None
+    assert pricing.check_vault_trade_minimum(pair, Decimal(1), is_buy=True) is None
+
+
+def test_vault_rebalance_floors_use_cash_capped_adjustments(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevent ECO's aHYPERLOOP under-minimum order before trading or bridge planning.
+
+    1. Size a full vault close and a top-up against cash plus the expected
+       sale proceeds, as ECO does with synchronous proceeds.
+    2. Refuse the close because its shares are below the redemption floor.
+       The supported cash cap must remove the false proceeds even without
+       opt-in. The resulting top-up is below the deposit floor and must also
+       be refused although the existing position is large enough.
+    3. Let both orders reach their own floor on the next decision and check
+       both concrete trades. In historical mode no live minimum read runs.
+    """
+    # 1. Two existing positions and $700 real cash. The intended $1,000
+    # top-up depends on a $400 sale and would otherwise pass its minimum.
+    universe = create_vault_protocol_universe()
+    sell_pair, buy_pair = [
+        next(pair for pair in universe.iterate_pairs() if pair.get_vault_name() == name)
+        for name in ("Generic", "Gains")
+    ]
+    state = State()
+    state.portfolio.initialise_reserves(sell_pair.quote, reserve_token_price=1.0)
+    state.portfolio.get_default_reserve_position().quantity = Decimal(2300)
+    ts = datetime.datetime(2025, 4, 9)
+    trader = UnitTestTrader(state, price_impact=1.0)
+    trader.time_travel(ts - datetime.timedelta(days=1))
+    held_position, _ = trader.buy(sell_pair, Decimal(200), 2.0)
+    buy_position, _ = trader.buy(buy_pair, Decimal(1200), 1.0)
+    held_position.last_token_price = 2.0
+    historical_prices = BacktestPricing(universe, None, three_leg_resolution=False)
+    manager = PositionManager(ts, universe, state, historical_prices)
+    live = ExecutionContext(ExecutionMode.real_trading)
+    sell_minimum = Mock(return_value=Decimal(201))
+    buy_minimum = Mock(return_value=Decimal(1000))
+    adapters = {
+        sell_pair.internal_id: SimpleNamespace(
+            share_token=_token_conversion(sell_pair.base),
+            fetch_minimum_redemption=sell_minimum,
+        ),
+        buy_pair.internal_id: SimpleNamespace(
+            denomination_token=_token_conversion(buy_pair.quote),
+            fetch_minimum_deposit=buy_minimum,
+        ),
+    }
+    live_pricing = VaultPricing(None)
+    monkeypatch.setattr(live_pricing, "get_vault", lambda pair: adapters[pair.internal_id])
+    monkeypatch.setattr(historical_prices, "check_vault_trade_minimum", live_pricing.check_vault_trade_minimum)
+
+    def make_alpha() -> AlphaModel:
+        alpha = AlphaModel(ts)
+        alpha.signals = {
+            sell_pair.internal_id: TradingPairSignal(
+                sell_pair, 0.0, old_pair=sell_pair, synthetic_pair=sell_pair,
+                normalised_weight=0.0, old_value=400.0,
+                position_adjust_usd=-400.0, position_adjust_quantity=-200.0,
+            ),
+            buy_pair.internal_id: TradingPairSignal(
+                buy_pair, 1.0, old_pair=buy_pair, synthetic_pair=buy_pair,
+                normalised_weight=1.0, old_value=1200.0,
+                position_adjust_usd=1000.0, position_adjust_quantity=1000.0,
+            ),
+        }
+        return alpha
+
+    # 2. Neither a sale of the 200 shares nor the cash-capped $700 top-up
+    # can execute. No accounting or pending trades are created.
+    alpha = make_alpha()
+    assert not alpha.generate_rebalance_trades_and_triggers(manager, execution_context=live)
+    assert held_position.get_quantity() == Decimal(200)
+    assert buy_position.get_quantity() == Decimal(1200)
+    assert manager.get_current_cash() == pytest.approx(700)
+    assert len(held_position.trades) == len(buy_position.trades) == 1
+    missed = {row["event_type"]: row for row in alpha.get_missed_vault_events()}
+    assert missed["redemption"]["missed_usd"] == pytest.approx(400)
+    assert "below minimum" in missed["redemption"]["reason_message"]
+    assert missed["deposit"]["missed_usd"] == pytest.approx(700)
+    assert "700000000 below minimum 1000000000" in missed["deposit"]["reason_message"]
+
+    # 3. Keep the historical simulation independent of the failing live floor.
+    historical = ExecutionContext(ExecutionMode.backtesting)
+    for reader in (sell_minimum, buy_minimum):
+        reader.reset_mock()
+    historical_manager = PositionManager(ts, universe, deepcopy(state), historical_prices)
+    historical_orders = make_alpha().generate_rebalance_trades_and_triggers(
+        historical_manager, execution_context=historical,
+    )
+    assert len(historical_orders) == 2
+    sell_minimum.assert_not_called()
+    buy_minimum.assert_not_called()
+
+    # Start a new decision against the same executed portfolio. At equality
+    # both the complete exit and the $1,000 top-up can be planned.
+    sell_minimum.return_value = Decimal(200)
+    sell, buy = make_alpha().generate_rebalance_trades_and_triggers(manager, execution_context=live)
+    assert sell.closing
+    assert sell.planned_quantity == Decimal(-200)
+    assert buy.position_id == buy_position.position_id
+    assert buy.get_planned_reserve() == Decimal(1000)

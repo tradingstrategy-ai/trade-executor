@@ -219,6 +219,15 @@ class GenericPricing(PricingModel):
         route = self.route(pair)
         return route.check_deposit(ts, pair, stage=stage)
 
+    def check_vault_trade_minimum(
+        self,
+        pair: TradingPairIdentifier,
+        amount: Decimal,
+        *,
+        is_buy: bool,
+    ) -> str | None:
+        return self.route(pair).check_vault_trade_minimum(pair, amount, is_buy=is_buy)
+
     def check_redemption(
         self,
         ts: datetime.datetime | None,

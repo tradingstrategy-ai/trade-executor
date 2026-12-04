@@ -15,6 +15,7 @@ that recorded nothing (the framework writes bookkeeping to ``other_data`` every
 cycle, so a "quiet" queue cycle still exists in the store without the queue key).
 """
 import dataclasses
+from decimal import Decimal
 from typing import Iterable
 from collections.abc import Callable
 from tradeexecutor.state.identifier import TradingPairIdentifier
@@ -26,6 +27,10 @@ from tradeexecutor.state.position import TradingPosition
 from tradeexecutor.state.types import USDollarAmount
 from tradeexecutor.strategy.alpha_model import AlphaModel, TradingPairSignal, TradingPairSignalFlags
 from tradeexecutor.strategy.pandas_trader.position_manager import PositionManager
+from tradeexecutor.strategy.pricing_model import (
+    VAULT_TRADE_BELOW_MINIMUM_REASON,
+    VAULT_TRADE_MINIMUM_UNAVAILABLE_REASON,
+)
 
 
 #: ``state.other_data`` key under which the park/promote event log is stored.
@@ -441,7 +446,10 @@ class PhaseAwareAlphaModel(AlphaModel):
         - **window open, with an existing open park event** -> a promotion candidate.
 
         Then each still-open park event that was neither re-parked nor promoted this
-        cycle, and is not held by an in-flight settlement pin, is stale-closed.
+        cycle is stale-closed, except when an in-flight settlement or unavailable
+        minimum check still justifies holding the prior reservation.
+
+        :param position_manager: State and pricing for the current decision.
         """
         if self.phase_aware_cycle is None:
             return
@@ -478,6 +486,12 @@ class PhaseAwareAlphaModel(AlphaModel):
                     closure = get_vault_closure(signal.pair, timestamp=self.timestamp, pricing_model=pricing_model)
                     if closure.reason != "window_closed":
                         continue
+                # No reason to earmark cash for a window-gated order that
+                # is already too small before any further cash constraints.
+                if self._skip_vault_signal_below_minimum(
+                    signal, position_manager, Decimal(signal.position_adjust_usd), is_buy=True,
+                ):
+                    continue
                 self._park_signal(other_data, signal, open_events.get(vault_id))
 
         # 2. Stale-close open park events whose vault is no longer a live parked deposit.
@@ -493,8 +507,10 @@ class PhaseAwareAlphaModel(AlphaModel):
             if signal is not None and (
                 signal.carry_forward_position
                 or TradingPairSignalFlags.parked_in_queue_vault in signal.flags
+                or signal.other_data.get("vault_trade_minimum_reason", "").startswith(VAULT_TRADE_MINIMUM_UNAVAILABLE_REASON)
             ):
-                # in-flight settlement pin, or re-parked this cycle -> keep the event open
+                # Preserve earlier earmarks when the provider could not
+                # establish a minimum. An outage alone cannot reject the intent.
                 continue
             self._log_phase_aware_event(other_data, EVENT_CLOSE, vault_id, 0.0)
 
@@ -503,9 +519,9 @@ class PhaseAwareAlphaModel(AlphaModel):
         """Log a promote event only for candidates whose deposit trade actually emitted.
 
         Call after :py:meth:`generate_rebalance_trades_and_triggers`. A promotion
-        candidate whose buy was suppressed (min-trade threshold, dust, or a whole-cycle
-        cancellation) keeps its park event open to retry on a later cycle, rather than
-        closing it with no deposit.
+        candidate whose buy was suppressed usually keeps its park event open
+        to retry. A confirmed venue floor above the proposed amount releases
+        the cash, as waiting for another window cannot fix the current size.
 
         Also records the cycle's blocked redemptions to the durable event log
         (:py:meth:`_reconcile_redemption_waits`) - diagnostic only, no trade decision
@@ -524,9 +540,11 @@ class PhaseAwareAlphaModel(AlphaModel):
         # signal/vault key used for the promote candidates.
         deposited = {t.pair.internal_id for t in trades if t.is_buy() and t.pair is not None}
         for vault_id in self._promote_candidates:
-            if vault_id not in deposited:
-                continue  # buy suppressed -> leave the park event open, retry next cycle
             signal = self.signals.get(vault_id)
+            if vault_id not in deposited:
+                if signal is not None and signal.other_data.get("vault_trade_minimum_reason", "").startswith(VAULT_TRADE_BELOW_MINIMUM_REASON):
+                    self._log_phase_aware_event(other_data, EVENT_CLOSE, vault_id, 0.0)
+                continue
             if signal is not None:
                 signal.flags.add(TradingPairSignalFlags.promoted_from_queue_vault)
             usd = signal.position_adjust_usd if signal is not None else 0.0

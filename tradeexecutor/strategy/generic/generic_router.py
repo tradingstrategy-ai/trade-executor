@@ -242,16 +242,22 @@ class GenericRouting(RoutingModel):
         return None
 
     def check_trade_before_execution(self, trade: TradeExecution) -> str | None:
-        """Run the pair's protocol check before sequential execution starts.
-
-        The executor calls this composite router, rather than the HyperCore
-        router directly. Forwarding the call ensures the deposit check runs
-        before ``start_execution()`` reserves cash.
+        """Run amount and protocol checks before reserving any capital.
 
         :param trade: Planned trade about to start.
-        :return: Underlying router's no-trade reason, if any.
+        :return: No-trade reason, if either preflight refuses the order.
         """
-        router, _ = self.get_router(trade.pair)
+        pair = trade.pair
+        router, config = self.get_router(pair)
+        if pair.is_vault():
+            # Read current terms even when the strategy checked the same
+            # purchase or sale. Earlier legs can take long enough for a vault
+            # to change its terms before this leg reaches execution.
+            is_buy = trade.is_buy()
+            amount = trade.get_planned_reserve() if is_buy else -trade.planned_quantity
+            reason = config.pricing_model.check_vault_trade_minimum(pair, amount, is_buy=is_buy)
+            if reason is not None:
+                return reason
         return router.check_trade_before_execution(trade)
 
     def recover_failed_trade(

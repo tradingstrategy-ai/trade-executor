@@ -6,14 +6,21 @@ from typing import Callable
 
 from eth_defi.compat import native_datetime_utc_now
 from eth_defi.erc_4626.vault import ERC4626Vault
+from eth_defi.provider.fallback import ExtraValueError
 from eth_defi.vault.deposit_redeem import VaultFlowUnavailable
+from requests.exceptions import RequestException
 from web3 import Web3
+from web3.exceptions import Web3Exception
 
 from tradeexecutor.ethereum.vault.vault_routing import get_vault_for_pair
 from tradeexecutor.state.identifier import TradingPairIdentifier
 from tradeexecutor.state.types import USDollarAmount
 from tradeexecutor.strategy.vault_closure import check_live_deposit, get_live_max_deposit
-from tradeexecutor.strategy.pricing_model import PricingModel
+from tradeexecutor.strategy.pricing_model import (
+    PricingModel,
+    VAULT_TRADE_BELOW_MINIMUM_REASON,
+    VAULT_TRADE_MINIMUM_UNAVAILABLE_REASON,
+)
 from tradeexecutor.strategy.redemption import (
     DepositCheckResult,
     DepositCheckStage,
@@ -308,6 +315,55 @@ class VaultPricing(PricingModel):
             owner=self.get_owner_address(pair),
             stage=stage,
         )
+
+    def check_vault_trade_minimum(
+        self,
+        pair: TradingPairIdentifier,
+        amount: Decimal,
+        *,
+        is_buy: bool,
+    ) -> str | None:
+        """Compare the exact raw asset or share amounts the adapter will use.
+
+        Strategy sizing and sequential execution both use this check. A live
+        read at execution time handles changed terms and pairs restored from a
+        state file without token metadata. For exits, check the available
+        owner shares too: routing can round a planned redemption down to
+        custody when the difference is within its reconciliation tolerance.
+
+        :param pair: Vault whose adapter determines the minimum.
+        :param amount: Deposit in denomination tokens or redemption in shares.
+        :param is_buy: Whether the order is a deposit.
+        :return: Refusal reason, or ``None`` when the check permits the order.
+        """
+        operation = "deposit" if is_buy else "redemption"
+        try:
+            vault = self.get_vault(pair)
+            if is_buy:
+                minimum = vault.fetch_minimum_deposit()
+            else:
+                minimum = vault.fetch_minimum_redemption()
+            if minimum is None or minimum == 0:
+                return None
+
+            token = vault.denomination_token if is_buy else vault.share_token
+            raw_amount = token.convert_to_raw(amount)
+            raw_minimum = token.convert_to_raw(minimum)
+            if not is_buy and raw_amount >= raw_minimum:
+                owner = self.get_owner_address(pair)
+                if owner is not None:
+                    raw_amount = min(raw_amount, token.fetch_raw_balance_of(owner))
+        except (Web3Exception, ExtraValueError, RequestException, TimeoutError) as exc:
+            # Provider errors can contain credential-bearing URLs. Keep the
+            # failure visible without copying provider response text into state.
+            return f"{VAULT_TRADE_MINIMUM_UNAVAILABLE_REASON} {operation} minimum unavailable ({type(exc).__name__})"
+
+        if raw_amount < raw_minimum:
+            return (
+                f"{VAULT_TRADE_BELOW_MINIMUM_REASON} {operation} amount {raw_amount} "
+                f"below minimum {raw_minimum} in raw {token.symbol} units"
+            )
+        return None
 
     def check_redemption(
         self,
