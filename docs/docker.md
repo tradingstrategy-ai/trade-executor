@@ -86,6 +86,13 @@ accounting entries. A funded route is booked at the observed USDC quantity
 through the usual confirmation and final account check. The dry run reports
 the proposed bridge booking without saving it.
 
+For Lagoon strategies with a live valuation model, ordinary
+`correct-accounts` also detects stale saved position marks. The dry run
+reports which positions need a refresh. After custody checks pass, the
+confirmed command obtains fresh valuations and saves them with the balance
+correction. During a live cycle, treasury valuation uses the time of the
+observation while strategy decisions use the configured decision slot.
+
 `docker compose run` starts a separate container and does not stop the live
 service, so stop it first whenever a command may write state. Use the
 maintenance shell below for repository scripts that are not CLI commands.

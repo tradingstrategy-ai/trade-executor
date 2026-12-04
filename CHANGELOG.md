@@ -1,3 +1,4 @@
+- Use current UTC for Lagoon live valuations during daily strategy ticks and refresh stale saved marks through ordinary `correct-accounts` (2026-12-04).
 - Make `correct-accounts` skip empty CCTP routes and reconstruct missing bridge positions from the actual destination USDC balance (2026-12-04).
 - Add `lagoon-deploy-vault --group-generic-vaults` to reduce registration gas for generic external vaults while preserving specialised vault policies (2026-12-01).
 - Retry confirmed HyperCore vault deposit rejections up to three times. After the final rejection, record a linked repair and continue the batch once the Safe receives the USDC (2026-12-01).
