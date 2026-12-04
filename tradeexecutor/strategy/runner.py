@@ -298,7 +298,7 @@ class StrategyRunner(abc.ABC):
 
                 # Re-value the portfolio with new deposits
                 self.revalue_state(
-                    timestamp,
+                    self._get_treasury_valuation_timestamp(timestamp),
                     state,
                     routing_setup.valuation_model,
                 )
@@ -312,6 +312,18 @@ class StrategyRunner(abc.ABC):
                     long_short_metrics_latest=long_short_metrics_latest,
                     treasury = state.sync.treasury,
                 )
+
+    def _get_treasury_valuation_timestamp(self, strategy_timestamp: datetime.datetime) -> datetime.datetime:
+        """Use the live clock for Lagoon valuations and the cycle clock for decisions.
+
+        A manually triggered daily tick can run many hours after its logical
+        slot. Tagging fresh marks with that slot would put them behind Lagoon's
+        share-price freshness limit. Apply the same clock before and after the
+        treasury sync so deposits cannot backdate the marks again.
+        """
+        if self.execution_context.live_trading and self.sync_model.has_async_deposits():
+            return native_datetime_utc_now()
+        return strategy_timestamp
 
     def revalue_state(self, ts: datetime.datetime, state: State, valuation_model: ValuationModel):
         """Revalue portfolio based on the latest prices."""
@@ -862,16 +874,10 @@ class StrategyRunner(abc.ABC):
                     debug_details["treasury_sync_deferred"] = "Pending Lighter collateral valuation"
                     return debug_details
 
-            # Needed for Lagoon.
-            # sync_portfolio() posts valuation onchain to
-            # process the deposit/redemption queue and
-            # for this we need up-to-date valuation.
-            # Note: strategy_cycle_timestamp may differ significantly from
-            # wall clock time during manual CLI runs or on startup.
-            # Exchange account valuators use wall clock time internally
-            # for valued_at so Lagoon freshness checks pass.
+            # Lagoon checks the age of these marks before posting a share price
+            # for the investor queue. The logical slot still keys the decision.
             with self.timed_task_context_manager("revalue_portfolio_before_sync"):
-                self.revalue_state(strategy_cycle_timestamp, state, valuation_model)
+                self.revalue_state(self._get_treasury_valuation_timestamp(strategy_cycle_timestamp), state, valuation_model)
 
             # Watch incoming deposits
             try:

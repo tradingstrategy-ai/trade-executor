@@ -1000,6 +1000,28 @@ def correct_accounts(
         routing_state, pricing_model, valuation_method = runner.setup_routing(universe)
         logger.info("Lazy routing model initialised")
 
+    # Specialised recoveries own their valuation and checkpoint sequencing.
+    # Legacy balance-only strategies have no live valuation model to call.
+    refresh_valuations = (
+        isinstance(sync_model, LagoonVaultSyncModel)
+        and not (incident or withdrawal or completed_top_up or process_redemption or transfer_away or skip_save)
+        and mod.is_version_greater_or_equal_than(0, 5, 0)
+        and mod.trade_routing != TradeRouting.ignore
+    )
+
+    def get_stale_valuation_ids() -> list[int]:
+        """Find stale Lagoon marks this invocation can refresh."""
+        now = native_datetime_utc_now()
+        # Loan freshness comes from interest observations. Price quotes
+        # cannot repair those timestamps, so keep the existing interest path.
+        return [
+            position.position_id
+            for position in state.portfolio.get_open_and_frozen_positions()
+            if position.get_quantity() != 0
+            and not position.is_loan_based()
+            and not sync_model.is_valuation_fresh(position.get_last_valued_at(), now=now)
+        ]
+
     logger.info("Engine version: %s", mod.trading_strategy_engine_version)
     logger.info("Universe contains %d pairs", universe.data_universe.pairs.get_count())
     logger.info("Reserve assets are: %s", universe.reserve_assets)
@@ -1362,6 +1384,9 @@ def correct_accounts(
         if len(corrections) != 1 or len(reserve_corrections) != 1 or reserve_corrections[0].actual_amount <= reserve_corrections[0].expected_amount:
             raise RuntimeError("Interrupted deposit requires exactly one positive Safe reserve correction; refusing unrelated changes")
 
+    if refresh_valuations and (stale_valuation_ids := get_stale_valuation_ids()):
+        echo(f"Would refresh stale Lagoon valuations for positions {stale_valuation_ids}")
+
     if dry_run:
         logger.info("Dry run found %d accounting correction(s)", len(corrections))
         for correction in corrections:
@@ -1460,6 +1485,13 @@ def correct_accounts(
         # ordinary corrections, even when the new queue has not moved Safe cash.
         refuse_unreconciled_investors(sync_model, state)
     if clean and not skip_save and not incident and not withdrawal and not completed_top_up:
+        # Refresh after custody corrections so quotes use the reconciled
+        # quantities. A quote failure must leave ordinary corrections unsaved.
+        if refresh_valuations and get_stale_valuation_ids():
+            ensure_routing_setup()
+            runner.revalue_state(native_datetime_utc_now(), state, valuation_method)
+            if still_stale := get_stale_valuation_ids():
+                raise UncleanState(f"Lagoon valuations are still stale after refresh for positions {still_stale}")
         store.sync(state)
     if not incident and not withdrawal and not completed_top_up:
         web3config.close()

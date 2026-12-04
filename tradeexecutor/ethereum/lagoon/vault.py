@@ -670,6 +670,10 @@ class LagoonVaultSyncModel(AddressSyncModel):
             block_identifier=block_identifier,
         )
 
+    def is_valuation_fresh(self, valued_at: datetime.datetime, *, now: datetime.datetime) -> bool:
+        """Check the mark age against the treasury's share-price freshness limit."""
+        return now - valued_at < self.valuation_data_freshness
+
     def calculate_valuation(self, state: State, *, block_number: int | None = None) -> USDollarPrice:
         """Calculate NAV of the vault.
 
@@ -750,7 +754,7 @@ class LagoonVaultSyncModel(AddressSyncModel):
                 )
 
                 # Try to dump as much as possible information for diagnostics
-                assert updated_ago < self.valuation_data_freshness, f"The last valuation of this position is too old for us to comfortably update the onchain share price. Position {p}. Now: {now}, updated at: {valued_at}, diff: {updated_ago}, threshold: {self.valuation_data_freshness}, last valuation event: {last_event}"
+                assert self.is_valuation_fresh(valued_at, now=now), f"The last valuation of this position is too old for us to comfortably update the onchain share price. Position {p}. Now: {now}, updated at: {valued_at}, diff: {updated_ago}, threshold: {self.valuation_data_freshness}, last valuation event: {last_event}"
             else:
                 logger.info(
                     "Freshness check position #%d %s: skipped (quantity=0)%s",
