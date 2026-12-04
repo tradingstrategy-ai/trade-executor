@@ -218,6 +218,7 @@ def test_correct_accounts_cctp_bridge(
     usdc_source: Contract,
     usdc_dest: Contract,
     source_already_booked: bool,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Reconstruct funded CCTP custody exactly once with plain correct-accounts.
 
@@ -245,7 +246,7 @@ def test_correct_accounts_cctp_bridge(
     """
     cli = get_command(app)
 
-    # Step 1: A matching reserve leaves only the destination booking to save.
+    # Step 1: Initialise state with either an unbooked or already matching reserve.
     with patch.dict(os.environ, environment, clear=True):
         cli.main(args=["init"], standalone_mode=False)
 
@@ -267,6 +268,7 @@ def test_correct_accounts_cctp_bridge(
             saved = state_file.read_bytes()
             cli.main(args=["correct-accounts", "--dry-run"], standalone_mode=False)
             assert state_file.read_bytes() == saved
+            assert "Would book 5000 USDC in missing CCTP position" in capsys.readouterr().out
             with pytest.raises(SystemExit) as e:
                 cli.main(args=["correct-accounts"])
             assert e.value.code == 0, f"CLI command failed with exit code {e.value.code}"
@@ -313,8 +315,7 @@ def test_correct_accounts_cctp_bridge(
     assert [event.quantity for event in final_reserve.balance_updates.values()] == expected_reserve_adjustments
     assert len(final_state.sync.accounting.balance_update_refs) == len(expected_reserve_adjustments)
 
-    # 8. An operator can retry after a successful correction. The same cash
-    # must keep its original position, trade and balance update references.
+    # Step 8: Repeat the command with unchanged custody and verify the same ledger.
     with patch.dict(os.environ, environment, clear=True):
         with pytest.raises(SystemExit) as result:
             cli.main(args=["correct-accounts"])
