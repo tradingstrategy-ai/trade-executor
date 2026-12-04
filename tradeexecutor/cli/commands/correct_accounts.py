@@ -15,7 +15,7 @@ from typing import Optional
 import typer
 import pandas as pd
 from tabulate import tabulate
-from typer import Option
+from typer import Option, echo
 
 from eth_defi.compat import native_datetime_utc_now
 from eth_defi.hotwallet import HotWallet
@@ -45,6 +45,7 @@ from tradeexecutor.cli.account_check import configure_account_check, pending_acc
 from tradeexecutor.strategy.account_correction import (
     check_accounts,
     correct_accounts as _correct_accounts,
+    create_missing_cctp_bridge_positions,
     create_missing_exchange_account_positions,
     preflight_state_for_account_correction,
     UnknownTokenPositionFix,
@@ -1036,22 +1037,25 @@ def correct_accounts(
         logger.info("Manually remove duplicates with close-position command first.")
         raise RuntimeError("Crash for safety")
 
-    # Auto-create CCTP bridge positions from universe before corrections
-    # (so newly created positions are included in the on-chain balance check)
-    from tradeexecutor.strategy.account_correction import create_missing_cctp_bridge_positions
-
+    # Book funded satellite balances before the final account check. Empty
+    # routes have no balance to reconstruct and leave no trade history.
     logger.info("Checking for missing CCTP bridge positions in universe...")
     created_bridge_trades = create_missing_cctp_bridge_positions(
         strategy_universe=universe,
         state=state,
         strategy_cycle_at=native_datetime_utc_now(),
+        sync_model=sync_model,
     )
-    if created_bridge_trades:
-        logger.info("Auto-created %d CCTP bridge position(s)", len(created_bridge_trades))
-        for trade in created_bridge_trades:
-            logger.info("  Created bridge position for %s", trade.pair)
-    else:
-        logger.info("No missing CCTP bridge positions")
+    for trade in created_bridge_trades:
+        echo(
+            f"Would book {trade.executed_quantity} USDC in missing CCTP position "
+            f"for {trade.pair.get_human_description()}"
+        )
+
+    # Specialised HyperCore recovery may save its own checkpoint. Keep the
+    # unrelated bridge booking out of that recovery before any actions run.
+    if created_bridge_trades and (incident or withdrawal or completed_top_up):
+        raise UncleanState("HyperCore recovery refuses unrelated CCTP bridge bookings")
 
     if not skip_interest:
         credit_positions = [p for p in state.portfolio.get_open_and_frozen_positions() if p.is_credit_supply()]

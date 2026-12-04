@@ -174,8 +174,9 @@ def test_correct_accounts_rejects_ambiguous_top_up(
 
     1. Supply the wrong amount, the wrong vault, or duplicate deposit evidence.
     2. Invoke the real CLI and verify each refusal preserves the original bytes.
-    3. Fail the final account check after a valid match; no settlement is saved.
-    4. Refuse a started sibling before entering any generic correction work.
+    3. Refuse a separate CCTP booking during top-up recovery.
+    4. Fail the final account check after a valid match; no settlement is saved.
+    5. Refuse a started sibling before entering any generic correction work.
     """
     state_file, env, events = top_up_cli
     before = state_file.read_bytes()
@@ -194,15 +195,27 @@ def test_correct_accounts_rejects_ambiguous_top_up(
         assert "matching HyperCore deposit" in str(result.exception)
         assert state_file.read_bytes() == before
 
-    # 3. Proof of the fill must not bypass the command's final accounting gate.
+    # 3. Refuse a separate CCTP booking during top-up recovery. Inject only
+    # the discovery result here. The CCTP CLI tests cover actual balance reads.
     events[:] = [LEDGER_EVENT]
+    with monkeypatch.context() as discovery:
+        discovery.setattr(
+            "tradeexecutor.cli.commands.correct_accounts.create_missing_cctp_bridge_positions",
+            lambda **kwargs: [State.read_json_file(state_file).portfolio.get_trade_by_id(1765)],
+        )
+        unexpected_cctp = CliRunner().invoke(app, ["correct-accounts"], env=env)
+        assert unexpected_cctp.exit_code == 1
+        assert "HyperCore recovery refuses unrelated CCTP bridge bookings" in str(unexpected_cctp.exception)
+        assert state_file.read_bytes() == before
+
+    # 4. Proof of the fill must not bypass the command's final accounting gate.
     monkeypatch.setattr("tradeexecutor.cli.commands.correct_accounts.check_accounts", lambda *args, **kwargs: (False, None))
     failed_check = CliRunner().invoke(app, ["correct-accounts"], env=env)
     assert failed_check.exit_code == 1
     assert "original state was not saved" in str(failed_check.exception)
     assert state_file.read_bytes() == before
 
-    # 4. A started sibling with saved transactions passes the legacy preflight,
+    # 5. A started sibling with saved transactions passes the legacy preflight,
     # but must never allow this partially executed decision to be consumed.
     state = State.read_json_file(state_file)
     top_up = state.portfolio.get_trade_by_id(1765)
