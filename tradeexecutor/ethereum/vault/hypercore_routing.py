@@ -166,7 +166,7 @@ from tradeexecutor.strategy.dust import (
 from tradingstrategy.pair import PandasPairUniverse
 
 if TYPE_CHECKING:
-    from eth_defi.erc_4626.vault_protocol.lagoon.vault import LagoonVault
+    from eth_defi.erc_4626.vault_protocol.lagoon.vault import LagoonSatelliteVault, LagoonVault
 
 logger = logging.getLogger(__name__)
 
@@ -530,7 +530,7 @@ class HypercoreVaultRouting(RoutingModel):
     def __init__(
         self,
         web3: Web3,
-        lagoon_vault: LagoonVault,
+        lagoon_vault: LagoonVault | LagoonSatelliteVault,
         deployer: HotWallet,
         reserve_token_address: str,
         simulate: bool = False,
@@ -540,7 +540,8 @@ class HypercoreVaultRouting(RoutingModel):
             HyperEVM Web3 connection.
 
         :param lagoon_vault:
-            Lagoon vault instance with ``trading_strategy_module_address`` configured.
+            Lagoon vault or HyperEVM satellite Safe with
+            ``trading_strategy_module_address`` configured.
 
         :param deployer:
             Hot wallet for the asset manager / deployer EOA.
@@ -2717,6 +2718,8 @@ class HypercoreVaultRouting(RoutingModel):
         activation_fee_usd: float | None = None
 
         if self.simulate:
+            # The simulation uses mock contracts on a fork. HyperCore will
+            # not create an account in response to a simulated depositFor.
             logger.info("Simulate mode — skipping activation check")
         else:
             activated = is_account_activated(self.web3, self.safe_address)
@@ -2736,14 +2739,24 @@ class HypercoreVaultRouting(RoutingModel):
                     activation_spot_before = self._fetch_safe_spot_free_usdc_balance()
                 except Exception as e:
                     logger.warning("Could not snapshot HyperCore USDC before activation: %s", e)
+                # On 4 December 2026 the DeFi Ecosystem Vault's first buy
+                # into Bunny stopped here on v1487 after USDC reached its
+                # HyperEVM satellite Safe. The helper used to look for a
+                # Lagoon vault contract on that Safe and raised before any
+                # activation or Bunny transaction was sent. The library now
+                # resolves the satellite's native USDC from its own chain.
                 activate_account(
                     web3=self.web3,
                     lagoon_vault=self.lagoon_vault,
                     deployer=self.deployer,
                     session=session,
                 )
+                # The helper has sent the approval and depositFor. Refresh
+                # the signer before preparing the first vault deposit.
                 self.deployer.sync_nonce(self.web3)
                 activated = True
+                # Deduct the full activation spend from the first deposit.
+                # The spot balance change below determines the net fee.
                 activation_cost_raw = DEFAULT_ACTIVATION_AMOUNT
                 try:
                     activation_spot_after = self._fetch_safe_spot_free_usdc_balance()
