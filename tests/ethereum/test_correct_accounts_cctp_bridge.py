@@ -18,6 +18,7 @@ Flow:
 import os
 import secrets
 import tempfile
+from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch, MagicMock
 
@@ -126,6 +127,7 @@ def usdc_dest(web3_dest, deployer_dest) -> Contract:
 
 @pytest.fixture()
 def hot_wallet(
+    request: pytest.FixtureRequest,
     web3_source,
     web3_dest,
     deployer_source,
@@ -160,8 +162,9 @@ def hot_wallet(
     tx_hash = web3_dest.eth.send_transaction({"to": wallet.address, "from": user_1_dest, "value": 15 * 10**18})
     assert_transaction_success_with_explanation(web3_dest, tx_hash)
 
-    tx_hash = usdc_dest.functions.transfer(wallet.address, 5_000 * 10**6).transact({"from": deployer_dest})
-    assert_transaction_success_with_explanation(web3_dest, tx_hash)
+    if getattr(request, "param", True):
+        tx_hash = usdc_dest.functions.transfer(wallet.address, 5_000 * 10**6).transact({"from": deployer_dest})
+        assert_transaction_success_with_explanation(web3_dest, tx_hash)
 
     return wallet
 
@@ -297,10 +300,47 @@ def test_correct_accounts_cctp_bridge(
     assert "Auto-created by correct-accounts for CCTP bridge" in (trades[0].notes or ""), \
         f"Expected auto-creation notes, got: {trades[0].notes}"
 
-    assert len(bridge_position.balance_updates) == 1, \
-        f"Expected 1 balance update for bridge position, got {len(bridge_position.balance_updates)}"
+    # Reconstruction books the observed amount directly, so the bridge
+    # position needs no secondary balance adjustment.
+    assert trades[0].executed_quantity == Decimal("5000")
+    assert not bridge_position.balance_updates
     assert len(final_state.sync.accounting.balance_update_refs) >= 1, \
         f"Expected balance update refs, got {len(final_state.sync.accounting.balance_update_refs)}"
+
+
+@pytest.mark.parametrize("hot_wallet", [False], indirect=True, ids=["empty-destination"])
+def test_correct_accounts_does_not_create_empty_cctp_bridge(
+    environment: dict,
+    state_file: Path,
+    hot_wallet: HotWallet,
+    usdc_dest: Contract,
+) -> None:
+    """Keep unused CCTP routes out of the strategy ledger during reconciliation.
+
+    ECO's correct-accounts preview created a 1 USDC bridge position per
+    empty route and then proposed writing that synthetic balance off.
+
+    1. Initialise state with a configured route to an empty destination.
+    2. Run correct-accounts to reconcile the funded source wallet.
+    3. Check that the empty route leaves no position or trade behind.
+    """
+    # 1. Initialise state with a configured route to an empty destination.
+    assert usdc_dest.functions.balanceOf(hot_wallet.address).call() == 0
+    cli = get_command(app)
+    with patch.dict(os.environ, environment, clear=True):
+        cli.main(args=["init"], standalone_mode=False)
+
+    # 2. Run correct-accounts to reconcile the funded source wallet.
+    with patch.dict(os.environ, environment, clear=True):
+        with pytest.raises(SystemExit) as result:
+            cli.main(args=["correct-accounts"])
+    assert result.value.code == 0
+
+    # 3. Check that the empty route leaves no position or trade behind.
+    state = State.read_json_file(state_file)
+    assert state.portfolio.get_default_reserve_position().quantity == Decimal("5000")
+    assert not list(state.portfolio.get_all_positions())
+    assert state.portfolio.next_trade_id == 1
 
 
 def test_lagoon_fetch_onchain_balances_multichain_routing(

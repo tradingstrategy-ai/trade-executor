@@ -1062,13 +1062,14 @@ def create_missing_cctp_bridge_positions(
     strategy_universe: TradingStrategyUniverse,
     state: State,
     strategy_cycle_at: datetime.datetime,
+    sync_model: SyncModel,
 ) -> list[TradeExecution]:
-    """Create positions for CCTP bridge pairs that don't have open positions.
+    """Reconstruct missing CCTP positions from funded destination balances.
 
-    Scans the trading universe for cctp_bridge pairs and creates positions
-    for any that don't already exist in the state. Positions are created
-    with a placeholder 1 USD value — ``calculate_account_corrections()``
-    will correct the balance from the actual on-chain data.
+    A configured route can have an empty Safe. Creating a 1 USDC placeholder
+    for such a route leaves a fictitious trade and write-off after reconciliation.
+    Read destination custody through the same sync model as the account check
+    and book only balances that actually exist onchain.
 
     :param strategy_universe:
         The trading universe containing all pairs (including bridge pairs)
@@ -1079,15 +1080,22 @@ def create_missing_cctp_bridge_positions(
     :param strategy_cycle_at:
         Timestamp for position creation
 
+    :param sync_model:
+        Reads destination token balances from the configured custody accounts.
+
     :return:
         List of created trades (for logging purposes)
     """
 
     logger.info("Scanning universe for missing CCTP bridge positions...")
 
-    created_trades = []
-
     pair_universe = strategy_universe.data_universe.pairs
+    tracked_assets = {
+        position.pair.base.get_identifier()
+        for position in state.portfolio.get_open_and_frozen_positions()
+        if position.pair.is_cctp_bridge()
+    }
+    candidates = {}
 
     for dex_pair in pair_universe.iterate_pairs():
         pair = translate_trading_pair(dex_pair)
@@ -1095,22 +1103,35 @@ def create_missing_cctp_bridge_positions(
         if not pair.is_cctp_bridge():
             continue
 
-        existing_position = state.portfolio.get_position_by_trading_pair(pair)
-        if existing_position and existing_position.is_open():
-            logger.debug("CCTP bridge position already exists for %s, skipping", pair)
+        # A bridge ledger represents a destination token balance. Key by chain
+        # and token so duplicate routes cannot book that same balance twice.
+        asset_id = pair.base.get_identifier()
+        if asset_id not in tracked_assets:
+            candidates.setdefault(asset_id, pair)
+
+    if not candidates:
+        return []
+
+    assert strategy_universe.reserve_assets, \
+        "Strategy universe must have at least one reserve asset to create bridge positions"
+    reserve_asset = strategy_universe.reserve_assets[0]
+    assets = [pair.base for pair in candidates.values()]
+    # Complete the custody reads before mutating state. A failed satellite
+    # lookup must propagate and cannot stand in for an observed zero balance.
+    balances = list(sync_model.fetch_onchain_balances(assets))
+    created_trades = []
+    for balance in balances:
+        amount = balance.amount
+        if amount <= 0:
             continue
 
-        assert len(strategy_universe.reserve_assets) > 0, \
-            "Strategy universe must have at least one reserve asset to create bridge positions"
-        reserve_asset = strategy_universe.reserve_assets[0]
-
-        logger.info("Creating CCTP bridge position for %s", pair.get_human_description())
-
-        position, trade, created = state.create_trade(
+        pair = candidates[balance.asset.get_identifier()]
+        logger.info("Reconstructing CCTP bridge position for %s with %s USDC", pair.get_human_description(), amount)
+        position, trade, _ = state.create_trade(
             strategy_cycle_at=strategy_cycle_at,
             pair=pair,
             quantity=None,
-            reserve=Decimal(1),
+            reserve=amount,
             assumed_price=1.0,
             trade_type=TradeType.rebalance,
             reserve_currency=reserve_asset,
@@ -1121,13 +1142,13 @@ def create_missing_cctp_bridge_positions(
         )
 
         if not position.portfolio_value_at_open:
-            position.portfolio_value_at_open = 1.0
+            position.portfolio_value_at_open = float(amount)
 
         trade.mark_success(
             executed_at=strategy_cycle_at,
             executed_price=1.0,
-            executed_quantity=Decimal(1),
-            executed_reserve=Decimal(1),
+            executed_quantity=amount,
+            executed_reserve=amount,
             lp_fees=0,
             native_token_price=0,
             force=True,
