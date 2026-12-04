@@ -225,7 +225,13 @@ Redemptions have separate liquidity and lock-up checks.
 
 Once the buy passes this check, execution proceeds through these phases:
 
-0. **Activation** (once per Safe): `activate_account()` — only if not yet active.
+0. **Activation** (once per Safe): `activate_account()` approves USDC and calls
+   `depositFor` through the Safe's trading module. For an Arbitrum hub with a
+   HyperEVM satellite, the satellite Safe spends HyperEVM native USDC and has no
+   Lagoon vault contract. The first buy waits for `coreUserExists` before
+   signing its deposit transactions. After an activation timeout, check
+   the Safe's `coreUserExists` status and `spotClearinghouseState.evmEscrows`
+   before retrying, because `depositFor` may already have been sent.
 1. **Phase 1**: `approve` + `CoreDepositWallet.deposit()` — bridge USDC from the
    HyperEVM Safe into HyperCore **spot** (built in `setup_trades`).
 2. **Escrow wait**: poll `spotClearinghouseState` until the bridged USDC clears

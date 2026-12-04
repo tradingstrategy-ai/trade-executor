@@ -13,9 +13,19 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from eth_abi import encode
+from eth_account import Account
+from eth_defi.abi import get_deployed_contract
 from eth_defi.compat import native_datetime_utc_now
+from eth_defi.erc_4626.vault_protocol.lagoon.vault import LagoonSatelliteVault
+from eth_defi.hotwallet import HotWallet
+from eth_defi.hyperliquid import evm_escrow
 from eth_defi.hyperliquid.api import UserVaultEquity
+from eth_defi.hyperliquid.core_writer import CORE_DEPOSIT_WALLET, SPOT_DEX, get_core_deposit_wallet_contract
+from eth_defi.token import USDC_NATIVE_TOKEN
 from hexbytes import HexBytes
+from web3 import Web3
+from web3.providers import BaseProvider
 
 from tradeexecutor.ethereum.vault.hypercore_routing import (
     HypercoreVaultRouting,
@@ -74,6 +84,132 @@ def _make_routing_state():
     # Ensure routing doesn't try to replace deployer/vault from routing_state
     del rs.tx_builder
     return rs
+
+
+@pytest.mark.parametrize("activation_times_out", [False, True], ids=["activated", "timeout"])
+def test_first_hypercore_buy_from_satellite(monkeypatch: pytest.MonkeyPatch, activation_times_out: bool) -> None:
+    """Run the live activation branch on a satellite Safe with no Lagoon vault contract.
+
+    The missing contract stopped the first buy after cash reached the satellite.
+
+    1. Supply the HyperEVM Safe and signer through the routing state's transaction builder.
+    2. Run the first buy with the real activation helper and offline RPC responses.
+    3. Check activation precedes deposit signing, or that a timeout prevents it.
+    4. Prepare a subsequent buy for the already active Safe without another activation.
+    """
+    # 1. Supply the HyperEVM Safe and signer through the routing state's transaction builder.
+    # ECO's first Bunny buy used this Safe-only custody type. A mocked vault
+    # could conceal the missing vault_contract attribute that stopped v1487.
+    web3 = Web3(BaseProvider())  # Use an offline provider for local ABI encoding.
+    monkeypatch.setattr(type(web3.eth), "chain_id", 999)
+    safe = Web3.to_checksum_address("0x" + "11" * 20)
+    module = Web3.to_checksum_address("0x" + "22" * 20)
+    vault = LagoonSatelliteVault(web3, safe, module)
+    monkeypatch.setattr(LagoonSatelliteVault, "trading_strategy_module_version", "v0.6")
+    satellite_wallet = HotWallet(Account.create())
+    broadcast = MagicMock(side_effect=[HexBytes("0x01"), HexBytes("0x02")])
+    monkeypatch.setattr(satellite_wallet, "transact_and_broadcast_with_contract", broadcast)
+    routing_state = SimpleNamespace(tx_builder=SimpleNamespace(vault=vault, hot_wallet=satellite_wallet))
+    routing = _make_routing(simulate=False)
+    routing.web3 = web3
+    routing.reserve_token_address = USDC_NATIVE_TOKEN[999]
+    deposit_wallet = get_core_deposit_wallet_contract(web3, CORE_DEPOSIT_WALLET[999])
+    sent_deposit_transactions = 0
+    starting_balance = Decimal("100")
+    trade = _make_trade(planned_reserve=starting_balance)
+
+    def read_contract(tx: dict, *_args, **_kwargs) -> bytes:
+        """Return approval permissions and activation state without a network."""
+        if tx["to"] == evm_escrow.CORE_USER_EXISTS_ADDRESS:
+            assert HexBytes(tx["data"]) == encode(["address"], [safe])
+            return encode(["bool"], [broadcast.call_count == 2 and not activation_times_out])
+        assert tx["to"] == module
+        fn, args = vault.trading_strategy_module.decode_function_input(tx["data"])
+        expected_guard_args = {
+            "isAllowedApprovalDestination": [deposit_wallet.address],
+            "isAllowedReceiver": [safe],
+        }
+        assert list(args.values()) == expected_guard_args[fn.fn_name]
+        return encode(["bool"], [True])
+
+    def get_pending_nonce(address: str, block: str) -> int:
+        """Return the number of activation and deposit transactions sent."""
+        assert address == satellite_wallet.address
+        assert block == "pending"
+        return broadcast.call_count + sent_deposit_transactions
+
+    # 2. Run the first buy with the real activation helper and offline RPC responses.
+    # Keep activate_account real. The simulated round trip skips activation,
+    # and the activation-cost unit tests mock the helper that failed here.
+    monkeypatch.setattr(web3.eth, "call", read_contract)
+    monkeypatch.setattr(web3.eth, "get_transaction_count", get_pending_nonce)
+    monkeypatch.setattr(type(web3.eth), "gas_price", 100_000_000)
+    monkeypatch.setattr(type(web3.eth), "max_priority_fee", 10_000_000)
+    monkeypatch.setattr(web3.eth, "get_block", lambda _: {"baseFeePerGas": 100_000_000})
+    monkeypatch.setattr(evm_escrow, "fetch_spot_clearinghouse_state", lambda *a, **kw: SimpleNamespace(evm_escrows=[]))
+    # Model successful EVM receipts in both cases. Drive the timeout without
+    # waiting for wall-clock time, and skip the unrelated account-mode lookup.
+    monkeypatch.setattr(evm_escrow, "assert_transaction_success_with_explanation", MagicMock())
+    sleep = MagicMock()
+    monkeypatch.setattr(evm_escrow, "time", SimpleNamespace(time=lambda: 61 if sleep.called else 0, sleep=sleep))
+    monkeypatch.setattr(routing, "_log_account_mode", MagicMock())
+    monkeypatch.setattr(routing, "_fetch_safe_spot_free_usdc_balance", lambda: Decimal("1") if broadcast.call_count == 2 else Decimal("0"))
+    monkeypatch.setattr(routing, "_fetch_safe_evm_usdc_balance", lambda: usdc_to_raw(starting_balance) - 2_000_000)
+
+    # 3. Check activation precedes deposit signing, or that a timeout prevents it.
+    state = MagicMock()
+    if activation_times_out:
+        # Two successful EVM receipts alone cannot establish HyperCore activation.
+        # No vault deposit may be signed until the precompile confirms it.
+        with pytest.raises(TimeoutError, match="was not activated"):
+            routing.setup_trades(state, routing_state, [trade])
+        assert broadcast.call_count == 2
+        assert trade.blockchain_transactions == []
+        return
+
+    routing.setup_trades(state, routing_state, [trade])
+    assert broadcast.call_count == 2
+    # Inspect the real helper's guarded calls before checking the signed deposit.
+    activation_approval, activation_deposit = [call.args[0] for call in broadcast.call_args_list]
+    assert activation_approval.address == activation_deposit.address == module
+    usdc = get_deployed_contract(web3, "centre/ERC20.json", USDC_NATIVE_TOKEN[999])
+    assert activation_approval.args[0] == usdc.address
+    fn, args = usdc.decode_function_input(activation_approval.args[1])
+    assert fn.fn_name == "approve"
+    assert list(args.values()) == [deposit_wallet.address, 2_000_000]
+    assert activation_deposit.args[0] == deposit_wallet.address
+    fn, args = deposit_wallet.decode_function_input(activation_deposit.args[1])
+    assert fn.fn_name == "depositFor"
+    assert list(args.values()) == [safe, 2_000_000, SPOT_DEX]
+    assert trade.other_data["hypercore_activation_cost_raw"] == 2_000_000
+    assert "hypercore_capped_deposit_raw" not in trade.other_data
+    assert trade.account_activation_fee_usd == pytest.approx(1)
+    approval, deposit = trade.blockchain_transactions
+    # Activation consumed the first two nonces on the satellite signer.
+    assert [approval.nonce, deposit.nonce] == [2, 3]
+    assert approval.from_address == deposit.from_address == satellite_wallet.address
+    assert approval.contract_address == deposit.contract_address == module
+    module_contract = vault.trading_strategy_module
+    _, approval_args = module_contract.decode_function_input(approval.details["data"])
+    _, deposit_args = module_contract.decode_function_input(deposit.details["data"])
+    approval_target, _, _ = approval_args.values()
+    deposit_target, deposit_data, _ = deposit_args.values()
+    assert approval_target == USDC_NATIVE_TOKEN[999]
+    assert deposit_target == deposit_wallet.address
+    fn, args = deposit_wallet.decode_function_input(deposit_data)
+    assert fn.fn_name == "deposit"
+    # The first deposit fits the funded balance after the Safe spends 2 USDC
+    # on activation, even though only 1 USDC is recorded as the net fee.
+    assert list(args.values()) == [98_000_000, SPOT_DEX]
+    assert list(args.values())[0] + trade.other_data["hypercore_activation_cost_raw"] == usdc_to_raw(starting_balance)
+
+    # 4. Prepare a subsequent buy for the already active Safe without another activation.
+    sent_deposit_transactions = len(trade.blockchain_transactions)
+    subsequent = _make_trade(planned_reserve=Decimal("10"))
+    routing.setup_trades(state, routing_state, [subsequent])
+    assert broadcast.call_count == 2
+    assert "hypercore_activation_cost_raw" not in subsequent.other_data
+    assert [tx.nonce for tx in subsequent.blockchain_transactions] == [4, 5]
 
 
 def test_calculate_hypercore_bridge_fee() -> None:
