@@ -102,11 +102,9 @@ def revalue_portfolio(
     :param ts:
         Timestamp.
 
-        Strategy cycle time if valuation performed in pre-tick,
-        otherwise wall clock time.  May differ significantly from
-        wall clock time during manual CLI runs or on startup.
-        Exchange account valuators use wall clock time internally
-        for ``valued_at`` regardless of this value.
+        Live Lagoon ticks use current UTC because treasury settlement checks
+        how recently positions were valued. Historical ticks use their cycle
+        time. Exchange account valuators may use their own live clock.
 
     :param valuation_model:
         The model we use to reassign values to the positions
@@ -172,13 +170,10 @@ def revalue_state(
     - Reserves are not revalued.
 
     :param ts:
-        Strategy timestamp pre-tick, or wall clock time.
-
-        May differ significantly from wall clock time during manual
-        CLI runs (e.g. ``trade-executor start --max-cycles 1``) or
-        on startup when the cycle timestamp snaps to midnight.
-        Exchange account valuators use wall clock time internally
-        for ``valued_at`` regardless of this value.
+        Valuation time. Live Lagoon ticks, startup and maintenance use
+        current UTC for the treasury freshness check. Historical ticks
+        use the simulation clock. The strategy decision slot can differ
+        from the valuation time during a forced live cycle.
 
     :param valuation_model:
         Model that pulls out new values for positions.

@@ -1010,12 +1010,15 @@ def correct_accounts(
     )
 
     def get_stale_valuation_ids() -> list[int]:
-        """Find the holdings Lagoon would refuse to value for share pricing."""
+        """Find stale Lagoon marks this invocation can refresh."""
         now = native_datetime_utc_now()
+        # Loan freshness comes from interest observations. Price quotes
+        # cannot repair those timestamps, so keep the existing interest path.
         return [
             position.position_id
             for position in state.portfolio.get_open_and_frozen_positions()
             if position.get_quantity() != 0
+            and not position.is_loan_based()
             and not sync_model.is_valuation_fresh(position.get_last_valued_at(), now=now)
         ]
 

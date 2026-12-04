@@ -549,6 +549,8 @@ def test_lagoon_runner_uses_live_valuation_clock(
         execution_context=ExecutionContext(mode, engine_version="0.5"),
         decide_trades=lambda _: [],
     )
+    # Bypass market routing, ledger verification and reporting so the test
+    # isolates the runner's clocks. The CCTP valuation and Lagoon guard stay real.
     monkeypatch.setattr(runner, "setup_routing_context", lambda universe: RoutingSetup(None, object(), model))
     monkeypatch.setattr(runner, "check_accounts", lambda *args: None)
     monkeypatch.setattr(runner, "is_progress_report_needed", lambda: False)
