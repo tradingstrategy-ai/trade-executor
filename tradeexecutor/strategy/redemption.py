@@ -62,8 +62,16 @@ class DepositBlockReason(enum.Enum):
 class VaultTradeMinimumReason(enum.Enum):
     """Stable codes for a vault minimum check outcome."""
 
+    #: The requested amount in raw denomination-token or share units is below
+    #: the venue's verified minimum.
     below_minimum = "below_minimum"
+
+    #: A redemption minimum read failed, or a known minimum could not be
+    #: checked in raw units. This blocks the current order.
     minimum_unavailable = "minimum_unavailable"
+
+    #: The venue did not provide a deposit minimum. Record the observation
+    #: and use a zero floor for the amount check.
     minimum_deposit_unknown = "minimum_deposit_unknown"
 
 
@@ -71,12 +79,18 @@ class VaultTradeMinimumReason(enum.Enum):
 class VaultTradeMinimumCheckResult:
     """Separate the minimum check outcome from its operator-facing message."""
 
+    #: Stable code used for routing decisions and persisted diagnostics.
     reason_code: VaultTradeMinimumReason
+
+    #: Operator-facing explanation with any relevant amounts in raw token units.
     message: str
 
     @property
     def is_refusal(self) -> bool:
-        """An unknown deposit floor is recorded and treated as zero."""
+        """Whether the outcome blocks the order at the amount check.
+
+        A deposit whose minimum is unknown can proceed with a zero floor.
+        """
         return self.reason_code is not VaultTradeMinimumReason.minimum_deposit_unknown
 
 

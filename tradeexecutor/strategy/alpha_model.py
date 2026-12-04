@@ -1112,7 +1112,11 @@ class AlphaModel:
         return settlement_position
 
     def _is_full_close_target(self, signal: TradingPairSignal) -> bool:
-        """Whether the trade generator uses the full available position quantity."""
+        """Whether the target weight calls for closing the full available position.
+
+        Sizing and trade generation share this threshold so the amount checked
+        against the redemption floor matches the quantity the close would use.
+        """
         return signal.normalised_weight == 0 or signal.normalised_weight < self.close_position_weight_epsilon
 
     def _is_full_close_intent(self, signal: TradingPairSignal) -> bool:
@@ -2545,7 +2549,19 @@ class AlphaModel:
         *,
         is_buy: bool,
     ) -> bool:
-        """Record the minimum check and skip the adjustment if it was refused."""
+        """Record the minimum check and clear the adjustment if it was refused.
+
+        :py:meth:`generate_rebalance_trades_and_triggers` uses this to avoid
+        funding trades with a refused sale or building an undersized deposit.
+        :py:meth:`~tradeexecutor.strategy.phase_aware.PhaseAwareAlphaModel.apply_phase_aware_intent`
+        also uses it before reserving cash for a closed-window deposit.
+
+        :param signal: Adjustment to annotate or clear.
+        :param position_manager: Provides the pricing route for the current decision.
+        :param amount: Positive denomination-token amount for a buy or shares for a sell.
+        :param is_buy: Whether the adjustment deposits into the vault.
+        :return: Whether the adjustment was refused and cleared.
+        """
         pair = signal.synthetic_pair or signal.pair
         if not pair.is_vault():
             return False
@@ -2571,9 +2587,9 @@ class AlphaModel:
     def _gate_vault_sells_before_cash_checks(
         self,
         position_manager: PositionManager,
-        current_positions: dict,
-        redemption_results: dict,
-        frozen_pairs: set,
+        current_positions: dict[PairInternalId, TradingPosition],
+        redemption_results: dict[PairInternalId, RedemptionCheckResult],
+        frozen_pairs: set[TradingPairIdentifier],
         individual_rebalance_min_threshold: USDollarAmount,
         sell_rebalance_min_threshold: USDollarAmount | None,
     ) -> bool:

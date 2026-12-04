@@ -37,6 +37,7 @@ from tradeexecutor.strategy.phase_aware import (
 )
 from tradeexecutor.strategy.redemption import (
     DepositCheckResult,
+    DepositCheckStage,
     VaultTradeMinimumCheckResult,
     VaultTradeMinimumReason,
 )
@@ -100,11 +101,19 @@ class _StubPortfolio:
 
 @dataclasses.dataclass
 class _StubPricing:
-    open_pairs: set
+    #: Pair IDs whose deposit window is open.
+    open_pairs: set[int]
+
+    #: Deposit floor in denomination-token units for the test venue.
     minimum_deposit: Decimal = Decimal(0)
+
+    #: Optional simulated result when the venue floor cannot be checked.
     minimum_check: VaultTradeMinimumCheckResult | None = None
 
-    def check_vault_trade_minimum(self, pair, amount: Decimal, *, is_buy: bool) -> VaultTradeMinimumCheckResult | None:
+    def check_vault_trade_minimum(
+        self, pair: TradingPairIdentifier, amount: Decimal, *, is_buy: bool,
+    ) -> VaultTradeMinimumCheckResult | None:
+        """Apply the test venue's floor independently of the pair identity."""
         if self.minimum_check is not None:
             return self.minimum_check
         if is_buy and amount < self.minimum_deposit:
@@ -117,8 +126,10 @@ class _StubPricing:
     def can_deposit(self, timestamp, pair) -> bool:
         return pair.internal_id in self.open_pairs
 
-    def check_deposit(self, timestamp, pair, *, stage=None):
-        # This stub models the pricing interface, not protocol-specific rules.
+    def check_deposit(
+        self, timestamp: datetime.datetime | None, pair: TradingPairIdentifier, *, stage: DepositCheckStage | None = None,
+    ) -> DepositCheckResult:
+        """Return the deposit-window setting regardless of time or stage."""
         return DepositCheckResult(can_deposit=self.can_deposit(timestamp, pair))
 
 
@@ -141,6 +152,7 @@ class _StubPositionManager:
         return self.cash
 
     def is_problematic_pair(self, pair: TradingPairIdentifier) -> bool:
+        """Keep the test pairs eligible so the test isolates the minimum check."""
         return False
 
     def get_current_portfolio(self) -> _StubPortfolio:
@@ -242,7 +254,7 @@ def test_apply_parks_closed_window_and_zeros_adjust():
     assert open_events[101].cycle == 5
 
 
-def test_apply_does_not_park_below_vault_minimum():
+def test_apply_does_not_park_below_vault_minimum() -> None:
     """The ECO aHYPERLOOP incident exposed a sized buy below a 1,000 USDC floor.
 
     1. Submit an analogous 235 USDC intent for a closed-window vault.
@@ -272,7 +284,7 @@ def test_apply_does_not_park_below_vault_minimum():
 
 @pytest.mark.parametrize("window_open", [True, False], ids=["promotion", "park"])
 @pytest.mark.parametrize("floor_verified", [True, False], ids=["verified_floor", "cannot_validate_amount"])
-def test_minimum_check_reconciles_existing_park(window_open: bool, floor_verified: bool):
+def test_minimum_check_reconciles_existing_park(window_open: bool, floor_verified: bool) -> None:
     """ECO's aHYPERLOOP incident made a 235 USDC intent insufficient against an observed floor.
 
     1. Start with a reserved deposit intent, in an open or closed deposit window.

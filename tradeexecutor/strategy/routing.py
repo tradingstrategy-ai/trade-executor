@@ -17,8 +17,8 @@ from hexbytes import HexBytes
 from tradeexecutor.state.identifier import TradingPairIdentifier, AssetIdentifier
 from tradeexecutor.state.state import State
 from tradeexecutor.state.trade import TradeExecution
-from tradeexecutor.strategy.redemption import VaultTradeMinimumCheckResult
 from tradeexecutor.state.types import JSONHexAddress
+from tradeexecutor.strategy.redemption import VaultTradeMinimumCheckResult
 from tradeexecutor.strategy.universe_model import StrategyExecutionUniverse
 from tradeexecutor.strategy.dex_data_translation import translate_trading_pair, translate_token
 

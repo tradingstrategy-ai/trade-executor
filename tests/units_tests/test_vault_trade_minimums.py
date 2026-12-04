@@ -7,11 +7,11 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from eth_defi.token import TokenDetails
 from requests.exceptions import ConnectionError
 
 from tradeexecutor.backtest.backtest_pricing import BacktestPricing
 from tradeexecutor.ethereum.vault.vault_live_pricing import VaultPricing
-from tradeexecutor.state.identifier import AssetIdentifier
 from tradeexecutor.state.state import State
 from tradeexecutor.strategy.alpha_model import AlphaModel, TradingPairSignal
 from tradeexecutor.strategy.execution_context import ExecutionContext, ExecutionMode
@@ -20,11 +20,6 @@ from tradeexecutor.strategy.pandas_trader.position_manager import PositionManage
 from tradeexecutor.strategy.redemption import VaultTradeMinimumReason
 from tradeexecutor.testing.unit_test_trader import UnitTestTrader
 from tradeexecutor.testing.vault_protocol_universe import create_vault_protocol_universe
-
-
-def _token_conversion(asset: AssetIdentifier) -> SimpleNamespace:
-    """Supply the same raw-unit conversion contract as the adapter token."""
-    return SimpleNamespace(symbol=asset.token_symbol, convert_to_raw=asset.convert_to_raw_amount)
 
 
 def test_live_vault_trade_minimums_recheck_exact_amounts(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -38,11 +33,13 @@ def test_live_vault_trade_minimums_recheck_exact_amounts(monkeypatch: pytest.Mon
     3. Refuse a redemption when the minimum read errors. Allow a deposit
        with an unknown floor and verify the separate enum and message.
     """
-    # 1. Route checks through the same pricing interface used by live alpha.
+    # 1. Use live pricing and raw token conversions. Replace only the
+    # adapter and provider reads so the test controls the floor and can
+    # distinguish a one-unit shortfall from equality without a fork.
     pair = next(create_vault_protocol_universe().iterate_pairs())
     vault = SimpleNamespace(
-        denomination_token=_token_conversion(pair.quote),
-        share_token=_token_conversion(pair.base),
+        denomination_token=TokenDetails(contract=None, symbol=pair.quote.token_symbol, decimals=pair.quote.decimals),
+        share_token=TokenDetails(contract=None, symbol=pair.base.token_symbol, decimals=pair.base.decimals),
         fetch_minimum_deposit=Mock(return_value=Decimal(1000)),
         fetch_minimum_redemption=Mock(return_value=Decimal("0.000000000000010001")),
     )
@@ -120,10 +117,12 @@ def test_vault_rebalance_floors_use_cash_capped_adjustments(monkeypatch: pytest.
        opt-in. The resulting top-up is below the deposit floor and must also
        be refused although the existing position is large enough.
     3. Let the capped top-up through if its deposit minimum is unknown.
-    4. Check equality and verify historical mode performs no live minimum read.
+    4. Verify historical mode performs no live minimum read.
+    5. End at equality and verify each planned amount reaches its own floor.
     """
-    # 1. Two existing positions and $700 real cash. The intended $1,000
-    # top-up depends on a $400 sale and would otherwise pass its minimum.
+    # 1. Two existing positions and $700 cash. The intended $1,000 top-up
+    # depends on a $400 sale. Use local prices and mock the adapter reads
+    # so the ordinary sizing path can exercise changes in both minima.
     universe = create_vault_protocol_universe()
     sell_pair, buy_pair = [
         next(pair for pair in universe.iterate_pairs() if pair.get_vault_name() == name)
@@ -145,11 +144,11 @@ def test_vault_rebalance_floors_use_cash_capped_adjustments(monkeypatch: pytest.
     buy_minimum = Mock(return_value=Decimal(1000))
     adapters = {
         sell_pair.internal_id: SimpleNamespace(
-            share_token=_token_conversion(sell_pair.base),
+            share_token=TokenDetails(contract=None, symbol=sell_pair.base.token_symbol, decimals=sell_pair.base.decimals),
             fetch_minimum_redemption=sell_minimum,
         ),
         buy_pair.internal_id: SimpleNamespace(
-            denomination_token=_token_conversion(buy_pair.quote),
+            denomination_token=TokenDetails(contract=None, symbol=buy_pair.quote.token_symbol, decimals=buy_pair.quote.decimals),
             fetch_minimum_deposit=buy_minimum,
         ),
     }
@@ -214,7 +213,7 @@ def test_vault_rebalance_floors_use_cash_capped_adjustments(monkeypatch: pytest.
     sell_minimum.assert_not_called()
     buy_minimum.assert_not_called()
 
-    # Start a new decision against the same executed portfolio. At equality
+    # 5. Start a new decision against the same executed portfolio. At equality
     # both the complete exit and the $1,000 top-up can be planned.
     sell_minimum.return_value = Decimal(200)
     sell, buy = make_alpha().generate_rebalance_trades_and_triggers(manager, execution_context=live)

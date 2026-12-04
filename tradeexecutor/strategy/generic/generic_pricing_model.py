@@ -227,7 +227,13 @@ class GenericPricing(PricingModel):
         *,
         is_buy: bool,
     ) -> VaultTradeMinimumCheckResult | None:
-        """Delegate the sized order check to the protocol pricing model."""
+        """Check the sized order through the vault's pricing route.
+
+        :param pair: Vault whose route owns the minimum check.
+        :param amount: Positive denomination-token amount or shares.
+        :param is_buy: Whether the order is a deposit.
+        :return: The route's minimum check result, or ``None`` if there is no diagnostic.
+        """
         return self.route(pair).check_vault_trade_minimum(pair, amount, is_buy=is_buy)
 
     def check_redemption(

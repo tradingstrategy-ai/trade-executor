@@ -12,8 +12,8 @@ from web3 import Web3
 from tradeexecutor.state.identifier import TradingPairIdentifier, normalise_custody_chain_id
 from tradeexecutor.state.state import State
 from tradeexecutor.state.trade import TradeExecution
-from tradeexecutor.strategy.redemption import VaultTradeMinimumCheckResult
 from tradeexecutor.strategy.generic.pair_configurator import PairConfigurator
+from tradeexecutor.strategy.redemption import VaultTradeMinimumCheckResult
 from tradeexecutor.strategy.routing import RoutingModel, RoutingState
 from tradeexecutor.strategy.trading_strategy_universe import TradingStrategyUniverse
 
@@ -245,8 +245,9 @@ class GenericRouting(RoutingModel):
     def check_trade_before_execution(self, trade: TradeExecution) -> str | VaultTradeMinimumCheckResult | None:
         """Run amount and protocol checks before reserving any capital.
 
-        :param trade: Planned trade about to start.
-        :return: No-trade reason, if either preflight refuses the order.
+        :param trade: Planned trade about to start. An unknown deposit floor
+            is recorded on the trade and permits the amount check to pass.
+        :return: Venue refusal text, a structured vault minimum refusal, or ``None``.
         """
         pair = trade.pair
         router, config = self.get_router(pair)

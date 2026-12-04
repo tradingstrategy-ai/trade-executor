@@ -483,8 +483,8 @@ class PhaseAwareAlphaModel(AlphaModel):
                     closure = get_vault_closure(signal.pair, timestamp=self.timestamp, pricing_model=pricing_model)
                     if closure.reason != "window_closed":
                         continue
-                # No reason to earmark cash for a window-gated order that
-                # is already too small before any further cash constraints.
+                # Reserve cash only if the current deposit size can reach a
+                # known minimum when the window opens.
                 if self._skip_vault_signal_below_minimum(
                     signal, position_manager, Decimal(signal.position_adjust_usd), is_buy=True,
                 ):
@@ -506,8 +506,8 @@ class PhaseAwareAlphaModel(AlphaModel):
                 or TradingPairSignalFlags.parked_in_queue_vault in signal.flags
                 or signal.other_data.get("vault_trade_minimum_reason_code") == VaultTradeMinimumReason.minimum_unavailable.value
             ):
-                # Preserve earlier earmarks when the provider could not
-                # establish a minimum. An outage alone cannot reject the intent.
+                # A renewed park, pending settlement or failed check of a
+                # known minimum justifies keeping the reservation open.
                 continue
             self._log_phase_aware_event(other_data, EVENT_CLOSE, vault_id, 0.0)
 

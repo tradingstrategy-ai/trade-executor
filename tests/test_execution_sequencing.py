@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from eth_defi.token import TokenDetails
 from requests.exceptions import ConnectionError
 
 from tradingstrategy.chain import ChainId
@@ -286,7 +287,9 @@ def test_sequential_vault_minimum_preflight(
     3. Check that a refusal expires the right trades with a code and message,
        while an unknown deposit minimum permits the buy and records a marker.
     """
-    # 1. An order sized earlier in the cycle now falls below live terms.
+    # 1. Simulate a changed floor or an RPC error. Replace the venue and
+    # transaction hooks so the real sequential loop runs without a signer
+    # or custody calls. Use the same raw-unit conversion as live pricing.
     execution = RecordingExecution()
     state = MagicMock()
     state.portfolio.open_positions = {}
@@ -295,8 +298,9 @@ def test_sequential_vault_minimum_preflight(
     inner_router.needs_sequential_trade_execution.return_value = True
     inner_router.check_trade_before_execution.return_value = None
     inner_router.get_sequential_trade_execution_reason.return_value = None
-    token = SimpleNamespace(symbol="USDC" if is_buy else "VAULT", convert_to_raw=lambda amount: int(amount * 10**6))
+    token = TokenDetails(contract=None, symbol="USDC" if is_buy else "VAULT", decimals=6)
     live_pricing = VaultPricing(None)
+
     def fetch_minimum() -> Decimal:
         if not minimum_available:
             raise ConnectionError("read timed out")
@@ -336,7 +340,7 @@ def test_sequential_vault_minimum_preflight(
     refused.planned_quantity = Decimal("-235.608859")
     refused.get_planned_reserve.return_value = Decimal("235.608859")
 
-    # 2. Give the refused order to the live path before allocating any funds.
+    # 2. Run the preflight and sequential execution before any cash is reserved.
     execution.execute_trades(
         ts=datetime.datetime(2026, 12, 4, 18, 30),
         state=state,

@@ -23,8 +23,8 @@ from tradeexecutor.strategy.redemption import (
     RedemptionBlockReason,
     RedemptionCheckResult,
     RedemptionCheckStage,
-    VaultTradeMinimumReason,
     VaultTradeMinimumCheckResult,
+    VaultTradeMinimumReason,
 )
 from tradeexecutor.strategy.trade_pricing import TradePricing
 
@@ -323,12 +323,17 @@ class VaultPricing(PricingModel):
     ) -> VaultTradeMinimumCheckResult | None:
         """Compare the exact raw asset or share amounts the adapter will use.
 
-        Strategy sizing and sequential execution both use this check. A live
-        read at execution time handles changed terms and pairs restored from a
-        state file without token metadata. For exits, check the available
-        owner shares too: routing can round a planned redemption down to
-        custody when the difference is within its reconciliation tolerance.
-        An unavailable deposit floor is treated as zero by this check.
+        :py:meth:`~tradeexecutor.strategy.alpha_model.AlphaModel.generate_rebalance_trades_and_triggers`
+        checks the sized adjustment before planning trades or relying on a sale
+        for funding.
+        :py:meth:`~tradeexecutor.strategy.generic.generic_router.GenericRouting.check_trade_before_execution`
+        reads the current terms again because they can change between legs.
+        For exits, check the owner's available shares too because routing can
+        round a planned redemption down to the actual custody balance.
+
+        An unknown deposit floor defaults to zero. An RPC error reading
+        the redemption floor or comparing against a known floor refuses
+        the order.
 
         :param pair: Vault whose adapter determines the minimum.
         :param amount: Deposit in denomination tokens or redemption in shares.
