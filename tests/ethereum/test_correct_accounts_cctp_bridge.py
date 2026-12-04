@@ -1,18 +1,8 @@
-"""Test correct-accounts CLI command with CCTP bridge positions.
+"""Reconcile the source reserve and CCTP destination cash through the CLI.
 
-Verifies that the correct-accounts CLI auto-creates and corrects
-accounting for both:
-1. Main reserve on source chain (Arbitrum USDC)
-2. CCTP bridge position on destination chain (Base USDC)
-
-Uses two separate Anvil instances to simulate source and destination
-chains, each with its own deployed ERC-20 USDC token.
-
-Flow:
-1. ``cli init`` creates empty state
-2. ``cli correct-accounts`` loads universe, auto-creates missing
-   bridge positions, detects on-chain balances on both chains,
-   and corrects everything
+Arbitrum and Base each have an Anvil instance and a USDC contract. The
+destination wallet can be funded or empty. Only a funded destination should
+produce a bridge trade, even when both cases have a route in the universe.
 """
 
 import os
@@ -220,13 +210,21 @@ def environment(
 # --- Tests ---
 
 
+@pytest.mark.parametrize("source_already_booked", [False, True], ids=["unbooked-reserve", "matching-reserve"])
 def test_correct_accounts_cctp_bridge(
     environment: dict,
     state_file: Path,
     web3_dest: Web3,
+    usdc_source: Contract,
     usdc_dest: Contract,
-):
-    """Test correct-accounts auto-creates and corrects bridge position.
+    source_already_booked: bool,
+) -> None:
+    """Reconstruct funded CCTP custody exactly once with plain correct-accounts.
+
+    ECO's v1488 reconciliation seeded each missing route with a fictitious
+    1 USDC trade. A later balance adjustment could restore the correct NAV
+    while leaving that trade behind. A funded route needs a single trade for
+    the observed amount, and a retry must preserve that accounting history.
 
     Uses two separate Anvil instances as source and destination chains.
 
@@ -236,19 +234,18 @@ def test_correct_accounts_cctp_bridge(
     - Destination chain: 5,000 USDC
 
     Flow:
-    1. Run ``cli init`` to create empty state
+    1. Initialise state with either an unbooked or already matching reserve.
     2. Poison the global token metadata cache with wrong destination token decimals.
-    3. Run ``cli correct-accounts`` which auto-creates bridge position
-       from universe and corrects both reserve and bridge to match
-       on-chain balances on their respective chains
+    3. Check that the preview preserves saved state, then book the destination and reconcile the source.
     4. Read back the corrected state.
     5. Verify reserve = 5,000 (source USDC remaining after bridge)
     6. Verify bridge position = 5,000 (destination USDC)
     7. Verify total portfolio, trade counts and balance updates
+    8. Repeat the command with unchanged custody and verify the same ledger.
     """
     cli = get_command(app)
 
-    # Step 1: Init (creates empty state)
+    # Step 1: A matching reserve leaves only the destination booking to save.
     with patch.dict(os.environ, environment, clear=True):
         cli.main(args=["init"], standalone_mode=False)
 
@@ -256,12 +253,20 @@ def test_correct_accounts_cctp_bridge(
     initial_state = State.read_json_file(state_file)
     assert len(initial_state.portfolio.open_positions) == 0, \
         "State should have no positions after init"
+    if source_already_booked:
+        source_asset = AssetIdentifier(ChainId.arbitrum.value, usdc_source.address, "USDC", 6)
+        reserve = initial_state.portfolio.initialise_reserves(source_asset, reserve_token_price=1.0)
+        reserve.quantity = Decimal("5000")
+        initial_state.write_json_file(state_file)
 
     # Step 2: Poison the global token metadata cache with wrong destination token decimals.
     cache_key = _poison_default_token_cache(web3_dest, usdc_dest.address)
     try:
-        # Step 3: Run correct-accounts (should auto-create bridge position and correct balances)
+        # Step 3: Preview the destination booking, then apply the correction.
         with patch.dict(os.environ, environment, clear=True):
+            saved = state_file.read_bytes()
+            cli.main(args=["correct-accounts", "--dry-run"], standalone_mode=False)
+            assert state_file.read_bytes() == saved
             with pytest.raises(SystemExit) as e:
                 cli.main(args=["correct-accounts"])
             assert e.value.code == 0, f"CLI command failed with exit code {e.value.code}"
@@ -278,7 +283,7 @@ def test_correct_accounts_cctp_bridge(
     assert float(final_reserve.quantity) == pytest.approx(5_000, rel=0.02), \
         f"Reserve expected ~5000, got {final_reserve.quantity}"
 
-    # Step 6: Verify bridge position was auto-created and corrected to the on-chain dest balance.
+    # Step 6: Verify the reconstructed position holds the destination balance.
     assert len(final_state.portfolio.open_positions) == 1, \
         f"Expected 1 open position, got {len(final_state.portfolio.open_positions)}"
     bridge_position = list(final_state.portfolio.open_positions.values())[0]
@@ -304,8 +309,26 @@ def test_correct_accounts_cctp_bridge(
     # position needs no secondary balance adjustment.
     assert trades[0].executed_quantity == Decimal("5000")
     assert not bridge_position.balance_updates
-    assert len(final_state.sync.accounting.balance_update_refs) >= 1, \
-        f"Expected balance update refs, got {len(final_state.sync.accounting.balance_update_refs)}"
+    expected_reserve_adjustments = [] if source_already_booked else [Decimal("5000")]
+    assert [event.quantity for event in final_reserve.balance_updates.values()] == expected_reserve_adjustments
+    assert len(final_state.sync.accounting.balance_update_refs) == len(expected_reserve_adjustments)
+
+    # 8. An operator can retry after a successful correction. The same cash
+    # must keep its original position, trade and balance update references.
+    with patch.dict(os.environ, environment, clear=True):
+        with pytest.raises(SystemExit) as result:
+            cli.main(args=["correct-accounts"])
+    assert result.value.code == 0
+    retried = State.read_json_file(state_file)
+    assert list(retried.portfolio.open_positions) == [bridge_position.position_id]
+    assert not retried.portfolio.closed_positions
+    assert not retried.portfolio.frozen_positions
+    retried_bridge = retried.portfolio.open_positions[bridge_position.position_id]
+    assert list(retried_bridge.trades) == [trades[0].trade_id]
+    assert retried_bridge.get_quantity() == Decimal("5000")
+    assert not retried_bridge.balance_updates
+    assert retried.portfolio.get_default_reserve_position().quantity == final_reserve.quantity
+    assert retried.sync.accounting.balance_update_refs == final_state.sync.accounting.balance_update_refs
 
 
 @pytest.mark.parametrize("hot_wallet", [False], indirect=True, ids=["empty-destination"])
@@ -318,7 +341,8 @@ def test_correct_accounts_does_not_create_empty_cctp_bridge(
     """Keep unused CCTP routes out of the strategy ledger during reconciliation.
 
     ECO's correct-accounts preview created a 1 USDC bridge position per
-    empty route and then proposed writing that synthetic balance off.
+    empty route and then proposed writing that synthetic balance off. The
+    write-off restores NAV but leaves a fictitious closed position and trade.
 
     1. Initialise state with a configured route to an empty destination.
     2. Run correct-accounts to reconcile the funded source wallet.
@@ -338,9 +362,14 @@ def test_correct_accounts_does_not_create_empty_cctp_bridge(
 
     # 3. Check that the empty route leaves no position or trade behind.
     state = State.read_json_file(state_file)
-    assert state.portfolio.get_default_reserve_position().quantity == Decimal("5000")
-    assert not list(state.portfolio.get_all_positions())
+    reserve = state.portfolio.get_default_reserve_position()
+    assert reserve.quantity == Decimal("5000")
+    assert not list(state.portfolio.get_all_positions(pending=True))
+    assert state.portfolio.next_position_id == 1
     assert state.portfolio.next_trade_id == 1
+    assert [event.balance_update_id for event in reserve.balance_updates.values()] == [
+        ref.balance_event_id for ref in state.sync.accounting.balance_update_refs
+    ]
 
 
 def test_lagoon_fetch_onchain_balances_multichain_routing(

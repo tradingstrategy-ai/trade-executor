@@ -1069,7 +1069,7 @@ def create_missing_cctp_bridge_positions(
     A configured route can have an empty Safe. Creating a 1 USDC placeholder
     for such a route leaves a fictitious trade and write-off after reconciliation.
     Read destination custody through the same sync model as the account check
-    and book only balances that actually exist onchain.
+    and book only balances that actually exist on-chain.
 
     :param strategy_universe:
         The trading universe containing all pairs (including bridge pairs)
@@ -1089,17 +1089,14 @@ def create_missing_cctp_bridge_positions(
 
     logger.info("Scanning universe for missing CCTP bridge positions...")
 
-    pair_universe = strategy_universe.data_universe.pairs
     tracked_assets = {
         position.pair.base.get_identifier()
         for position in state.portfolio.get_open_and_frozen_positions()
         if position.pair.is_cctp_bridge()
     }
-    candidates = {}
+    candidates: dict[str, TradingPairIdentifier] = {}
 
-    for dex_pair in pair_universe.iterate_pairs():
-        pair = translate_trading_pair(dex_pair)
-
+    for pair in strategy_universe.iterate_pairs():
         if not pair.is_cctp_bridge():
             continue
 
@@ -1126,7 +1123,7 @@ def create_missing_cctp_bridge_positions(
             continue
 
         pair = candidates[balance.asset.get_identifier()]
-        logger.info("Reconstructing CCTP bridge position for %s with %s USDC", pair.get_human_description(), amount)
+        logger.info("Booking observed CCTP custody for %s with %s USDC", pair.get_human_description(), amount)
         position, trade, _ = state.create_trade(
             strategy_cycle_at=strategy_cycle_at,
             pair=pair,

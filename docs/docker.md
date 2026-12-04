@@ -80,6 +80,12 @@ docker compose run --rm --no-deps hyper-ai correct-accounts --no-cleanup-hyperco
 - Chain the final steps with `&&` so the service only restarts after the
   correction and account check succeed.
 
+For CCTP routes, `correct-accounts` checks the destination custody balance
+before reconstructing a missing bridge position. An empty route creates no
+accounting entries. A funded route is booked at the observed USDC quantity
+through the usual confirmation and final account check. The dry run reports
+the proposed bridge booking without saving it.
+
 `docker compose run` starts a separate container and does not stop the live
 service, so stop it first whenever a command may write state. Use the
 maintenance shell below for repository scripts that are not CLI commands.

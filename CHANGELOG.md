@@ -1,3 +1,4 @@
+- Make `correct-accounts` skip empty CCTP routes and reconstruct missing bridge positions from the actual destination USDC balance (2026-12-04).
 - Add `lagoon-deploy-vault --group-generic-vaults` to reduce registration gas for generic external vaults while preserving specialised vault policies (2026-12-01).
 - Retry confirmed HyperCore vault deposit rejections up to three times. After the final rejection, record a linked repair and continue the batch once the Safe receives the USDC (2026-12-01).
 - Make `correct-accounts` and the Hyperliquid cleanup see USDC swept from HyperCore: the HyperEVM balance wait now reads at the same lagged block as the account scan that follows it (2026-11-30).
