@@ -13,6 +13,7 @@ from tradeexecutor.state.identifier import TradingPairIdentifier, normalise_cust
 from tradeexecutor.state.state import State
 from tradeexecutor.state.trade import TradeExecution
 from tradeexecutor.strategy.generic.pair_configurator import PairConfigurator
+from tradeexecutor.strategy.redemption import VaultTradeMinimumCheckResult
 from tradeexecutor.strategy.routing import RoutingModel, RoutingState
 from tradeexecutor.strategy.trading_strategy_universe import TradingStrategyUniverse
 
@@ -241,18 +242,32 @@ class GenericRouting(RoutingModel):
                 return reason
         return None
 
-    def check_trade_before_execution(self, trade: TradeExecution) -> str | None:
-        """Run the pair's protocol check before sequential execution starts.
+    def check_trade_before_execution(self, trade: TradeExecution) -> str | VaultTradeMinimumCheckResult | None:
+        """Run amount and protocol checks before reserving any capital.
 
-        The executor calls this composite router, rather than the HyperCore
-        router directly. Forwarding the call ensures the deposit check runs
-        before ``start_execution()`` reserves cash.
-
-        :param trade: Planned trade about to start.
-        :return: Underlying router's no-trade reason, if any.
+        :param trade: Planned trade about to start. An unknown deposit floor
+            is recorded on the trade and permits the amount check to pass.
+        :return: Venue refusal text, a structured vault minimum refusal, or ``None``.
         """
-        router, _ = self.get_router(trade.pair)
-        return router.check_trade_before_execution(trade)
+        pair = trade.pair
+        router, config = self.get_router(pair)
+        reason = router.check_trade_before_execution(trade)
+        if reason is not None or not pair.is_vault():
+            return reason
+
+        # Preserve a venue-specific refusal without asking for an amount
+        # minimum. For an admitted vault, refresh the terms after any earlier
+        # trade legs since they may differ from the terms used to size it.
+        is_buy = trade.is_buy()
+        amount = trade.get_planned_reserve() if is_buy else -trade.planned_quantity
+        check = config.pricing_model.check_vault_trade_minimum(pair, amount, is_buy=is_buy)
+        if check is None or check.is_refusal:
+            return check
+
+        # Preserve the unknown-floor observation without expiring the deposit.
+        trade.other_data["vault_trade_minimum_reason_code"] = check.reason_code.value
+        trade.other_data["vault_trade_minimum_reason"] = check.message
+        return None
 
     def recover_failed_trade(
         self,

@@ -16,12 +16,11 @@ trades so the model methods can be exercised in isolation without a full backtes
 """
 import dataclasses
 import datetime
+from decimal import Decimal
 
 import pytest
 
-from tradeexecutor.strategy.redemption import DepositCheckResult
-
-from tradeexecutor.state.identifier import AssetIdentifier, TradingPairIdentifier
+from tradeexecutor.state.identifier import AssetIdentifier, TradingPairIdentifier, TradingPairKind
 from tradeexecutor.state.other_data import OtherData
 from tradeexecutor.strategy.alpha_model import AlphaModel, TradingPairSignal, TradingPairSignalFlags
 from tradeexecutor.strategy.no_trade_band import NoTradeBandPolicy, NoTradeBandRule
@@ -35,6 +34,12 @@ from tradeexecutor.strategy.phase_aware import (
     iter_all_events,
     read_open_park_events,
     read_open_redeem_block_events,
+)
+from tradeexecutor.strategy.redemption import (
+    DepositCheckResult,
+    DepositCheckStage,
+    VaultTradeMinimumCheckResult,
+    VaultTradeMinimumReason,
 )
 from tradeexecutor.testing.synthetic_ethereum_data import generate_random_ethereum_address
 from tradingstrategy.chain import ChainId
@@ -96,13 +101,35 @@ class _StubPortfolio:
 
 @dataclasses.dataclass
 class _StubPricing:
-    open_pairs: set
+    #: Pair IDs whose deposit window is open.
+    open_pairs: set[int]
+
+    #: Deposit floor in denomination-token units for the test venue.
+    minimum_deposit: Decimal = Decimal(0)
+
+    #: Optional simulated result when the venue floor cannot be checked.
+    minimum_check: VaultTradeMinimumCheckResult | None = None
+
+    def check_vault_trade_minimum(
+        self, pair: TradingPairIdentifier, amount: Decimal, *, is_buy: bool,
+    ) -> VaultTradeMinimumCheckResult | None:
+        """Apply the test venue's floor independently of the pair identity."""
+        if self.minimum_check is not None:
+            return self.minimum_check
+        if is_buy and amount < self.minimum_deposit:
+            return VaultTradeMinimumCheckResult(
+                VaultTradeMinimumReason.below_minimum,
+                f"Deposit amount {amount} below minimum {self.minimum_deposit}",
+            )
+        return None
 
     def can_deposit(self, timestamp, pair) -> bool:
         return pair.internal_id in self.open_pairs
 
-    def check_deposit(self, timestamp, pair):
-        # This stub models the pricing interface, not protocol-specific rules.
+    def check_deposit(
+        self, timestamp: datetime.datetime | None, pair: TradingPairIdentifier, *, stage: DepositCheckStage | None = None,
+    ) -> DepositCheckResult:
+        """Return the deposit-window setting regardless of time or stage."""
         return DepositCheckResult(can_deposit=self.can_deposit(timestamp, pair))
 
 
@@ -123,6 +150,10 @@ class _StubPositionManager:
 
     def get_current_cash(self) -> float:
         return self.cash
+
+    def is_problematic_pair(self, pair: TradingPairIdentifier) -> bool:
+        """Keep the test pairs eligible so the test isolates the minimum check."""
+        return False
 
     def get_current_portfolio(self) -> _StubPortfolio:
         return self.state.portfolio
@@ -221,6 +252,85 @@ def test_apply_parks_closed_window_and_zeros_adjust():
     assert set(open_events) == {101}
     assert open_events[101].usd == pytest.approx(1000.0)
     assert open_events[101].cycle == 5
+
+
+def test_apply_does_not_park_below_vault_minimum() -> None:
+    """The ECO aHYPERLOOP incident exposed a sized buy below a 1,000 USDC floor.
+
+    1. Submit an analogous 235 USDC intent for a closed-window vault.
+    2. Run the same pre-generation parking logic used by ECO and verify that
+       it leaves the cash available and records why the intent was dropped.
+    """
+    # 1. A window is closed but waiting for it to open cannot cure the size.
+    other_data = OtherData()
+    pair = dataclasses.replace(_make_pair(101), kind=TradingPairKind.vault)
+    signal = _make_signal(pair, 235.0)
+    pm = _make_pm(other_data, open_pairs=set())
+    pm.pricing_model.minimum_deposit = Decimal(1000)
+    alpha = PhaseAwareAlphaModel(
+        datetime.datetime(2024, 1, 1),
+        cycle=5,
+        venue_pair_ids={999},
+        window_gated_pair_ids={101},
+    )
+    alpha.signals = {101: signal}
+
+    # 2. Keep the cash unearmarked and show the failed deposit in diagnostics.
+    alpha.apply_phase_aware_intent(pm)
+    assert not read_open_park_events(other_data)
+    assert signal.position_adjust_ignored
+    assert "235 below minimum 1000" in alpha.get_missed_vault_events()[0]["reason_message"]
+
+
+@pytest.mark.parametrize("window_open", [True, False], ids=["promotion", "park"])
+@pytest.mark.parametrize("floor_verified", [True, False], ids=["verified_floor", "cannot_validate_amount"])
+def test_minimum_check_reconciles_existing_park(window_open: bool, floor_verified: bool) -> None:
+    """ECO's aHYPERLOOP incident made a 235 USDC intent insufficient against an observed floor.
+
+    1. Start with a reserved deposit intent, in an open or closed deposit window.
+    2. Run the pre-trade park pass, strategy trade generation and promotion
+       reconciliation with a known floor that either rejects the amount
+       or cannot be compared in raw units because the token read failed.
+    3. Release the reservation for a confirmed below-minimum amount and
+       retain it when a known minimum could not be checked.
+    """
+    # 1. Cash from a previous cycle was already reserved for this vault.
+    other_data = OtherData()
+    old_park = QueueVaultEvent(EVENT_PARK, 101, 1000.0, 1)
+    append_queue_event(other_data, old_park)
+    pair = dataclasses.replace(_make_pair(101), kind=TradingPairKind.vault)
+    signal = _make_signal(pair, 235.0)
+    signal.synthetic_pair = pair
+    signal.normalised_weight = 1.0
+    pm = _make_pm(other_data, open_pairs={101} if window_open else set())
+    pm.pricing_model.minimum_deposit = Decimal(1000)
+    if not floor_verified:
+        pm.pricing_model.minimum_check = VaultTradeMinimumCheckResult(
+            VaultTradeMinimumReason.minimum_unavailable, "Could not read the denomination token.",
+        )
+    alpha = PhaseAwareAlphaModel(
+        datetime.datetime(2024, 1, 2),
+        cycle=2,
+        venue_pair_ids={999},
+        window_gated_pair_ids={101},
+    )
+    alpha.signals = {101: signal}
+
+    # 2. Run the same decision phases as the ECO callback. The pricing
+    # stub varies the response while the real queue and sizing code runs.
+    alpha.apply_phase_aware_intent(pm)
+    trades = alpha.generate_rebalance_trades_and_triggers(pm)
+    alpha.reconcile_phase_aware_events(pm, trades)
+    assert not trades
+    assert signal.position_adjust_ignored
+
+    # 3. A confirmed floor frees cash. A transient read failure leaves the
+    # previous event intact so later cycles can retry the intent.
+    assert read_open_park_events(other_data) == ({} if floor_verified else {101: old_park})
+    expected_reason = (
+        VaultTradeMinimumReason.below_minimum if floor_verified else VaultTradeMinimumReason.minimum_unavailable
+    )
+    assert signal.other_data["vault_trade_minimum_reason_code"] == expected_reason.value
 
 
 def test_apply_does_not_park_closed_vault_without_explicit_window_gate():

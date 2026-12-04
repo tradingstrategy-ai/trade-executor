@@ -15,6 +15,7 @@ from tradeexecutor.strategy.redemption import (
     DepositCheckStage,
     RedemptionCheckResult,
     RedemptionCheckStage,
+    VaultTradeMinimumCheckResult,
 )
 from tradeexecutor.strategy.routing import RoutingModel
 from tradeexecutor.strategy.universe_model import StrategyExecutionUniverse
@@ -318,6 +319,24 @@ class PricingModel(abc.ABC):
         Pricing models with live gating should override this method.
         """
         return self.check_redemption(ts, pair).can_redeem
+
+    def check_vault_trade_minimum(
+        self,
+        pair: TradingPairIdentifier,
+        amount: Decimal,
+        *,
+        is_buy: bool,
+    ) -> VaultTradeMinimumCheckResult | None:
+        """Check the sized vault order against the venue's current minimum.
+
+        :param pair: Vault whose adapter determines the minimum.
+        :param amount: Positive denomination-token units for a deposit or shares for a redemption.
+        :param is_buy: Whether the order is a deposit.
+        :return: A refusal or an advisory for an unknown deposit minimum.
+            ``None`` means the order can proceed without a diagnostic. The
+            default preserves historical simulation without live reads.
+        """
+        return None
 
     def check_redemption(
         self,

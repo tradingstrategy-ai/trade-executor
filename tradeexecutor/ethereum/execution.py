@@ -46,6 +46,7 @@ from tradeexecutor.state.types import BlockNumber
 from tradeexecutor.strategy.execution_model import ExecutionModel, RoutingStateDetails, ExecutionHaltableIssue
 from tradeexecutor.utils.hex import hexbytes_to_hex_str
 from tradeexecutor.strategy.generic.generic_router import GenericRouting
+from tradeexecutor.strategy.redemption import VaultTradeMinimumCheckResult
 from tradeexecutor.strategy.routing import RoutingModel, RoutingState
 from tradeexecutor.strategy.trading_strategy_universe import TradingStrategyUniverse
 from tradeexecutor.ethereum.ethereum_protocol_adapters import EthereumPairConfigurator
@@ -782,10 +783,31 @@ class EthereumExecution(ExecutionModel):
             if not rebroadcast:
                 # A venue can disable deposits after the strategy sizes a buy.
                 # Expire it before start_execution() reserves any cash.
-                preflight_reason = routing_model.check_trade_before_execution(trade)
-                if preflight_reason is not None:
+                preflight_refusal = routing_model.check_trade_before_execution(trade)
+                if preflight_refusal is not None:
+                    minimum_refused = isinstance(preflight_refusal, VaultTradeMinimumCheckResult)
+                    if minimum_refused:
+                        preflight_reason = preflight_refusal.message
+                        trade.other_data["execution_preflight_reason_code"] = preflight_refusal.reason_code.value
+                    else:
+                        preflight_reason = preflight_refusal
                     trade.other_data["execution_preflight_reason"] = preflight_reason
-                    _expire_planned_trades(state, [trade])
+                    expiry = [trade]
+                    if trade.is_sell() and minimum_refused:
+                        # A refused redemption may have funded an unsent buy
+                        # or bridge in the original plan. Keep the other exits
+                        # and let the next decision size fresh funding.
+                        for dependent in trades[idx:]:
+                            if (
+                                dependent.get_status() == TradeStatus.planned
+                                and not dependent.blockchain_transactions
+                                and (dependent.is_buy() or dependent.pair.is_cctp_bridge())
+                            ):
+                                dependent.other_data["execution_preflight_reason"] = (
+                                    f"Funding may depend on refused vault redemption #{trade.trade_id}"
+                                )
+                                expiry.append(dependent)
+                    _expire_planned_trades(state, expiry)
                     logger.warning(
                         "Skipping trade_id=%s before execution: %s",
                         trade.trade_id,

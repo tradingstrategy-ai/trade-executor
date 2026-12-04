@@ -18,6 +18,7 @@ from tradeexecutor.state.identifier import TradingPairIdentifier, AssetIdentifie
 from tradeexecutor.state.state import State
 from tradeexecutor.state.trade import TradeExecution
 from tradeexecutor.state.types import JSONHexAddress
+from tradeexecutor.strategy.redemption import VaultTradeMinimumCheckResult
 from tradeexecutor.strategy.universe_model import StrategyExecutionUniverse
 from tradeexecutor.strategy.dex_data_translation import translate_trading_pair, translate_token
 
@@ -312,7 +313,7 @@ class RoutingModel(abc.ABC):
         """Return a human-readable reason for sequential execution, if any."""
         return None
 
-    def check_trade_before_execution(self, trade: TradeExecution) -> str | None:
+    def check_trade_before_execution(self, trade: TradeExecution) -> str | VaultTradeMinimumCheckResult | None:
         """Return why a planned trade must not start, or ``None`` to proceed.
 
         Sequential execution calls this before ``start_execution()``, cash
@@ -322,7 +323,7 @@ class RoutingModel(abc.ABC):
         deposit permission. Batch execution and rebroadcasts skip this check.
 
         :param trade: Still-planned trade about to execute.
-        :return: Human-readable no-trade reason, or ``None``.
+        :return: Venue refusal text, a structured vault minimum refusal, or ``None``.
         """
         return None
 

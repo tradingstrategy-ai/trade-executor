@@ -324,6 +324,24 @@ settlement-aware:
   capacity. This is retained on the signal and in missed-vault events, so a
   later notebook can distinguish a closed window from a zero cap or an
   unavailable request adapter.
+- Live ERC-4626 sizing also reads the adapter's minimum for the order. The
+  deposit limit uses denomination-token units and the redemption limit uses
+  shares. Check redemptions before the cash caps so a refused sale funds no
+  buys. Check deposits and top-ups after the caps with the amount they would
+  actually spend. The decision records the refusal in missed-vault events.
+  An unknown deposit minimum defaults to zero and records
+  `minimum_deposit_unknown` separately from the readable message. The order
+  still passes through ordinary admission and funding checks. A failed check
+  of a known floor leaves existing closed-window reservations open. When a
+  confirmed below-minimum amount prevents promotion, release its reservation
+  for the next allocation. Historical decisions do not read current minimums.
+- For an order that passes the venue's preflight checks, sequential execution
+  reads the minimum again before it reserves cash or signs. If a sale fails
+  this check, expire the remaining planned buys and bridge transfers in both
+  directions so the next cycle can size trades from
+  the current balances. Other exits can proceed. This also covers cash-venue
+  sales generated after the alpha model. A bridge already settled before an
+  undersized buy leaves usable cash on its destination chain.
 - Same-cycle financing is settlement-aware, via two complementary buy caps on
   `AlphaModel.generate_rebalance_trades_and_triggers()`. Rebalance buys are
   normally funded by the cycle's sells executing first, but some "sells" free no
@@ -338,7 +356,8 @@ settlement-aware:
     position's earlier settlement requests (`position.has_async_vault_flow()`).
   - **Synchronous trims below the sell threshold** are dropped by the per-signal
     min-trade gate but still free no cash. The **sync cap**
-    (`_cap_buys_by_realisable_sync_cash`, **opt-in** via `cap_buys_to_sync_cash`)
+    (`_cap_buys_by_realisable_sync_cash`, enabled by `cap_buys_to_sync_cash`
+    or when a live minimum check refuses a redemption)
     scales spot/vault buys down to cash plus the sells that *actually* execute —
     excluding sub-threshold trims, frozen/problematic/dust/pending-settlement/
     non-redeemable sells, and async redemptions — and flags `capped_by_sync_cash`.

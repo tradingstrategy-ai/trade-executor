@@ -19,6 +19,7 @@ from tradeexecutor.strategy.redemption import (
     DepositCheckStage,
     RedemptionCheckResult,
     RedemptionCheckStage,
+    VaultTradeMinimumCheckResult,
 )
 from tradeexecutor.strategy.vault_closure import get_vault_closure
 from tradeexecutor.strategy.trade_pricing import TradePricing
@@ -218,6 +219,22 @@ class GenericPricing(PricingModel):
         """Route structured deposit diagnostics to the protocol pricing model."""
         route = self.route(pair)
         return route.check_deposit(ts, pair, stage=stage)
+
+    def check_vault_trade_minimum(
+        self,
+        pair: TradingPairIdentifier,
+        amount: Decimal,
+        *,
+        is_buy: bool,
+    ) -> VaultTradeMinimumCheckResult | None:
+        """Check the sized order through the vault's pricing route.
+
+        :param pair: Vault whose route owns the minimum check.
+        :param amount: Positive denomination-token amount or shares.
+        :param is_buy: Whether the order is a deposit.
+        :return: The route's minimum check result, or ``None`` if there is no diagnostic.
+        """
+        return self.route(pair).check_vault_trade_minimum(pair, amount, is_buy=is_buy)
 
     def check_redemption(
         self,

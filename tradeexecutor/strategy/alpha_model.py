@@ -1111,6 +1111,14 @@ class AlphaModel:
             )
         return settlement_position
 
+    def _is_full_close_target(self, signal: TradingPairSignal) -> bool:
+        """Whether the target weight calls for closing the full available position.
+
+        Sizing and trade generation share this threshold so the amount checked
+        against the redemption floor matches the quantity the close would use.
+        """
+        return signal.normalised_weight == 0 or signal.normalised_weight < self.close_position_weight_epsilon
+
     def _is_full_close_intent(self, signal: TradingPairSignal) -> bool:
         """Does this signal intend to close an existing position completely?
 
@@ -1121,10 +1129,7 @@ class AlphaModel:
         return (
             signal.position_adjust_usd < 0
             and (signal.old_value or 0) > 0
-            and (
-                signal.normalised_weight == 0
-                or signal.normalised_weight < self.close_position_weight_epsilon
-            )
+            and self._is_full_close_target(signal)
         )
 
     def _get_sell_quantity_dust_epsilon(
@@ -2536,6 +2541,100 @@ class AlphaModel:
         signal.set_deposit_check_result(deposit_check)
         return True
 
+    def _skip_vault_signal_below_minimum(
+        self,
+        signal: TradingPairSignal,
+        position_manager: PositionManager,
+        amount: Decimal,
+        *,
+        is_buy: bool,
+    ) -> bool:
+        """Record the minimum check and clear the adjustment if it was refused.
+
+        :py:meth:`generate_rebalance_trades_and_triggers` uses this to avoid
+        funding trades with a refused sale or building an undersized deposit.
+        :py:meth:`~tradeexecutor.strategy.phase_aware.PhaseAwareAlphaModel.apply_phase_aware_intent`
+        also uses it before reserving cash for a closed-window deposit.
+
+        :param signal: Adjustment to annotate or clear.
+        :param position_manager: Provides the pricing route for the current decision.
+        :param amount: Positive denomination-token amount for a buy or shares for a sell.
+        :param is_buy: Whether the adjustment deposits into the vault.
+        :return: Whether the adjustment was refused and cleared.
+        """
+        pair = signal.synthetic_pair or signal.pair
+        if not pair.is_vault():
+            return False
+
+        check = position_manager.pricing_model.check_vault_trade_minimum(pair, amount, is_buy=is_buy)
+        if check is None:
+            return False
+
+        signal.other_data["vault_trade_minimum_reason_code"] = check.reason_code.value
+        signal.other_data["vault_trade_minimum_reason"] = check.message
+        if not check.is_refusal:
+            return False
+
+        logger.info("Skipping vault rebalance for %s: %s", pair, check.message)
+        signal.flags.add(TradingPairSignalFlags.cannot_deposit if is_buy else TradingPairSignalFlags.cannot_redeem)
+        missed_key = "missed_deposit_usd" if is_buy else "missed_redemption_usd"
+        signal.other_data[missed_key] = abs(signal.position_adjust_usd)
+        signal.position_adjust_ignored = True
+        signal.position_adjust_usd = 0.0
+        signal.position_adjust_quantity = 0.0
+        return True
+
+    def _gate_vault_sells_before_cash_checks(
+        self,
+        position_manager: PositionManager,
+        current_positions: dict[PairInternalId, TradingPosition],
+        redemption_results: dict[PairInternalId, RedemptionCheckResult],
+        frozen_pairs: set[TradingPairIdentifier],
+        individual_rebalance_min_threshold: USDollarAmount,
+        sell_rebalance_min_threshold: USDollarAmount | None,
+    ) -> bool:
+        """Remove vault exits that cannot realise their expected cash.
+
+        The cash caps must see the refused exit as zero. For a full close,
+        use the same available share quantity as the position manager.
+
+        :param position_manager: Positions and pricing for the current decision.
+        :param current_positions: Positions keyed by signal pair id.
+        :param redemption_results: Availability observations shared with trade generation.
+        :param frozen_pairs: Pairs excluded from trading.
+        :param individual_rebalance_min_threshold: General per-order USD threshold.
+        :param sell_rebalance_min_threshold: Optional sell-specific USD threshold.
+        :return: Whether any otherwise eligible exit was refused by the minimum check.
+        """
+        refused_sale = False
+        for signal in self.iterate_signals():
+            position = current_positions.get(signal.pair.internal_id)
+            if (
+                signal.position_adjust_usd >= 0
+                or signal.position_adjust_ignored
+                or position is None
+                or not position.pair.is_vault()
+                or not self._will_sell_execute(
+                    signal,
+                    position_manager,
+                    current_positions,
+                    redemption_results,
+                    frozen_pairs,
+                    individual_rebalance_min_threshold,
+                    sell_rebalance_min_threshold,
+                )
+            ):
+                continue
+
+            shares = (
+                position.get_available_trading_quantity()
+                if self._is_full_close_target(signal)
+                else -Decimal(signal.position_adjust_quantity)
+            )
+            if shares > 0 and self._skip_vault_signal_below_minimum(signal, position_manager, shares, is_buy=False):
+                refused_sale = True
+        return refused_sale
+
     def _prepare_hypercore_sell_signals(
         self,
         position_manager: PositionManager,
@@ -2639,6 +2738,19 @@ class AlphaModel:
             self._mark_signal_settlement_pending(signal, settlement_position)
             return position_rebalance_trades
 
+        if (
+            dollar_diff > 0
+            and not self._is_full_close_target(signal)
+            and (execution_context is None or execution_context.mode.is_live_trading())
+            # This is the final adjustment after cash caps. Use the same
+            # denomination amount adjust_position() would put in the trade,
+            # including for a top-up of an otherwise large existing position.
+            and self._skip_vault_signal_below_minimum(
+                signal, position_manager, Decimal(dollar_diff), is_buy=True,
+            )
+        ):
+            return position_rebalance_trades
+
         if current_position and dollar_diff < 0 and redemption_result is None:
             redemption_result = self._check_redemption_for_position(
                 position_manager,
@@ -2662,10 +2774,7 @@ class AlphaModel:
             )
             return position_rebalance_trades
 
-        if (
-            signal.normalised_weight == 0
-            or signal.normalised_weight < self.close_position_weight_epsilon
-        ):
+        if self._is_full_close_target(signal):
             if current_position:
                 use_partial_hypercore_close = (
                     current_position.pair.is_hyperliquid_vault()
@@ -2845,9 +2954,9 @@ class AlphaModel:
             execution realises slightly less (fees, price impact, raw-unit
             rounding, and cross-chain CCTP bridge floors). Withholding this buffer
             keeps buys below the realisable same-cycle cash so a cross-chain plan
-            does not come up a few dollars short. Only applied when async sell
-            proceeds actually constrain this cycle; ``0.0`` preserves the previous
-            behaviour. For cross-chain strategies pass the strategy's
+            does not come up a few dollars short. It applies when async sells
+            constrain buying or when a refused live redemption triggers the
+            synchronous cash cap. For cross-chain strategies pass the strategy's
             ``cross_chain_cash_buffer_usd``.
 
         :param cap_buys_to_sync_cash:
@@ -2861,15 +2970,18 @@ class AlphaModel:
 
             Only plain long-only spot/vault strategies are supported (asserted);
             leveraged and flip signals size from ``position_target`` and are not
-            reserve-linear. The default ``False`` preserves the previous behaviour
-            for all existing callers.
+            reserve-linear. If a live minimum check refuses a redemption, this
+            reconciliation also runs for reserve-linear buys without opt-in.
 
         :param sync_cash_headroom_usd:
             Margin withheld from the synchronous buy budget when
             ``cap_buys_to_sync_cash`` is enabled, covering the gap between
             mark-to-market sell proceeds and what execution realises (fees, price
             impact, raw-unit rounding). Ignored when ``cap_buys_to_sync_cash``
-            is ``False``.
+            is ``False``. An exit refused by the live venue minimum activates
+            the same cash cap for unleveraged, non-flipping spot/vault buys
+            even if the caller did not opt in. That case uses
+            ``same_cycle_cash_buffer_usd`` as its headroom.
 
         :return:
             List of trades we need to execute to reach the target portfolio.
@@ -2897,6 +3009,16 @@ class AlphaModel:
         current_positions, redemption_results, reduction_plans = self._prepare_hypercore_sell_signals(position_manager)
         frozen_pairs = {p.pair for p in position_manager.state.portfolio.frozen_positions.values()}
         self._gate_hypercore_buys_before_cash_checks(position_manager, frozen_pairs, individual_rebalance_min_threshold)
+        refused_vault_sale = False
+        if execution_context is None or execution_context.mode.is_live_trading():
+            refused_vault_sale = self._gate_vault_sells_before_cash_checks(
+                position_manager,
+                current_positions,
+                redemption_results,
+                frozen_pairs,
+                individual_rebalance_min_threshold,
+                sell_rebalance_min_threshold,
+            )
 
         #
         # Would the portfolio value change enough to justify the rebalance.
@@ -2977,6 +3099,11 @@ class AlphaModel:
                 )
                 for s in self.iterate_signals()
             ), "cap_buys_to_sync_cash supports only unleveraged, non-flipping spot/vault buys"
+
+        if cap_buys_to_sync_cash or refused_vault_sale:
+            # Even in a cycle with only synchronous sells, a refused exit
+            # cannot fund a purchase. Reuse the cash reconciliation on the
+            # remaining reserve-linear buys instead of resizing per venue.
             self._cap_buys_by_realisable_sync_cash(
                 position_manager,
                 current_positions,
@@ -2984,7 +3111,7 @@ class AlphaModel:
                 frozen_pairs,
                 individual_rebalance_min_threshold,
                 sell_rebalance_min_threshold,
-                sync_cash_headroom_usd,
+                sync_cash_headroom_usd if cap_buys_to_sync_cash else same_cycle_cash_buffer_usd,
             )
 
         for signal in self.iterate_signals():
@@ -3063,6 +3190,8 @@ class AlphaModel:
                 "vault_address": signal.pair.pool_address,
             }
 
+            minimum_reason_code = signal.other_data.get("vault_trade_minimum_reason_code")
+            minimum_reason = signal.other_data.get("vault_trade_minimum_reason")
             missed_deposit_usd = signal.other_data.get("missed_deposit_usd")
             if missed_deposit_usd:
                 deposit_check = next(
@@ -3073,8 +3202,8 @@ class AlphaModel:
                     **base_row,
                     "event_type": "deposit",
                     "missed_usd": float(missed_deposit_usd),
-                    "reason_code": deposit_check.reason_code.value if deposit_check and deposit_check.reason_code else None,
-                    "reason_message": deposit_check.message if deposit_check else None,
+                    "reason_code": minimum_reason_code or (deposit_check.reason_code.value if deposit_check and deposit_check.reason_code else None),
+                    "reason_message": minimum_reason or (deposit_check.message if deposit_check else None),
                     "max_deposit": deposit_check.max_deposit if deposit_check else None,
                 })
 
@@ -3084,6 +3213,7 @@ class AlphaModel:
                     **base_row,
                     "event_type": "redemption",
                     "missed_usd": float(missed_redemption_usd),
+                    **({"reason_code": minimum_reason_code, "reason_message": minimum_reason} if minimum_reason else {}),
                 })
 
         return rows

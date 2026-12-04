@@ -472,6 +472,7 @@ def test_sequential_preflight_expires_buy_without_moving_funds(already_held: boo
     assert reserve.quantity == Decimal(500)
     assert trade.started_at is None
     protocol_router.check_trade_before_execution.assert_called_once_with(trade)
+    pair_configurator.get_config.return_value.pricing_model.check_vault_trade_minimum.assert_not_called()
     protocol_router.setup_trades.assert_not_called()
     execution._execute_trade_batch.assert_not_called()
     restored = State.from_json(state.to_json())

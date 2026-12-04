@@ -6,8 +6,11 @@ from typing import Callable
 
 from eth_defi.compat import native_datetime_utc_now
 from eth_defi.erc_4626.vault import ERC4626Vault
+from eth_defi.provider.fallback import ExtraValueError
 from eth_defi.vault.deposit_redeem import VaultFlowUnavailable
+from requests.exceptions import RequestException
 from web3 import Web3
+from web3.exceptions import Web3Exception
 
 from tradeexecutor.ethereum.vault.vault_routing import get_vault_for_pair
 from tradeexecutor.state.identifier import TradingPairIdentifier
@@ -20,6 +23,8 @@ from tradeexecutor.strategy.redemption import (
     RedemptionBlockReason,
     RedemptionCheckResult,
     RedemptionCheckStage,
+    VaultTradeMinimumCheckResult,
+    VaultTradeMinimumReason,
 )
 from tradeexecutor.strategy.trade_pricing import TradePricing
 
@@ -308,6 +313,76 @@ class VaultPricing(PricingModel):
             owner=self.get_owner_address(pair),
             stage=stage,
         )
+
+    def check_vault_trade_minimum(
+        self,
+        pair: TradingPairIdentifier,
+        amount: Decimal,
+        *,
+        is_buy: bool,
+    ) -> VaultTradeMinimumCheckResult | None:
+        """Compare the exact raw asset or share amounts the adapter will use.
+
+        :py:meth:`~tradeexecutor.strategy.alpha_model.AlphaModel.generate_rebalance_trades_and_triggers`
+        checks the sized adjustment before planning trades or relying on a sale
+        for funding.
+        :py:meth:`~tradeexecutor.strategy.generic.generic_router.GenericRouting.check_trade_before_execution`
+        reads the current terms again because they can change between legs.
+        For exits, check the owner's available shares too because routing can
+        round a planned redemption down to the actual custody balance.
+
+        An unknown deposit floor defaults to zero. An RPC error reading
+        the redemption floor or comparing against a known floor refuses
+        the order.
+
+        :param pair: Vault whose adapter determines the minimum.
+        :param amount: Deposit in denomination tokens or redemption in shares.
+        :param is_buy: Whether the order is a deposit.
+        :return: A refusal or an advisory for an unknown deposit minimum.
+            ``None`` means the order can proceed without a diagnostic.
+        """
+        operation = "deposit" if is_buy else "redemption"
+        minimum = None
+        try:
+            vault = self.get_vault(pair)
+            if is_buy:
+                minimum = vault.fetch_minimum_deposit()
+            else:
+                minimum = vault.fetch_minimum_redemption()
+            if is_buy and minimum is None:
+                return VaultTradeMinimumCheckResult(
+                    reason_code=VaultTradeMinimumReason.minimum_deposit_unknown,
+                    message="Deposit minimum unknown. Using a zero minimum.",
+                )
+            if minimum is None or minimum == 0:
+                return None
+
+            token = vault.denomination_token if is_buy else vault.share_token
+            raw_amount = token.convert_to_raw(amount)
+            raw_minimum = token.convert_to_raw(minimum)
+            if not is_buy and raw_amount >= raw_minimum:
+                owner = self.get_owner_address(pair)
+                if owner is not None:
+                    raw_amount = min(raw_amount, token.fetch_raw_balance_of(owner))
+        except (Web3Exception, ExtraValueError, RequestException, TimeoutError) as exc:
+            # Keep credential-bearing provider responses out of logs and state.
+            error_name = type(exc).__name__
+            if is_buy and minimum is None:
+                return VaultTradeMinimumCheckResult(
+                    reason_code=VaultTradeMinimumReason.minimum_deposit_unknown,
+                    message=f"Deposit minimum unknown ({error_name}). Using a zero minimum.",
+                )
+            return VaultTradeMinimumCheckResult(
+                reason_code=VaultTradeMinimumReason.minimum_unavailable,
+                message=f"{operation.capitalize()} minimum unavailable ({error_name})",
+            )
+
+        if raw_amount < raw_minimum:
+            return VaultTradeMinimumCheckResult(
+                reason_code=VaultTradeMinimumReason.below_minimum,
+                message=f"{operation.capitalize()} amount {raw_amount} below minimum {raw_minimum} in raw {token.symbol} units",
+            )
+        return None
 
     def check_redemption(
         self,
