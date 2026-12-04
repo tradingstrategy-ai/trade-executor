@@ -329,14 +329,15 @@ settlement-aware:
   shares. Check redemptions before the cash caps so a refused sale funds no
   buys. Check deposits and top-ups after the caps with the amount they would
   actually spend. The decision records the refusal in missed-vault events.
-  Closed-window deposits keep their usual parking treatment when the
-  minimum read fails. When a known minimum prevents a parked deposit from
-  promoting, release its reservation for the next allocation. An adapter
-  can return no minimum when the venue exposes none. Historical
-  decisions do not read current minimums.
-- Sequential execution reads the minimum again before it reserves cash or
-  signs. If a sale fails this check, expire the remaining planned buys and
-  bridge transfers in both directions so the next cycle can size trades from
+  An unavailable minimum read leaves existing closed-window reservations
+  open. When a known minimum prevents a parked deposit from promoting,
+  release its reservation for the next allocation. An adapter can return
+  no minimum when the venue exposes none. Historical decisions do not read
+  current minimums.
+- For an order that passes the venue's preflight checks, sequential execution
+  reads the minimum again before it reserves cash or signs. If a sale fails
+  this check, expire the remaining planned buys and bridge transfers in both
+  directions so the next cycle can size trades from
   the current balances. Other exits can proceed. This also covers cash-venue
   sales generated after the alpha model. A bridge already settled before an
   undersized buy leaves usable cash on its destination chain.

@@ -249,16 +249,16 @@ class GenericRouting(RoutingModel):
         """
         pair = trade.pair
         router, config = self.get_router(pair)
-        if pair.is_vault():
-            # Read current terms even when the strategy checked the same
-            # purchase or sale. Earlier legs can take long enough for a vault
-            # to change its terms before this leg reaches execution.
-            is_buy = trade.is_buy()
-            amount = trade.get_planned_reserve() if is_buy else -trade.planned_quantity
-            reason = config.pricing_model.check_vault_trade_minimum(pair, amount, is_buy=is_buy)
-            if reason is not None:
-                return reason
-        return router.check_trade_before_execution(trade)
+        reason = router.check_trade_before_execution(trade)
+        if reason is not None or not pair.is_vault():
+            return reason
+
+        # Preserve a venue-specific refusal without asking for an amount
+        # minimum. For an admitted vault, refresh the terms after any earlier
+        # trade legs since they may differ from the terms used to size it.
+        is_buy = trade.is_buy()
+        amount = trade.get_planned_reserve() if is_buy else -trade.planned_quantity
+        return config.pricing_model.check_vault_trade_minimum(pair, amount, is_buy=is_buy)
 
     def recover_failed_trade(
         self,

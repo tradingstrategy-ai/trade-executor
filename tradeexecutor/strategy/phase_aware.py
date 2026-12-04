@@ -521,7 +521,7 @@ class PhaseAwareAlphaModel(AlphaModel):
         Call after :py:meth:`generate_rebalance_trades_and_triggers`. A promotion
         candidate whose buy was suppressed usually keeps its park event open
         to retry. A confirmed venue floor above the proposed amount releases
-        the cash, as waiting for another window cannot fix the current size.
+        the cash for the next allocation. A later cycle can size a fresh order.
 
         Also records the cycle's blocked redemptions to the durable event log
         (:py:meth:`_reconcile_redemption_waits`) - diagnostic only, no trade decision
