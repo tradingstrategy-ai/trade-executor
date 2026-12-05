@@ -23,7 +23,7 @@ from eth_defi.erc_4626.vault_protocol.lagoon.settlement import \
     fetch_lagoon_settlements
 from eth_defi.erc_4626.vault_protocol.lagoon.vault import (
     DEFAULT_LAGOON_POST_VALUATION_GAS, DEFAULT_LAGOON_SETTLE_GAS, LagoonVault)
-from eth_defi.hotwallet import HotWallet
+from eth_defi.hotwallet import HotWallet, SignedTransactionWithNonce
 from eth_defi.provider.anvil import is_anvil
 from eth_defi.provider.broken_provider import get_almost_latest_block_number, get_block_tip_latency
 from eth_defi.provider.named import get_provider_name
@@ -327,6 +327,58 @@ def _get_position_vault_log_suffix(position) -> str:
     return ""
 
 
+def _sign_lagoon_treasury_call(
+    web3: Web3,
+    hot_wallet: HotWallet,
+    func: ContractFunction,
+    *,
+    gas_limit: int | None = None,
+) -> SignedTransactionWithNonce:
+    """Sign a Lagoon treasury call with an explicit or estimated gas limit.
+
+    :py:meth:`LagoonVaultSyncModel.sync_treasury` estimates immediately before
+    each live signature. Arbitrum includes the cost of posting data to Ethereum
+    in its gas estimate. During ECO's December 2026 run that charge alone
+    exceeded the old 500,000 gas limit and both RPCs rejected the transaction.
+
+    :param web3:
+        Connection used by the hot wallet to price gas.
+    :param hot_wallet:
+        Asset manager that sends the transaction and supplies the estimate's
+        sender address.
+    :param func:
+        Bound NAV publication or wrapped investor settlement call.
+    :param gas_limit:
+        Explicit limit in gas units. The Anvil path supplies its existing limit.
+        With no limit, use the bound call's RPC estimate plus 100,000 gas.
+    :raise RuntimeError:
+        The RPC could not estimate the call. The signer has not allocated a nonce.
+    """
+    if gas_limit is None:
+        try:
+            estimate = func.estimate_gas({"from": hot_wallet.address})
+        except Exception as exc:
+            raise RuntimeError(f"Could not estimate gas for Lagoon {func.fn_name} at {func.address}") from exc
+
+        # Leave gas unset on the estimate request so the node can account for
+        # the full posting cost. Add room for a price change before inclusion.
+        gas_limit = estimate + 100_000
+        logger.info(
+            "Lagoon %s at %s gas estimate %d, signing with limit %d",
+            func.fn_name,
+            func.address,
+            estimate,
+            gas_limit,
+        )
+
+    return hot_wallet.sign_bound_call_with_new_nonce(
+        func,
+        tx_params={"gas": gas_limit},
+        web3=web3,
+        fill_gas_price=True,
+    )
+
+
 def _transact_anvil_sequentially(
     web3,
     hot_wallet: HotWallet,
@@ -350,11 +402,11 @@ def _transact_anvil_sequentially(
 
     tx_hashes = []
     for bound_func, gas_limit in txs:
-        signed_tx = hot_wallet.sign_bound_call_with_new_nonce(
+        signed_tx = _sign_lagoon_treasury_call(
+            direct_web3,
+            hot_wallet,
             bound_func,
-            tx_params={"gas": gas_limit},
-            web3=direct_web3,
-            fill_gas_price=True,
+            gas_limit=gas_limit,
         )
         tx_hash = direct_web3.eth.send_raw_transaction(signed_tx.rawTransaction)
         receipt = direct_web3.eth.wait_for_transaction_receipt(tx_hash, timeout=timeout)
@@ -1173,13 +1225,14 @@ class LagoonVaultSyncModel(AddressSyncModel):
             # multi-provider connection and retains its failover behaviour.
             # A revert is a valid RPC response and does not trigger failover,
             # so a lagging node is handled by the retry in this helper.
+            # Keep the simulation uncapped so the Guard can run even when
+            # Ethereum data posting costs exceed the former fixed gas limit.
             _simulate_settlement_after_nav_post(
                 call_web3,
                 {
                     "from": self.hot_wallet.address,
                     "to": settle_func.address,
                     "data": settle_func._encode_transaction_data(),
-                    "gas": DEFAULT_LAGOON_SETTLE_GAS,
                 },
                 retry_stale_nav=guarded,
             )
@@ -1517,12 +1570,7 @@ class LagoonVaultSyncModel(AddressSyncModel):
                 [(valuation_func, DEFAULT_LAGOON_POST_VALUATION_GAS)],
             )[0]
         else:
-            signed_nav_tx = self.hot_wallet.sign_bound_call_with_new_nonce(
-                valuation_func,
-                tx_params={"gas": DEFAULT_LAGOON_POST_VALUATION_GAS},
-                web3=web3,
-                fill_gas_price=True,
-            )
+            signed_nav_tx = _sign_lagoon_treasury_call(web3, self.hot_wallet, valuation_func)
             wait_and_broadcast_multiple_nodes_mev_blocker(
                 web3.provider,
                 [signed_nav_tx],
@@ -1543,7 +1591,7 @@ class LagoonVaultSyncModel(AddressSyncModel):
         # after this confirmed NAV transaction.
         nav_block_number = nav_receipt["blockNumber"]
 
-        logger.info("Preparing to settle Lagoon")
+        logger.info("Confirmed Lagoon NAV transaction %s at block %d. Preparing settlement.", nav_tx_hash.hex(), nav_block_number)
 
         settle_func = vault.settle_via_trading_strategy_module(valuation_decimal)
         preflight = self._preflight_lagoon_settlement(settle_func)
@@ -1594,12 +1642,7 @@ class LagoonVaultSyncModel(AddressSyncModel):
                 [(settle_func, DEFAULT_LAGOON_SETTLE_GAS)],
             )[0]
         else:
-            signed_settle_tx = self.hot_wallet.sign_bound_call_with_new_nonce(
-                settle_func,
-                tx_params={"gas": DEFAULT_LAGOON_SETTLE_GAS},
-                web3=web3,
-                fill_gas_price=True,
-            )
+            signed_settle_tx = _sign_lagoon_treasury_call(web3, self.hot_wallet, settle_func)
             wait_and_broadcast_multiple_nodes_mev_blocker(
                 web3.provider,
                 [signed_settle_tx],
