@@ -12,13 +12,12 @@ stopped before the strategy decision. Production state stayed at cycle 2 and
 trade ID 54 after repair, with the Ethereum synUSDx deposit request still
 awaiting settlement.
 
-Both providers independently estimated 1,146,653 gas for the same sender,
-destination, value and calldata at Arbitrum block 530263056 (00:47:00 CET).
-Around block 530264555 the same read-only estimates were about 314,000 gas.
-Arbitrum's gas estimate includes the cost of posting transaction data to
-Ethereum, so the required gas limit can vary between otherwise identical
-calls. This is a fixed-limit bug in the executor. Switching providers
-resubmitted the same signed gas limit.
+Goldsky, dRPC and the configured production RPC pool all estimated
+1,146,653 gas for the exact call at Arbitrum block 530263056 (00:47:00 CET).
+At block 530264555, the same call estimated 314,403 gas. Arbitrum converts
+the cost of posting transaction data to Ethereum into L2 gas units, so the
+gas requirement can change between identical calls. Both providers rejected
+the historical estimate when the request included the old 500,000 cap.
 
 Settlement has the same 500,000-gas limit. Both providers reported 922,146
 gas for the NAV call's Ethereum posting component and 1,476,524 gas for the
@@ -32,33 +31,34 @@ settlement.
 
 ## Implementation
 
-1. In [`LagoonVaultSyncModel.sync_treasury`](../../tradeexecutor/ethereum/lagoon/vault.py),
-   use a small shared function for the two live gas limits. Estimate each
-   bound call immediately before signing using `func.estimate_gas({"from":
-   self.hot_wallet.address})` and the existing vault Web3 connection. Use
-   `max(existing_default, math.ceil(estimate * 1.25))`. The default retains
-   the existing allowance for cheaper calls. Proportional headroom protects
-   against changes to the Ethereum posting cost between estimate and
-   inclusion. The incident NAV estimate would sign with 1,433,317 gas. Keep
-   Anvil's existing direct broadcast path and limits.
-2. Keep the NAV receipt before settlement preflight. Remove the hardcoded
-   gas field from the live settlement simulation so the node can evaluate
-   the actual GuardV0 call at the prevailing gas requirement. Keep
-   `eth_call` for preflight, including the stale-NAV retry and custom error
-   decoding for guard deferrals. Estimate and sign only after an eligible
-   settlement. This preserves the GuardV0 decision and applies to eligible
-   legacy-module settlements as well. If a node fails the estimate after a
-   successful preflight, report the error before signing and preserve the
-   confirmed NAV receipt for diagnosis.
-3. Log the operation, chain, vault address, estimate and selected limit
-   before signing. An estimate failure surfaces before the corresponding
-   nonce is allocated. Continue using the existing fee pricing, broadcast
-   and receipt wait. Keep the deposit, redemption, frozen-position, NAV
-   tolerance and disabled-broadcast checks in their current order.
+1. In [`vault.py`](../../tradeexecutor/ethereum/lagoon/vault.py), share one
+   private signing helper between the live NAV and settlement calls and
+   `_transact_anvil_sequentially`. Give the helper a keyword-only
+   `gas_limit: int | None = None`. With `None`, call
+   `func.estimate_gas({"from": hot_wallet.address})` on the bound contract's
+   existing Web3 connection and use `estimate + 100_000` as the limit. The
+   estimate uses the exact calldata and sender and leaves the gas field
+   unset. Forward an explicit limit unchanged. Both live calls use the
+   default and the existing Anvil/test path supplies its explicit limits.
+   The examples above would sign with 1,246,653 and 414,403 gas respectively.
+   A price jump between estimation and broadcast can still exceed the margin.
+2. Keep the robust NAV receipt wait before settlement preflight and gas
+   estimation. Log the confirmed NAV hash and block number. Remove the
+   hardcoded gas field from the settlement simulation so the node can
+   evaluate the actual GuardV0 call at the prevailing gas requirement.
+   Keep `eth_call` for preflight, including the stale-NAV retry and custom
+   error decoding for guard deferrals. Estimate and sign only when that
+   preflight permits settlement. If the estimate still fails, report it
+   before signing settlement. The confirmed NAV remains visible onchain
+   and in the log.
+3. Log the call, contract address, estimate and selected limit before signing.
+   Surface an estimate failure before the signer allocates a nonce. Pass
+   the resolved integer to the existing hot-wallet signer and keep its fee
+   pricing and the current broadcast and receipt handling.
 
-Both the live startup loop and the normal trading cycle already call this
-method when they publish treasury NAV. The fix is local to the shared
-executor path and requires no strategy deployment setting or state migration.
+Live startup and regular trading cycles publish treasury NAV through
+`LagoonVaultSyncModel.sync_treasury()`. The fix is local to that executor
+path and requires no new CLI option, strategy setting or state migration.
 See the [treasury settlement flow](../../.claude/docs/lagoon-treasury-settlement.md).
 
 ## Validation
@@ -66,25 +66,25 @@ See the [treasury settlement flow](../../.claude/docs/lagoon-treasury-settlement
 1. Extend the existing Lagoon treasury test fixtures in
    [`tests/lagoon/test_lagoon_guard_settlement.py`](../../tests/lagoon/test_lagoon_guard_settlement.py).
    Exercise `sync_treasury(post_valuation=True)` with a real queued deposit.
-   Set `sync_model.anvil = False` for this test instance and forward the
-   existing live broadcast seam to the isolated Base Anvil fixture. Wrap the
-   real contract gas estimates to check that the sender and calls work on the
-   fork, then inject the historical NAV estimate and an above-floor
-   settlement estimate. Verify the limits from the mined transactions and
-   assert that the NAV receipt is successful before the wrapped settlement
-   estimate. In the same fixture verify a normal estimate below the floor
-   retains the default. Explain the three test seams and the incident in
+   Set `sync_model.anvil = False` to exercise live signing and forward
+   `wait_and_broadcast_multiple_nodes_mev_blocker` to the isolated Base
+   Anvil node. Wrap the real contract gas estimates to verify the sender
+   and calls, then inject the historical NAV estimate because Base Anvil
+   cannot reproduce Arbitrum's Ethereum posting fee. Assert from the mined
+   transactions that NAV uses 1,246,653 gas and settlement uses its own
+   estimate plus 100,000. Verify the NAV receipt succeeds before settlement
+   estimation. Check 314,403 resolves to 414,403 with a direct signing-helper
+   assertion and a mocked signer. Explain the test seams and the incident in
    the docstring. Use numbered steps with matching comments.
-2. Exercise an estimation failure through the same treasury entry point.
-   Force the same live signing branch. Assert the error identifies the NAV
-   step, the in-memory and onchain nonces stay unchanged, the queue stays
-   intact and the broadcaster receives nothing. Run the existing GuardV0 cap
-   and stale-NAV preflight tests to verify their behaviour.
-3. Use the historical Arbitrum replay as the provider check. Eight
-   one-second samples from block 530263056 ranged from 1,137,832 to
-   1,150,325 gas, and samples over the first 60 seconds reached 1,177,060.
-   The observed changes fit within the proposed headroom. The Anvil fork
-   verifies exact signing and settlement sequencing.
+2. Parametrise one failure test through the same live treasury entry point.
+   On NAV estimation failure, assert no broadcast and no change to the
+   in-memory or onchain nonce. On settlement estimation failure, assert the
+   NAV receipt succeeded, the settlement nonce stays unused and the investor
+   queue stays intact. Run the existing GuardV0 cap and stale-NAV preflight
+   tests, including the direct Anvil path with explicit limits.
+3. Use the completed read-only Arbitrum replay as the provider check.
+   The Anvil fork validates signing, the fixed margin and settlement
+   sequencing.
 4. After approval and release, follow the
    [Compose maintenance procedure](../docker.md#production-maintenance-shell).
    Verify the image and saved state, stop the scheduler and take a state
