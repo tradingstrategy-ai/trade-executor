@@ -6,6 +6,7 @@ from eth_defi.erc_4626.core import GENERIC_ERC4626_PROTOCOL_SLUG
 from tradeexecutor.state.identifier import AssetIdentifier, AssetType, TradingPairIdentifier, TradingPairKind
 from tradeexecutor.strategy.vault_protocol import enrich_vault_pair
 from tradeexecutor.strategy.vault_fee_data import get_vault_fee_internalised
+from tradeexecutor.strategy.vault_gas import VAULT_GAS_SNAPSHOT_KEY, snapshot_vault_transaction_costs
 from tradingstrategy.chain import ChainId
 from tradingstrategy.exchange import ExchangeType
 from tradingstrategy.lending import LendingReserve
@@ -228,6 +229,9 @@ def translate_trading_pair(dex_pair: DEXPair, cache: dict | None = None) -> Trad
                     vault_protocol_slug = GENERIC_ERC4626_PROTOCOL_SLUG
                 pair.other_data["token_metadata"] = metadata
                 pair.other_data["vault_features"] = metadata.features
+                transaction_costs = snapshot_vault_transaction_costs(getattr(metadata, "transaction_costs", None))
+                if transaction_costs:
+                    pair.other_data[VAULT_GAS_SNAPSHOT_KEY] = transaction_costs
                 pair.other_data["vault_protocol"] = vault_protocol_slug
                 pair.other_data["vault_name"] = metadata.vault_name
                 pair.other_data["vault_performance_fee"] = metadata.performance_fee

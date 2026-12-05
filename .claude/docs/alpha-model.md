@@ -224,6 +224,29 @@ Behaviour to expect from a target-relative band:
   the band. If those ceilings must be enforced promptly, set
   `apply_to_reductions=False` for the positions they govern.
 
+## Vault gas budget
+
+A synchronous vault strategy can pass a `VaultGasBudget` and a cycle quote
+snapshot to `generate_rebalance_trades_and_triggers()` with
+`cap_buys_to_sync_cash=True`. The budget accepts a USD cap, a basis-point cap
+on position value, or both. Supply a measured route for each applicable
+direction. New positions use the combined entry and exit cost. Top-ups use
+the entry cost, and reductions use the exit cost. Pass mandatory sell pair IDs
+to exempt those exits from the gas budget.
+
+The quote collector fetches the native token price once per supported chain
+per cycle. A suppressed redemption releases no cash for other trades, and the
+model rechecks buys after cash sizing. Diagnostic estimates and reasons are
+recorded under `signal.other_data["vault_gas_budget"]`. The offline
+[sample strategy](../../strategies/test_only/vault_rebalance_gas_example.py)
+uses mocked Ethereum metadata and gas quotes. The current estimator prices
+complete Ethereum routes. Missing routes, observations or fees leave the cost
+unknown. An unknown cost leaves the adjustment eligible unless a known gas
+leg already exceeds the cap. Use historical or deterministic providers for
+backtests. The live collector uses current DefiLlama and RPC prices. This
+policy is for the synchronous model. Phase-aware parking and promotion need
+their own gas checks before using it.
+
 ## Trade generation
 
 `generate_rebalance_trades_and_triggers(position_manager, ...)` compares target

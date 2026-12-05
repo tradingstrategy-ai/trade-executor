@@ -30,6 +30,7 @@ from tradeexecutor.strategy.no_trade_band import NoTradeBandPolicy
 from tradeexecutor.strategy.pandas_trader.position_manager import \
     HypercorePositionReductionPlan, PositionManager
 from tradeexecutor.strategy.vault_closure import can_interact_with_vault
+from tradeexecutor.strategy.vault_gas import VaultGasBudget, VaultGasQuoteSnapshot, estimate_vault_gas_usd
 from tradeexecutor.strategy.redemption import (
     DepositCheckResult,
     DepositCheckStage,
@@ -41,6 +42,7 @@ from tradeexecutor.strategy.weighting import (Signal, check_normalised_weights,
                                               clip_to_normalised,
                                               normalise_weights,
                                               weight_by_1_slash_n)
+from tradingstrategy.pair import PairMapEntryMissing, PairNotFoundError
 from tradingstrategy.types import PrimaryKey
 
 logger = logging.getLogger(__name__)
@@ -139,6 +141,9 @@ class TradingPairSignalFlags(enum.Enum):
     #: inside the strategy's no-trade band (:py:meth:`AlphaModel.apply_no_trade_band`).
     #: The target is kept; ``other_data["no_trade_band"]`` records the band.
     inside_no_trade_band = "inside_no_trade_band"
+
+    #: The projected investor gas cost exceeded the strategy's budget.
+    vault_gas_budget_exceeded = "vault_gas_budget_exceeded"
 
 
 class SellExecutionClassification(enum.Enum):
@@ -2879,6 +2884,90 @@ class AlphaModel:
         signal.position_id = last_trade.position_id
         return position_rebalance_trades
 
+    def _apply_vault_gas_budget(
+        self,
+        position_manager: PositionManager,
+        budget: VaultGasBudget,
+        quotes: VaultGasQuoteSnapshot,
+        *,
+        buys_only: bool = False,
+    ) -> None:
+        """Suppress discretionary signals before they can fund or emit trades.
+
+        :py:meth:`generate_rebalance_trades_and_triggers` calls this again for
+        buys after cash sizing, when the final position may be smaller.
+
+        :param position_manager: Provides current vault metadata for deselected holdings.
+        :param budget: The strategy's caps and measured routes for this cycle.
+        :param quotes: Prices captured once for the current decision cycle.
+        :param buys_only: Recheck purchases after funding has been determined.
+        """
+        for signal in self.iterate_signals():
+            adjust = signal.position_adjust_usd
+            pair = signal.synthetic_pair or signal.pair
+            if not adjust or signal.position_adjust_ignored or signal.carry_forward_position or not pair.is_vault():
+                continue
+            if adjust < 0 and (buys_only or signal.pair.internal_id in budget.mandatory_sell_pair_ids):
+                continue
+
+            old_value = signal.old_value or 0
+            if adjust > 0:
+                # Cash caps change the adjustment but leave the target available
+                # for diagnostics. A new holding needs both directional prices.
+                position_size = old_value + adjust
+                directions = ("entry", "exit") if not old_value else ("entry",)
+            else:
+                position_size = old_value
+                directions = ("exit",)
+                # Deselected holdings enter the model from State. Prefer the
+                # current universe observation when the vault is still listed.
+                universe = position_manager.strategy_universe
+                if universe is not None:
+                    try:
+                        current_pair = universe.get_pair_by_id(pair.internal_id)
+                    except (PairMapEntryMissing, PairNotFoundError):
+                        current_pair = None
+                    if (
+                        current_pair
+                        and current_pair.chain_id == pair.chain_id
+                        and current_pair.pool_address.lower() == pair.pool_address.lower()
+                    ):
+                        pair = current_pair
+
+            allowance = budget.get_allowance(position_size)
+            assert allowance is not None, "A gas budget needs an enabled cap"
+            routes = budget.routes.get(signal.pair.internal_id, {})
+            costs = {}
+            unknown = {}
+            for direction in directions:
+                cost, reason = estimate_vault_gas_usd(pair, routes.get(direction), direction, quotes)
+                if cost is not None:
+                    costs[direction] = cost
+                else:
+                    unknown[direction] = reason
+
+            known_cost = sum(costs.values(), Decimal(0))
+            blocked = known_cost > allowance
+            signal.other_data["vault_gas_budget"] = {
+                "position_size_usd": position_size,
+                "allowance_usd": float(allowance),
+                "entry_usd": float(costs["entry"]) if "entry" in costs else None,
+                "exit_usd": float(costs["exit"]) if "exit" in costs else None,
+                "estimated_usd": float(known_cost) if not unknown else None,
+                "known_cost_usd": float(known_cost),
+                "unknown": unknown,
+                "outcome": "suppressed" if blocked else ("unknown" if unknown else "allowed"),
+            }
+            if blocked:
+                logger.info(
+                    "Skipping vault rebalance for %s: known %s gas cost $%s exceeds the $%s allowance",
+                    pair.get_ticker(), " and ".join(directions), known_cost, allowance,
+                )
+                signal.flags.add(TradingPairSignalFlags.vault_gas_budget_exceeded)
+                signal.position_adjust_usd = 0.0
+                signal.position_adjust_quantity = 0.0
+                signal.position_adjust_ignored = True
+
     def generate_rebalance_trades_and_triggers(
         self,
         position_manager: PositionManager,
@@ -2891,6 +2980,8 @@ class AlphaModel:
         same_cycle_cash_buffer_usd: USDollarAmount = 0.0,
         cap_buys_to_sync_cash: bool = False,
         sync_cash_headroom_usd: USDollarAmount = 0.0,
+        vault_gas_budget: VaultGasBudget | None = None,
+        vault_gas_quotes: VaultGasQuoteSnapshot | None = None,
     ) -> List[TradeExecution]:
         """Generate the trades that will rebalance the portfolio.
 
@@ -2983,12 +3074,28 @@ class AlphaModel:
             even if the caller did not opt in. That case uses
             ``same_cycle_cash_buffer_usd`` as its headroom.
 
+        :param vault_gas_budget:
+            Optional investor gas budget for discretionary vault rebalances.
+            An enabled budget requires synchronous cash reconciliation so a
+            suppressed redemption cannot fund buys.
+
+        :param vault_gas_quotes:
+            Reusable quote snapshot for this decision cycle.
+
         :return:
             List of trades we need to execute to reach the target portfolio.
             The sells are sorted always before buys.
         """
 
         assert use_spot_for_long, "Leveraged long unsupported for now"
+
+        gas_budget_enabled = vault_gas_budget is not None and (
+            vault_gas_budget.max_bps is not None or vault_gas_budget.max_usd is not None
+        )
+        if gas_budget_enabled and (not cap_buys_to_sync_cash or vault_gas_quotes is None):
+            raise ValueError("A vault gas budget requires synchronous cash capping and a cycle quote snapshot")
+        if gas_budget_enabled and vault_gas_quotes.timestamp != self.timestamp:
+            raise ValueError("Vault gas quotes must belong to this decision cycle")
 
         if invidiual_rebalance_min_threshold is not None:
             # Legacy typo fix
@@ -3019,6 +3126,8 @@ class AlphaModel:
                 individual_rebalance_min_threshold,
                 sell_rebalance_min_threshold,
             )
+        if gas_budget_enabled:
+            self._apply_vault_gas_budget(position_manager, vault_gas_budget, vault_gas_quotes)
 
         #
         # Would the portfolio value change enough to justify the rebalance.
@@ -3058,7 +3167,8 @@ class AlphaModel:
                 )
                 for s in self.iterate_signals():
                     s.position_adjust_ignored = True
-                    s.flags.add(TradingPairSignalFlags.max_adjust_too_small)
+                    if TradingPairSignalFlags.vault_gas_budget_exceeded not in s.flags:
+                        s.flags.add(TradingPairSignalFlags.max_adjust_too_small)
                 return []
 
         if full_close_only:
@@ -3113,6 +3223,9 @@ class AlphaModel:
                 sell_rebalance_min_threshold,
                 sync_cash_headroom_usd if cap_buys_to_sync_cash else same_cycle_cash_buffer_usd,
             )
+
+        if gas_budget_enabled:
+            self._apply_vault_gas_budget(position_manager, vault_gas_budget, vault_gas_quotes, buys_only=True)
 
         for signal in self.iterate_signals():
 
