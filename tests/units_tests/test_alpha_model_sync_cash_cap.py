@@ -163,7 +163,7 @@ def test_sync_cash_cap_scales_buy_to_realisable_cash():
     3. The buy is scaled to exactly the budget and flagged ``capped_by_sync_cash``.
     4. Every sell keeps its original adjust, gains no flags and is not marked
        ignored (read-only classification, no diagnostics drift).
-    5. With ample cash the cap is a no-op: adjust unchanged, no flag.
+    5. Check the inherited and disabled sale thresholds and the ample-cash no-op.
     """
     sell_values = [-13.69, -8.61, -4.99, -4.97, -4.39, -4.39, -3.81, -1.13]
     # 1. Cycle #19 signal shape.
@@ -184,7 +184,16 @@ def test_sync_cash_cap_scales_buy_to_realisable_cash():
         assert s.flags == set()
         assert not s.position_adjust_ignored
 
-    # 5. No-op when buys already fit the realisable cash.
+    # 5. Check the inherited and disabled sale thresholds and the ample-cash no-op.
+    for individual_threshold, spendable_proceeds in ((5.0, 22.30), (0.0, 45.98)):
+        threshold_buy = _make_signal(buy.pair, 100.0)
+        _run_cap(
+            _make_alpha(sells + [threshold_buy]), pm,
+            individual_threshold=individual_threshold, sell_threshold=None, headroom=0.0,
+        )
+        assert threshold_buy.position_adjust_usd == pytest.approx(21.80 + spendable_proceeds)
+
+    # Ample cash leaves the buy adjustment and flags alone.
     rich_buy = _make_signal(_make_pair(201), 46.72)
     alpha2 = _make_alpha([rich_buy])
     pm2 = _StubPositionManager(pricing_model=_StubPricing(open_pairs={201}, redeemable={}), cash=1000.0)
@@ -261,37 +270,6 @@ def test_sync_cash_cap_excludes_non_countable_sells_and_phantom_buys():
     # 4. Redemption check ran once and is shared with the generation loop.
     assert pm.pricing_model.check_redemption_calls == 1
     assert redemption_results[6].can_redeem is False
-
-
-def test_sync_cash_cap_threshold_semantics_match_generator():
-    """The cap uses the generator's exact threshold gate semantics.
-
-    ``_should_skip_signal_rebalance`` suppresses sells only when
-    ``individual_rebalance_min_threshold`` is truthy, and falls back to it when
-    no sell threshold is given — the cap must agree or the two would disagree
-    about which sells fund the cycle.
-
-    1. Zero individual threshold: suppression disabled — a $2 trim counts as
-       funding even though it is below the old $5 threshold.
-    2. Sell threshold ``None``: falls back to the individual threshold — a $4
-       trim does not count, a $6 sell does.
-    """
-    # 1. individual threshold 0 disables sell-size suppression entirely.
-    trim = _make_signal(_make_pair(1), -2.0)
-    buy = _make_signal(_make_pair(10), 50.0)
-    alpha = _make_alpha([trim, buy])
-    pm = _StubPositionManager(pricing_model=_StubPricing(open_pairs={10}, redeemable={}), cash=10.0)
-    _run_cap(alpha, pm, individual_threshold=0.0, sell_threshold=None, headroom=0.0)
-    assert buy.position_adjust_usd == pytest.approx(12.0)  # 10 cash + 2 trim
-
-    # 2. sell threshold None falls back to the individual threshold ($5).
-    small_trim = _make_signal(_make_pair(2), -4.0)
-    big_sell = _make_signal(_make_pair(3), -6.0)
-    buy2 = _make_signal(_make_pair(11), 50.0)
-    alpha2 = _make_alpha([small_trim, big_sell, buy2])
-    pm2 = _StubPositionManager(pricing_model=_StubPricing(open_pairs={11}, redeemable={}), cash=10.0)
-    _run_cap(alpha2, pm2, individual_threshold=5.0, sell_threshold=None, headroom=0.0)
-    assert buy2.position_adjust_usd == pytest.approx(16.0)  # 10 cash + 6 sell; the 4 trim excluded
 
 
 def test_sync_cash_cap_does_not_spend_softband_bypassed_full_close_proceeds():

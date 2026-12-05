@@ -2907,18 +2907,18 @@ class AlphaModel:
             pair = signal.synthetic_pair or signal.pair
             if not adjust or signal.position_adjust_ignored or signal.carry_forward_position or not pair.is_vault():
                 continue
-            if adjust < 0 and (buys_only or signal.pair.internal_id in budget.mandatory_sell_pair_ids):
+            is_sell = adjust < 0
+            if is_sell and (buys_only or signal.pair.internal_id in budget.mandatory_sell_pair_ids):
                 continue
 
             old_value = signal.old_value or 0
-            if adjust > 0:
-                # Cash caps change the adjustment but leave the target available
-                # for diagnostics. A new holding needs both directional prices.
-                position_size = old_value + adjust
-                directions = ("entry", "exit") if not old_value else ("entry",)
-            else:
-                position_size = old_value
-                directions = ("exit",)
+            # Cash caps change the adjustment while preserving the original target.
+            position_size = old_value if is_sell else old_value + adjust
+            directions = ("exit",) if is_sell else ("entry",)
+            if not is_sell and not old_value:
+                directions = ("entry", "exit")
+
+            if is_sell:
                 # Deselected holdings enter the model from State. Prefer the
                 # current universe observation when the vault is still listed.
                 universe = position_manager.strategy_universe
@@ -2937,22 +2937,23 @@ class AlphaModel:
             allowance = budget.get_allowance(position_size)
             assert allowance is not None, "A gas budget needs an enabled cap"
             routes = budget.routes.get(signal.pair.internal_id, {})
-            costs = {}
+            costs: dict[str, float] = {}
             unknown = {}
+            known_cost = Decimal(0)
             for direction in directions:
                 cost, reason = estimate_vault_gas_usd(pair, routes.get(direction), direction, quotes)
-                if cost is not None:
-                    costs[direction] = cost
-                else:
+                if cost is None:
                     unknown[direction] = reason
+                else:
+                    costs[direction] = float(cost)
+                    known_cost += cost
 
-            known_cost = sum(costs.values(), Decimal(0))
             blocked = known_cost > allowance
             signal.other_data["vault_gas_budget"] = {
                 "position_size_usd": position_size,
                 "allowance_usd": float(allowance),
-                "entry_usd": float(costs["entry"]) if "entry" in costs else None,
-                "exit_usd": float(costs["exit"]) if "exit" in costs else None,
+                "entry_usd": costs.get("entry"),
+                "exit_usd": costs.get("exit"),
                 "estimated_usd": float(known_cost) if not unknown else None,
                 "known_cost_usd": float(known_cost),
                 "unknown": unknown,
@@ -2982,7 +2983,7 @@ class AlphaModel:
         sync_cash_headroom_usd: USDollarAmount = 0.0,
         vault_gas_budget: VaultGasBudget | None = None,
         vault_gas_quotes: VaultGasQuoteSnapshot | None = None,
-    ) -> List[TradeExecution]:
+    ) -> list[TradeExecution]:
         """Generate the trades that will rebalance the portfolio.
 
         This will generate

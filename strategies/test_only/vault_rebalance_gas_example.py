@@ -2,6 +2,9 @@
 
 import datetime
 
+from tradingstrategy.liquidity import LiquidityDataUnavailable
+
+from tradeexecutor.backtest.vault_gas import collect_backtest_vault_gas_quotes
 from tradeexecutor.state.trade import TradeExecution
 from tradeexecutor.strategy.alpha_model import AlphaModel
 from tradeexecutor.strategy.cycle import CycleDuration
@@ -13,8 +16,8 @@ from tradeexecutor.strategy.strategy_module import StrategyParameters
 from tradeexecutor.strategy.pandas_trader.trading_universe_input import CreateTradingUniverseInput
 from tradeexecutor.strategy.trading_strategy_universe import TradingStrategyUniverse
 from tradeexecutor.strategy.default_routing_options import TradeRouting
-from tradeexecutor.strategy.vault_gas import VaultGasBudget, VaultGasRoute, collect_vault_gas_quotes
-from tradeexecutor.testing.vault_gas import create_mock_vault_gas_universe, mock_gas_rate, mock_native_token_usd
+from tradeexecutor.strategy.vault_gas import VaultGasBudget, VaultGasRoute
+from tradeexecutor.testing.vault_gas import create_mock_vault_gas_universe
 
 
 trading_strategy_engine_version = "0.5"
@@ -34,7 +37,10 @@ class Parameters:
 
 
 def create_trading_universe(input: CreateTradingUniverseInput) -> TradingStrategyUniverse:
-    """Load the mocked Trading Strategy vault dataset and offline candles."""
+    """Load the mocked Trading Strategy vault dataset and offline candles.
+
+    :param input: Engine callback context. The fixture supplies the entire universe.
+    """
     return create_mock_vault_gas_universe()
 
 
@@ -44,7 +50,11 @@ def create_indicators(
     strategy_universe: TradingStrategyUniverse,
     execution_context: ExecutionContext,
 ) -> None:
-    """The example uses a fixed signal, so it needs no indicators."""
+    """Leave the indicator set empty because the example uses a fixed signal.
+
+    The engine requires the callback arguments for all strategies. The example
+    uses a fixed signal and reads vault TVL directly from its pricing model.
+    """
 
 
 def decide_trades(input: StrategyInput) -> list[TradeExecution]:
@@ -54,7 +64,7 @@ def decide_trades(input: StrategyInput) -> list[TradeExecution]:
     pair = next(input.strategy_universe.iterate_pairs())
     fee_chains = {pair.chain_id}
     fee_chains.update(p.pair.chain_id for p in portfolio.open_positions.values() if p.pair.is_vault())
-    quotes = collect_vault_gas_quotes(input.timestamp, fee_chains, mock_native_token_usd, mock_gas_rate)
+    quotes = collect_backtest_vault_gas_quotes(input.timestamp, fee_chains)
     route = VaultGasRoute("default", "direct_investor")
     budget = VaultGasBudget(
         max_bps=input.parameters.max_vault_rebalance_gas_bps,
@@ -74,6 +84,18 @@ def decide_trades(input: StrategyInput) -> list[TradeExecution]:
     )
     alpha.update_old_weights(portfolio, ignore_credit=False)
     alpha.calculate_target_positions(pm)
+    signal = alpha.signals[pair.internal_id]
+    if signal.position_adjust_usd > 0:
+        try:
+            tvl = input.pricing_model.get_usd_tvl(input.timestamp, pair)
+        except LiquidityDataUnavailable:
+            tvl = None
+        # Missing or low TVL blocks increases while the same pair remains
+        # available for valuation, reductions and settlement.
+        if tvl is None or not tvl >= 5_000:
+            signal.position_adjust_usd = 0.0
+            signal.position_adjust_quantity = 0.0
+            signal.position_adjust_ignored = True
     input.other_data["alpha_model"] = alpha
     return alpha.generate_rebalance_trades_and_triggers(
         pm,

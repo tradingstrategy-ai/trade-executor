@@ -9,6 +9,7 @@ from tradingstrategy.alternative_data.vault import load_multiple_vaults
 from tradingstrategy.candle import GroupedCandleUniverse
 from tradingstrategy.chain import ChainId
 from tradingstrategy.exchange import ExchangeUniverse
+from tradingstrategy.liquidity import GroupedLiquidityUniverse
 from tradingstrategy.pair import PandasPairUniverse
 from tradingstrategy.timebucket import TimeBucket
 from tradingstrategy.universe import Universe
@@ -18,9 +19,10 @@ from tradeexecutor.strategy.trading_strategy_universe import TradingStrategyUniv
 
 
 def _observation(direction: str, gas: int) -> dict:
+    """Build publisher-shaped receipt evidence for one investor direction."""
     actions = [("approve", 50_000), ("deposit", gas - 50_000)] if direction == "entry" else [("redeem", gas)]
-    # Reference gas prices deliberately differ from the decision quote.
-    reference_rate = 1_000_000_000
+    # Keep the mock route near the sample budget at the fixed ETH price.
+    reference_rate = 40_000_000
     steps = [
         dict(action=action, chain_id=1, fee_asset="ETH", gas_used=units,
              chargeable_gas=units, gas_limit=units + 10_000, gas_price_wei=str(reference_rate),
@@ -51,7 +53,7 @@ def mock_ipor_vault_entry() -> dict:
         protocol_slug="ipor-fusion", protocol="IPOR Fusion", features=["ipor_like"],
         denomination="USDC", normalised_denomination="USDC", denomination_token_address=usdc,
         denomination_decimals=6, deposit_fee=0, withdraw_fee=0, management_fee=0,
-        performance_fee=0, fee_internalised=True, deposit_permission="permissionless", tvl=1_000_000,
+        performance_fee=0, fee_internalised=True, deposit_permission="permissionless", current_nav=1_000_000,
         transaction_costs={"default": {
             "entry": {"last_success": entry, "last_attempt": entry},
             "exit": {"last_success": exit_, "last_attempt": exit_},
@@ -83,13 +85,16 @@ def create_mock_vault_gas_universe(entries: list[dict] | None = None) -> Trading
         for pair in pair_universe.iterate_pairs()
         for date in dates
     ])
+    tvl_by_pair = {row.pair_id: row.token_metadata.tvl for row in pairs.itertuples()}
+    tvl = candles["pair_id"].map(tvl_by_pair)
+    liquidity = GroupedLiquidityUniverse(candles.assign(open=tvl, high=tvl, low=tvl, close=tvl))
     universe = Universe(
         time_bucket=TimeBucket.d1,
         chains={ChainId(entry["chain_id"]) for entry in entries},
         exchanges=set(exchanges),
         pairs=pair_universe,
         candles=GroupedCandleUniverse(candles),
-        liquidity=None,
+        liquidity=liquidity,
     )
     result = TradingStrategyUniverse(data_universe=universe, reserve_assets=[])
     result.reserve_assets = [next(result.iterate_pairs()).quote]
