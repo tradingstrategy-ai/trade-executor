@@ -2,9 +2,11 @@
 import json
 import logging
 from decimal import Decimal
+from unittest.mock import Mock
 
 import pytest
 from eth_typing import HexAddress
+from hexbytes import HexBytes
 from web3 import Web3
 
 from eth_defi.erc_4626.vault_protocol.lagoon.deployment import (
@@ -13,12 +15,13 @@ from eth_defi.erc_4626.vault_protocol.lagoon.deployment import (
     deploy_automated_lagoon_vault,
 )
 from eth_defi.compat import native_datetime_utc_now
-from eth_defi.hotwallet import HotWallet
+from eth_defi.hotwallet import HotWallet, SignedTransactionWithNonce
 from eth_defi.token import TokenDetails, USDC_NATIVE_TOKEN
 from eth_defi.trace import assert_transaction_success_with_explanation
 from tradingstrategy.chain import ChainId
 
 from tradeexecutor.cli.bootstrap import create_metadata
+from tradeexecutor.ethereum.lagoon import vault as lagoon_sync
 from tradeexecutor.ethereum.lagoon.vault import (
     LAGOON_SETTLE_DEPOSIT_SAFE_TRANSACTION_BUILDER_ABI,
     LagoonVaultSyncModel,
@@ -73,6 +76,109 @@ def guarded_lagoon_vault(
         any_asset=True,
         max_settlement_amount=Decimal(10),
     )
+
+
+def test_lagoon_treasury_signing_uses_fixed_estimate_buffer() -> None:
+    """ECO's fixed 500,000 gas limit rejected a valid Arbitrum NAV update.
+
+    1. Stub the estimate and signer to inspect the budget passed to signing.
+    2. Verify the policy for a cheaper call and an explicit Anvil limit.
+    """
+    # 1. Stub the estimate and signer to inspect the budget passed to signing.
+    func = Mock(estimate_gas=Mock(return_value=314_403))
+    hot_wallet = Mock(spec=HotWallet, address="valuation-manager")
+    web3 = Mock(spec=Web3)
+
+    # 2. Verify the policy for a cheaper call and an explicit Anvil limit.
+    lagoon_sync._sign_lagoon_treasury_call(web3, hot_wallet, func)
+    func.estimate_gas.assert_called_once_with({"from": hot_wallet.address})
+    hot_wallet.sign_bound_call_with_new_nonce.assert_called_once_with(
+        func, tx_params={"gas": 414_403}, web3=web3, fill_gas_price=True,
+    )
+    lagoon_sync._sign_lagoon_treasury_call(web3, hot_wallet, func, gas_limit=500_000)
+    assert func.estimate_gas.call_count == 1
+    hot_wallet.sign_bound_call_with_new_nonce.assert_called_with(
+        func, tx_params={"gas": 500_000}, web3=web3, fill_gas_price=True,
+    )
+
+
+@pytest.mark.parametrize("failing_estimate", [None, "NAV", "settlement"])
+def test_live_lagoon_treasury_estimates_before_signing(
+    web3: Web3,
+    guarded_lagoon_vault: LagoonAutomatedDeployment,
+    base_usdc_token: TokenDetails,
+    vault_strategy_universe: TradingStrategyUniverse,
+    depositor: HexAddress,
+    asset_manager: HotWallet,
+    monkeypatch: pytest.MonkeyPatch,
+    failing_estimate: str | None,
+) -> None:
+    """ECO could not post Lagoon NAV when Arbitrum required over 500,000 gas.
+
+    1. Queue a real investor deposit and select the production signing path.
+    2. Forward live broadcasts to the fork. Wrap real RPC estimation so Base
+       can reproduce the Arbitrum quote or fail before the selected signature.
+    3. Check actual transaction limits and which nonces and queue entries
+       were consumed.
+    """
+    # 1. Queue a real investor deposit and select the production signing path.
+    vault = guarded_lagoon_vault.vault
+    sync_model = LagoonVaultSyncModel(vault=vault, hot_wallet=asset_manager)
+    sync_model.anvil = False
+    state = State()
+    sync_model.sync_initial(state, reserve_asset=vault_strategy_universe.get_reserve_asset(), reserve_token_price=1.0)
+    _request_deposit(guarded_lagoon_vault, base_usdc_token, depositor, Decimal(5))
+    asset_manager.sync_nonce(web3)
+    starting_nonce = asset_manager.current_nonce
+
+    # 2. Forward live broadcasts to the fork and wrap real RPC estimation.
+    tx_hashes: list[HexBytes] = []
+    estimates: list[int] = []
+    estimate_gas = vault.web3.eth.estimate_gas
+
+    def broadcast(_provider: object, transactions: list[SignedTransactionWithNonce]) -> None:
+        assert len(transactions) == 1
+        tx_hash = web3.eth.send_raw_transaction(transactions[0].rawTransaction)
+        assert web3.eth.wait_for_transaction_receipt(tx_hash)["status"] == 1
+        tx_hashes.append(tx_hash)
+
+    def estimate(transaction: dict, *args, **kwargs) -> int:
+        assert transaction["from"] == asset_manager.address
+        assert "gas" not in transaction
+        operation = "NAV" if transaction["to"] == vault.address else "settlement"
+        if operation == "settlement":
+            assert transaction["to"] == vault.trading_strategy_module_address
+            assert len(tx_hashes) == 1
+            assert web3.eth.get_transaction_receipt(tx_hashes[0])["status"] == 1
+        actual = estimate_gas(transaction, *args, **kwargs)
+        if operation == failing_estimate:
+            raise ValueError(f"{operation} estimate unavailable")
+        quote = 1_146_653 if operation == "NAV" else actual
+        estimates.append(quote)
+        return quote
+
+    monkeypatch.setattr(lagoon_sync, "wait_and_broadcast_multiple_nodes_mev_blocker", broadcast)
+    monkeypatch.setattr(vault.web3.eth, "estimate_gas", estimate)
+
+    # 3. Check actual transaction limits, nonces and the investor queue.
+    if failing_estimate is None:
+        events = sync_model.sync_treasury(native_datetime_utc_now(), state, post_valuation=True)
+        assert len(events) == 1
+        assert len(tx_hashes) == 2
+        assert base_usdc_token.fetch_balance_of(vault.silo_address) == 0
+    else:
+        expected_function = "updateNewTotalAssets" if failing_estimate == "NAV" else "performCall"
+        with pytest.raises(RuntimeError, match=f"Could not estimate gas for Lagoon {expected_function}") as exc:
+            sync_model.sync_treasury(native_datetime_utc_now(), state, post_valuation=True)
+        assert str(exc.value.__cause__) == f"{failing_estimate} estimate unavailable"
+        assert len(tx_hashes) == (0 if failing_estimate == "NAV" else 1)
+        assert base_usdc_token.fetch_balance_of(vault.silo_address) == Decimal(5)
+
+    assert asset_manager.current_nonce == starting_nonce + len(tx_hashes)
+    assert web3.eth.get_transaction_count(asset_manager.address) == starting_nonce + len(tx_hashes)
+    assert [web3.eth.get_transaction(tx_hash)["gas"] for tx_hash in tx_hashes] == [
+        quote + 100_000 for quote in estimates
+    ]
 
 
 def test_lagoon_guard_automatically_settles_flow_within_settlement_window_budget(
