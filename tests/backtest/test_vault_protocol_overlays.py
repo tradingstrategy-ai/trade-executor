@@ -113,6 +113,56 @@ def test_loaded_protocol_rules_and_real_settlement() -> None:
     assert result.state.portfolio.get_total_equity() == pytest.approx(9995)
 
 
+def test_hype_settles_in_open_phases() -> None:
+    """An eligible HYPE++ order settles once without borrowing against closed windows."""
+    universe = create_vault_protocol_universe()
+    pair = next(pair for pair in universe.iterate_pairs() if pair.get_vault_metadata().vault_name == "HYPE++")
+    start = datetime.datetime(2025, 4, 1)
+    universe.vault_state = pd.DataFrame({
+        "pair_id": pair.internal_id,
+        "timestamp": pd.date_range(start, periods=4),
+        "deposits_open": [False, True, False, False],
+        "redemption_open": [False, False, False, True],
+    })
+
+    def decide(input: StrategyInput) -> list[TradeExecution]:
+        manager = input.get_position_manager()
+        portfolio = input.state.portfolio
+        position = manager.get_current_position_for_pair(pair)
+        if position is None:
+            if manager.pricing_model.can_deposit(input.timestamp, pair) and not portfolio.closed_positions:
+                return manager.open_spot(pair, value=1_000)
+            assert portfolio.get_cash() == pytest.approx(10_000)
+        else:
+            assert portfolio.get_cash() == pytest.approx(9_000)
+            assert portfolio.get_vault_settlement_pending_value() == 0
+            if manager.pricing_model.check_redemption(input.timestamp, pair).can_redeem:
+                return manager.close_spot_position(position)
+        return []
+
+    result = run_backtest_inline(
+        start_at=start,
+        end_at=start + datetime.timedelta(days=6),
+        client=None,
+        universe=universe,
+        decide_trades=decide,
+        cycle_duration=CycleDuration.cycle_1d,
+        initial_deposit=10_000,
+        trade_routing=TradeRouting.user_supplied_routing_model,
+        routing_model=BacktestRoutingIgnoredModel(pair.quote.address),
+        mode=ExecutionMode.unit_testing,
+        allow_missing_fees=True,
+        engine_version="0.5",
+        parameters=StrategyParameters({"initial_cash": 10_000, "cycle_duration": CycleDuration.cycle_1d}),
+        create_indicators=lambda timestamp, parameters, strategy_universe, execution_context: IndicatorSet(),
+    )
+    deposit, redemption = result.state.portfolio.get_all_trades()
+    assert deposit.executed_at == deposit.opened_at == start + datetime.timedelta(days=1)
+    assert redemption.executed_at == redemption.opened_at == start + datetime.timedelta(days=3)
+    assert not any(trade.other_data.get("vault_async_flow") for trade in (deposit, redemption))
+    assert result.state.portfolio.get_cash() == pytest.approx(10_000)
+
+
 def test_fee_override_and_observed_window_boundary() -> None:
     """Strict fees and observed availability must not hide incomplete data or look ahead.
 

@@ -24,6 +24,7 @@ from tradeexecutor.backtest.backtest_execution import NO_HISTORICAL_SETTLEMENT_O
 from tradeexecutor.backtest.backtest_pricing import BacktestPricing
 from tradeexecutor.backtest.backtest_runner import run_backtest_inline
 from tradeexecutor.cli.loop import ExecutionTestHook
+from tradeexecutor.exchange_account.allocation import calculate_portfolio_target_value
 from tradeexecutor.state.identifier import AssetIdentifier, TradingPairIdentifier, TradingPairKind
 from tradeexecutor.state.position import TradingPosition
 from tradeexecutor.state.reserve import ReservePosition
@@ -2008,6 +2009,24 @@ def test_alpha_model_values_broadcasted_async_requests():
     assert va_signal.other_data["pending_deposit_usd"] == pytest.approx(committed_usd)
     assert "pending_redemption_usd" not in va_signal.other_data
     assert vb_signal.other_data["pending_redemption_usd"] == pytest.approx(committed_usd)
+
+    # NB13 uses a target that already excludes pending principal. The linked
+    # position stays pinned, and moving the deposit to pending positions cannot
+    # turn its reserve into fresh spending.
+    target = calculate_portfolio_target_value(pm, 1.0)
+    incremental_locked = alpha_model.carry_forward_non_redeemable_positions(
+        pm, pending_deposits_already_deducted=True,
+    )
+    assert incremental_locked == pytest.approx(committed_usd)
+    assert va_signal.position_target == pytest.approx(committed_usd)
+    assert vb_signal.position_target == pytest.approx(committed_usd)
+    assert target - incremental_locked == pytest.approx(0)
+
+    portfolio.pending_positions[va_position.position_id] = portfolio.open_positions.pop(va_position.position_id)
+    assert calculate_portfolio_target_value(pm, 1.0) == pytest.approx(target)
+    assert alpha_model.carry_forward_non_redeemable_positions(
+        pm, pending_deposits_already_deducted=True,
+    ) == pytest.approx(incremental_locked)
     assert "pending_deposit_usd" not in vb_signal.other_data
     df = format_signals(alpha_model, signal_type="all")
     va_row = df.loc[df.index.str.startswith("VA")].iloc[0]
