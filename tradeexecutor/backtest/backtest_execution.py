@@ -493,13 +493,13 @@ class BacktestExecution(ExecutionModel):
     def _requires_historical_deposit_settlement(pair: TradingPairIdentifier) -> bool:
         """Does a backtest deposit need historical settlement evidence?
 
-        D2, Lagoon and T3tris deposits remain event-gated when the historical
+        D2 and T3tris deposits remain event-gated when the historical
         feed includes settlement observations. A two-day grace period is used
         only when no observations exist at all.
 
-        Used both to select queued deposits and to decide whether the resolver
-        must consult event history after the minimum delay. This does not gate
-        redemptions or synchronous Plutus deposits.
+        The request records the requirement and the resolver checks it after
+        the minimum delay. Lagoon deposits use the estimate to settle their
+        queue, and redemptions follow their direction-specific timing.
 
         :param pair:
             Pair being checked for simulated deposit settlement.
@@ -508,8 +508,7 @@ class BacktestExecution(ExecutionModel):
         """
         if not pair.is_vault():
             return False
-        # Resolve the capability afresh: older pair snapshots may default this
-        # flag to false even though their protocol has always required events.
+        # Resolve afresh so prior pair snapshots cannot select the old policy.
         return resolve_vault_protocol_rules(pair).deposit_requires_settlement_event
 
     def _get_settlement_due(self, pair: TradingPairIdentifier, ts: datetime.datetime, *, is_buy: bool = False) -> datetime.datetime:
@@ -651,7 +650,10 @@ class BacktestExecution(ExecutionModel):
             if settles_at > ts:
                 # Settlement delay has not elapsed yet — leave it pending.
                 continue
-            if trade.other_data.get("vault_settlement_historical_event_required"):
+            if (
+                trade.other_data.get("vault_settlement_historical_event_required")
+                and self._requires_historical_deposit_settlement(trade.pair)
+            ):
                 event_at = None
                 if pricing_model is not None and hasattr(pricing_model, "get_vault_settlement_event_at"):
                     event_at = pricing_model.get_vault_settlement_event_at(ts, trade.pair)

@@ -941,12 +941,11 @@ def test_backtest_async_vault_settlement_due_defaults() -> None:
 
 @pytest.mark.timeout(300)
 @pytest.mark.parametrize("feature", [
-    ERC4626Feature.lagoon_like,
     ERC4626Feature.d2_like,
     ERC4626Feature.t3tris_like,
 ])
 def test_backtest_protocol_deposit_requires_historical_settlement_event(feature: ERC4626Feature) -> None:
-    """D2, Lagoon and T3tris deposits need both delay and event evidence.
+    """D2 and T3tris deposits need both delay and event evidence.
 
     The request on 1 January has passed its two-day delay before the historical
     event on 4 January. It must remain in the queue until that event is visible;
@@ -998,7 +997,6 @@ def test_backtest_protocol_deposit_requires_historical_settlement_event(feature:
 
 @pytest.mark.timeout(300)
 @pytest.mark.parametrize("feature", [
-    ERC4626Feature.lagoon_like,
     ERC4626Feature.d2_like,
     ERC4626Feature.t3tris_like,
 ])
@@ -1051,6 +1049,44 @@ def test_backtest_protocol_deposit_without_observations_uses_grace_period(featur
     row = table.iloc[0]
     assert row["No-data settlement delay"] == "4 days"
     assert row["Simulated no-data settlements"] == 1
+
+
+@pytest.mark.parametrize("legacy_event_gate", [False, True])
+def test_backtest_lagoon_deposit_settles_at_estimated_time(legacy_event_gate: bool) -> None:
+    """Lagoon settles after its published delay, including requests from older states."""
+    universe, pairs = _make_multi_vault_universe([
+        ("VLAG", "0x" + "ee" * 20, {ERC4626Feature.lagoon_like}),
+    ])
+    pair = universe.get_pair_by_id(pairs["VLAG"].internal_id)
+    estimated_delay = datetime.timedelta(days=3)
+    pair.other_data["vault_estimated_settlement"] = estimated_delay
+    old_event = START_AT - datetime.timedelta(days=1)
+    later_event = START_AT + datetime.timedelta(days=5)
+    universe.vault_state = pd.DataFrame([
+        dict(timestamp=START_AT, pair_id=pair.internal_id,
+             address=pair.pool_address, vault_settlement_at=old_event),
+        dict(timestamp=later_event, pair_id=pair.internal_id,
+             address=pair.pool_address, vault_settlement_at=later_event),
+    ])
+
+    def deposit_once(input: StrategyInput) -> list[TradeExecution]:
+        if input.cycle == 1:
+            return input.get_position_manager().open_spot(pair, value=INITIAL_DEPOSIT * 0.5)
+        if input.cycle == 2:
+            trade = next(iter(input.state.portfolio.get_all_trades()))
+            assert trade.get_status() == TradeStatus.vault_settlement_pending
+            assert "vault_settlement_historical_event_required" not in trade.other_data
+            if legacy_event_gate:
+                # Reproduce the marker persisted by the previous settlement policy.
+                trade.other_data["vault_settlement_historical_event_required"] = True
+        return []
+
+    state, _, _ = _run(universe, decide=deposit_once, delay_overrides={})
+    trade = next(iter(state.portfolio.get_all_trades()))
+    assert trade.is_success()
+    assert trade.executed_at == trade.opened_at + estimated_delay
+    assert "vault_settlement_historical_event_at" not in trade.other_data
+    assert "vault_settlement_fallback_used" not in trade.other_data
 
 
 def test_backtest_t3tris_round_trip_without_overrides() -> None:

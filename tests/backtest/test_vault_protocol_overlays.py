@@ -58,7 +58,8 @@ def test_loaded_protocol_rules_and_real_settlement() -> None:
     assert atoma.get_sell_tax() == pytest.approx(0.005)
     assert atoma.base.get_sell_tax() is None
     assert pairs['HYPE++'].get_vault_protocol_rules().deposit_windowed
-    assert pairs['Lagoon'].get_vault_protocol_rules().deposit_requires_settlement_event
+    assert pairs['Lagoon'].get_vault_protocol_rules().deposit_queued
+    assert not pairs['Lagoon'].get_vault_protocol_rules().deposit_requires_settlement_event
     t3tris = pairs['T3tris']
     assert t3tris.is_async_vault() and t3tris.has_delayed_vault_redemption()
     assert t3tris.get_vault_protocol_rules().deposit_requires_settlement_event
