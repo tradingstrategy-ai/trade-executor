@@ -5,14 +5,19 @@ and execution also share the timing helper so per-run overrides affect both
 entry-horizon checks and the resulting settlement requests.
 """
 
+from __future__ import annotations
+
 import datetime
 from dataclasses import asdict, replace
+from typing import TYPE_CHECKING
 
 from eth_defi.erc_4626.core import ERC4626Feature
 
 from tradingstrategy.vault import VaultProtocolRules
-from tradeexecutor.state.identifier import TradingPairIdentifier
 from tradeexecutor.strategy.vault_protocol import atoma, autopool, d2, ipor, morpho
+
+if TYPE_CHECKING:
+    from tradeexecutor.state.identifier import TradingPairIdentifier
 
 
 #: Preserve historical waits for protocols lacking a positive metadata estimate.
@@ -112,7 +117,7 @@ def resolve_vault_protocol_rules(pair: TradingPairIdentifier) -> VaultProtocolRu
     # Lagoon and T3tris operators could have settled at different times if they
     # had seen the simulated deposit in the queue. Model their two-stage deposits
     # using the settlement estimate.
-    event_gated = ERC4626Feature.d2_like in features and not d2.has_synchronous_settlement(pair)
+    event_gated = ERC4626Feature.d2_like in features and not d2.is_hype_vault(pair)
     queued_deposit = pair.is_async_vault() or event_gated
     queued_redemption = pair.has_delayed_vault_redemption()
     fallback = next((delay.total_seconds() for feature, delay in VAULT_SETTLEMENT_DELAY_FALLBACKS.items()
@@ -189,7 +194,7 @@ def settlement_expectation(
     rules = pair.get_vault_protocol_rules() or resolve_vault_protocol_rules(pair)
     # Pair estimates are mutable request-time inputs, including values loaded by
     # translation. Refresh timing; persisted requests retain their original due time.
-    if pair.other_data.get("vault_estimated_settlement") is not None or d2.has_synchronous_settlement(pair):
+    if pair.other_data.get("vault_estimated_settlement") is not None or d2.is_hype_vault(pair):
         rules = resolve_vault_protocol_rules(pair)
     queued = rules.deposit_queued if is_buy else rules.redemption_queued
     if not queued:

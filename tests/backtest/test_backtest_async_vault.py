@@ -2043,3 +2043,21 @@ def test_alpha_model_values_broadcasted_async_requests():
         pm, pending_deposits_already_deducted=True,
     ) == pytest.approx(incremental_locked)
     assert va_pair.internal_id not in pending_only_model.raw_signals
+
+    # A pending top-up still pins its previously settled shares.
+    portfolio.open_positions[va_position.position_id] = portfolio.pending_positions.pop(va_position.position_id)
+    va_buy = _make_async_trade(
+        va_pair, 4, share_quantity,
+        started_at=START_AT,
+        executed_at=START_AT,
+        executed_quantity=share_quantity,
+        executed_price=float(FIXED_PRICE),
+        executed_reserve=Decimal(committed_usd),
+    )
+    va_position.trades[va_buy.trade_id] = va_buy
+    topup_model = AlphaModel(ts)
+    assert topup_model.carry_forward_non_redeemable_positions(
+        pm, pending_deposits_already_deducted=True,
+    ) == pytest.approx(2 * committed_usd)
+    assert topup_model.raw_signals[va_pair.internal_id].position_target == pytest.approx(2 * committed_usd)
+    assert calculate_portfolio_target_value(pm, 1.0) == pytest.approx(2 * committed_usd)

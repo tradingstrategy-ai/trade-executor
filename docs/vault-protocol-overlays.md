@@ -67,8 +67,10 @@ protocol-specific execution path.
   Price histories remain loaded and redemption checks remain operation-specific.
   Earlier NB04 results using assumed Growi admission predate this correction;
   they must not be described as results of the corrected engine.
-- D2 deposits use the historical settlement event gate and the existing
-  two-day grace period for deposits lacking observations. T3tris queues both
+- HYPE++ on Arbitrum settles accepted deposits and redemptions in the same
+  backtest cycle. The directional window checks still determine when each
+  operation can trade. Other D2 deposits use the historical settlement event
+  gate and the two-day grace period where observations are absent. T3tris queues both
   directions and uses its published positive settlement estimate or the global
   two-day default. T3tris `DepositsSettled` markers remain available for
   historical diagnostics. Live claimability comes from the protocol adapter.

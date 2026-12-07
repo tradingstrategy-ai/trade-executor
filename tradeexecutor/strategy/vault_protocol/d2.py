@@ -4,10 +4,15 @@ Actual availability always takes precedence. The bounded schedule preserves the
 research assumption only before collection began; it is never a live policy.
 """
 
+from __future__ import annotations
+
 import datetime
+from typing import TYPE_CHECKING
 
 from tradeexecutor.backtest.vault_windows import VaultWindowSchedule
-from tradeexecutor.state.identifier import TradingPairIdentifier
+
+if TYPE_CHECKING:
+    from tradeexecutor.state.identifier import TradingPairIdentifier
 
 #: Keep requests pending for the existing fourteen-day backtest assumption when
 #: metadata supplies no estimate, preventing immediate reuse of unsettled cash.
@@ -32,11 +37,11 @@ EARLY_SCHEDULE = VaultWindowSchedule(
 )
 
 
-def has_synchronous_settlement(pair: TradingPairIdentifier) -> bool:
+def is_hype_vault(pair: TradingPairIdentifier) -> bool:
     """Identify the reviewed HYPE++ deployment with synchronous in-window trades.
 
     :param pair: Vault pair whose deposit and redemption routes are being classified.
-    :return: Whether an accepted deposit or redemption settles in its transaction.
+    :return: Whether the pair represents the reviewed HYPE++ deployment.
     """
     return (pair.chain_id, pair.pool_address.lower()) == HYPE_VAULT
 
@@ -47,7 +52,7 @@ def early_window(pair: TradingPairIdentifier, timestamp: datetime.datetime | Non
     Call only when the historical flag, cap and restriction reason are unknown;
     this helper checks identity and dates, not the observation's contents.
     """
-    if timestamp is not None and (pair.chain_id, pair.pool_address.lower()) == HYPE_VAULT and HISTORY_START <= timestamp < HISTORY_END:
+    if timestamp is not None and HISTORY_START <= timestamp < HISTORY_END and is_hype_vault(pair):
         return EARLY_SCHEDULE
     return None
 
@@ -60,4 +65,4 @@ def unknown_deposit_is_closed(pair: TradingPairIdentifier, timestamp: datetime.d
     reconstruction provides no evidence about their opening schedules.
     """
     return (timestamp is not None and timestamp >= HISTORY_END
-            and (pair.chain_id, pair.pool_address.lower()) == HYPE_VAULT)
+            and is_hype_vault(pair))

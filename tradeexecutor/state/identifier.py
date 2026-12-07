@@ -26,6 +26,8 @@ from tradingstrategy.exchange import ExchangeType
 from tradeexecutor.utils.accuracy import sum_decimal, ensure_exact_zero, SUM_EPSILON
 from tradingstrategy.vault import VaultMetadata, VaultProtocolRules
 from tradeexecutor.state.types import JSONHexAddress, USDollarAmount, LeverageMultiplier, USDollarPrice, Percent
+from tradeexecutor.strategy.vault_protocol.d2 import is_hype_vault
+
 
 #: Asset unique id as a human-readable string.
 #:
@@ -1063,11 +1065,8 @@ class TradingPairIdentifier:
         features = self.get_vault_features()
         if features is None:
             return False
-        if ERC4626Feature.d2_like in features:
-            from tradeexecutor.strategy.vault_protocol.d2 import has_synchronous_settlement
-
-            if has_synchronous_settlement(self):
-                return False
+        if ERC4626Feature.d2_like in features and is_hype_vault(self):
+            return False
         if not features:
             return not is_generic_erc4626_protocol_slug(self.get_vault_protocol())
         # These managers mint shares immediately even when their withdrawal
@@ -1094,11 +1093,8 @@ class TradingPairIdentifier:
         features = self.get_vault_features()
         if features is None:
             return False
-        if ERC4626Feature.d2_like in features:
-            from tradeexecutor.strategy.vault_protocol.d2 import has_synchronous_settlement
-
-            if has_synchronous_settlement(self):
-                return False
+        if ERC4626Feature.d2_like in features and is_hype_vault(self):
+            return False
         if not features:
             return not is_generic_erc4626_protocol_slug(self.get_vault_protocol())
         return bool(features & DELAYED_VAULT_REDEMPTION_FEATURES)

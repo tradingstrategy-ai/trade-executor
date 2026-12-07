@@ -33,7 +33,7 @@ from tradeexecutor.strategy.execution_context import ExecutionContext, Execution
 from tradeexecutor.strategy.parameters import StrategyParameters
 from tradeexecutor.strategy.pandas_trader.indicator import IndicatorSet
 from tradeexecutor.strategy.vault_fee_data import validate_vault_fee_data
-from tradeexecutor.strategy.vault_protocol import enrich_vault_pair
+from tradeexecutor.strategy.vault_protocol import enrich_vault_pair, settlement_expectation
 from tradeexecutor.strategy.universe_model import UniverseOptions
 from tradeexecutor.testing.vault_protocol_universe import create_vault_protocol_universe
 
@@ -113,18 +113,34 @@ def test_loaded_protocol_rules_and_real_settlement() -> None:
     assert result.state.portfolio.get_total_equity() == pytest.approx(9995)
 
 
-def test_hype_settles_in_open_phases() -> None:
-    """An eligible HYPE++ order settles once without borrowing against closed windows."""
+@pytest.mark.parametrize("synthetic_deposit_window", [False, True])
+def test_hype_settles_in_open_phases(synthetic_deposit_window: bool) -> None:
+    """Verify that HYPE++ settles synchronously when the window permits a trade.
+
+    1. Prepare separate deposit and redemption windows and restore old queue rules.
+    2. Submit orders through the normal strategy cycle and check the available cash.
+    3. Verify that both orders fill on their request cycles.
+    """
+    # 1. Load the closed and directional windows.
     universe = create_vault_protocol_universe()
     pair = next(pair for pair in universe.iterate_pairs() if pair.get_vault_metadata().vault_name == "HYPE++")
-    start = datetime.datetime(2025, 4, 1)
+    start = datetime.datetime(2025, 4, 12)
+    restored = TradingPairIdentifier.from_json(pair.to_json())
+    restored.other_data["vault_protocol_rules"]["deposit_queued"] = True
+    restored.other_data["vault_protocol_rules"]["redemption_queued"] = True
+    for is_buy in (True, False):
+        assert settlement_expectation(restored, start, is_buy=is_buy) == (False, start)
+        zero_delay = {pair.pool_address.lower(): datetime.timedelta(0)}
+        assert settlement_expectation(restored, start, is_buy=is_buy, overrides=zero_delay) == (True, start)
+
     universe.vault_state = pd.DataFrame({
         "pair_id": pair.internal_id,
         "timestamp": pd.date_range(start, periods=4),
-        "deposits_open": [False, True, False, False],
+        "deposits_open": [None, None, False, False] if synthetic_deposit_window else [False, True, False, False],
         "redemption_open": [False, False, False, True],
     })
 
+    # 2. Submit eligible orders and check cash on each cycle.
     def decide(input: StrategyInput) -> list[TradeExecution]:
         manager = input.get_position_manager()
         portfolio = input.state.portfolio
@@ -156,6 +172,7 @@ def test_hype_settles_in_open_phases() -> None:
         parameters=StrategyParameters({"initial_cash": 10_000, "cycle_duration": CycleDuration.cycle_1d}),
         create_indicators=lambda timestamp, parameters, strategy_universe, execution_context: IndicatorSet(),
     )
+    # 3. Verify the execution time and resulting reserve.
     deposit, redemption = result.state.portfolio.get_all_trades()
     assert deposit.executed_at == deposit.opened_at == start + datetime.timedelta(days=1)
     assert redemption.executed_at == redemption.opened_at == start + datetime.timedelta(days=3)

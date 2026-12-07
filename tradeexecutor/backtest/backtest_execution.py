@@ -493,9 +493,9 @@ class BacktestExecution(ExecutionModel):
     def _requires_historical_deposit_settlement(pair: TradingPairIdentifier) -> bool:
         """Does a backtest deposit need historical settlement evidence?
 
-        D2 deposits remain event-gated when the historical
-        feed includes settlement observations. A two-day grace period is used
-        only when no observations exist at all.
+        D2 deployments other than the reviewed HYPE++ vault use the event
+        gate when the historical feed includes settlement observations. A
+        two-day grace period applies when the feed has no observations.
 
         The request records the requirement and the resolver checks it after
         the minimum delay. Lagoon and T3tris deposits use the estimate to
