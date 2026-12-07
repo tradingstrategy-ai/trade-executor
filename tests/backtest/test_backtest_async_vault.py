@@ -2010,6 +2010,20 @@ def test_alpha_model_values_broadcasted_async_requests():
     assert "pending_redemption_usd" not in va_signal.other_data
     assert vb_signal.other_data["pending_redemption_usd"] == pytest.approx(committed_usd)
 
+    assert "pending_deposit_usd" not in vb_signal.other_data
+    df = format_signals(alpha_model, signal_type="all")
+    va_row = df.loc[df.index.str.startswith("VA")].iloc[0]
+    vb_row = df.loc[df.index.str.startswith("VB")].iloc[0]
+    assert va_row["Pending deposit USD"] == pytest.approx(committed_usd)
+    assert va_row["Pending redemption USD"] == "-"
+    assert vb_row["Pending redemption USD"] == pytest.approx(committed_usd)
+    assert vb_row["Pending deposit USD"] == "-"
+
+    # 5. Equity counts the in-flight deposit; escrow-bound shares are not re-sellable.
+    assert portfolio.get_vault_settlement_pending_value() == pytest.approx(committed_usd)
+    assert portfolio.calculate_total_equity() == pytest.approx(2 * committed_usd)
+    assert float(vb_position.get_available_trading_quantity()) == pytest.approx(0.0)
+
     # NB13 uses a target that already excludes pending principal. The linked
     # position stays pinned, and moving the deposit to pending positions cannot
     # turn its reserve into fresh spending.
@@ -2024,19 +2038,8 @@ def test_alpha_model_values_broadcasted_async_requests():
 
     portfolio.pending_positions[va_position.position_id] = portfolio.open_positions.pop(va_position.position_id)
     assert calculate_portfolio_target_value(pm, 1.0) == pytest.approx(target)
-    assert alpha_model.carry_forward_non_redeemable_positions(
+    pending_only_model = AlphaModel(ts)
+    assert pending_only_model.carry_forward_non_redeemable_positions(
         pm, pending_deposits_already_deducted=True,
     ) == pytest.approx(incremental_locked)
-    assert "pending_deposit_usd" not in vb_signal.other_data
-    df = format_signals(alpha_model, signal_type="all")
-    va_row = df.loc[df.index.str.startswith("VA")].iloc[0]
-    vb_row = df.loc[df.index.str.startswith("VB")].iloc[0]
-    assert va_row["Pending deposit USD"] == pytest.approx(committed_usd)
-    assert va_row["Pending redemption USD"] == "-"
-    assert vb_row["Pending redemption USD"] == pytest.approx(committed_usd)
-    assert vb_row["Pending deposit USD"] == "-"
-
-    # 5. Equity counts the in-flight deposit; escrow-bound shares are not re-sellable.
-    assert portfolio.get_vault_settlement_pending_value() == pytest.approx(committed_usd)
-    assert portfolio.calculate_total_equity() == pytest.approx(2 * committed_usd)
-    assert float(vb_position.get_available_trading_quantity()) == pytest.approx(0.0)
+    assert va_pair.internal_id not in pending_only_model.raw_signals
