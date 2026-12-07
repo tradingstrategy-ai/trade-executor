@@ -2023,9 +2023,9 @@ def test_alpha_model_values_broadcasted_async_requests():
     assert portfolio.calculate_total_equity() == pytest.approx(2 * committed_usd)
     assert float(vb_position.get_available_trading_quantity()) == pytest.approx(0.0)
 
-    # NB13 uses a target that already excludes pending principal. The linked
-    # position stays pinned, and moving the deposit to pending positions cannot
-    # turn its reserve into fresh spending.
+    # The portfolio target already excludes pending principal. Keep the
+    # position pinned and the reserve committed when it moves to pending
+    # positions.
     target = calculate_portfolio_target_value(pm, 1.0)
     incremental_locked = alpha_model.carry_forward_non_redeemable_positions(
         pm, pending_deposits_already_deducted=True,
