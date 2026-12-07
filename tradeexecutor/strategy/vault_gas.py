@@ -2,6 +2,7 @@
 
 import datetime
 import logging
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Callable
@@ -10,11 +11,15 @@ from eth_defi.chain import CHAIN_GAS_TOKEN_TICKERS
 from eth_defi.gas import BlockType, estimate_gas_price
 from eth_defi.gasd_price import get_current_gas_token_price
 from requests.exceptions import RequestException
+from tabulate import tabulate
 from tradingstrategy.chain import ChainId
+from tradingstrategy.vault import VaultDepositPermission, VaultDepositStatus
 from web3.exceptions import Web3Exception
 
 from tradeexecutor.ethereum.web3config import Web3Config
 from tradeexecutor.state.identifier import TradingPairIdentifier
+from tradeexecutor.strategy.vault_closure import get_manual_deposit_closure
+from tradeexecutor.strategy.vault_gas_medians import PROTOCOL_MEDIAN_GAS_UNITS, PROTOCOL_MEDIAN_REFERENCE_COST_WEI
 
 logger = logging.getLogger(__name__)
 
@@ -164,8 +169,10 @@ class VaultGasRoute:
 class VaultGasBudget:
     """Opt-in investor gas limits for long-only vault rebalances.
 
-    Supply routes explicitly per pair ID and direction. A missing route leaves
-    the cost unknown, which matters for strategies that use wrapped execution.
+    Supply routes explicitly per pair ID and direction to use matching vault
+    observations. A missing or mismatched route still uses the protocol median
+    or zero. Medians are available for Ethereum and use direct-investor
+    observations, including when the strategy trades through a Safe.
     Mandatory sell IDs are cycle-specific strategy decisions.
     """
 
@@ -191,6 +198,80 @@ class VaultGasBudget:
         return min(caps, default=None)
 
 
+def warn_open_vaults_missing_entry_cost(pairs: Iterable[TradingPairIdentifier]) -> None:
+    """Warn once at universe construction for open vaults without observed entry gas.
+
+    This reports catalogue admission, including ignored pairs retained in the
+    universe. Strategies such as the DeFi ecosystem vault can call this after
+    translating and filtering their current universe.
+    """
+    rows = []
+    for pair in pairs:
+        if not pair.is_vault() or not pair.can_deposit() or get_manual_deposit_closure(pair) is not None:
+            continue
+        metadata = pair.get_vault_metadata()
+        if metadata is None or metadata.deposit_permission in (
+            VaultDepositPermission.whitelisted, VaultDepositPermission.unsupported_protocol,
+        ):
+            continue
+        if metadata.deposit_status != VaultDepositStatus.open and not (
+            metadata.deposit_status is None and metadata.deposit_permission == VaultDepositPermission.permissionless
+        ):
+            continue
+        observation = (pair.other_data or {}).get(VAULT_GAS_SNAPSHOT_KEY, {}).get("default", {}).get("entry")
+        if observation and (
+            all(type(step["chargeable_gas"]) is int and step["chargeable_gas"] >= 0 for step in observation["steps"])
+            or any(_is_raw_reference_cost(total["total_cost_raw"]) for total in observation.get("totals", []))
+        ):
+            continue
+        rows.append((pair.chain_id, pair.get_vault_protocol() or "unknown", pair.get_vault_name(), pair.pool_address))
+    if rows:
+        logger.warning(
+            "%d open vaults lack observed entry gas costs:\n%s",
+            len(rows), tabulate(rows, headers=("Chain", "Protocol", "Vault", "Address")),
+        )
+
+
+def estimate_protocol_median_gas_usd(
+    pair: TradingPairIdentifier,
+    direction: str,
+    quotes: VaultGasQuoteSnapshot,
+) -> Decimal | None:
+    """Price a fallback for AlphaModel when the vault's own route has no estimate.
+
+    Live estimates use the protocol's observed gas-unit median with the cycle's
+    Ethereum quote. The current model lacks rollup data fees. Replay uses a
+    median complete reference cost from the vault's own fee chain instead.
+    The current reference snapshot contains Ethereum observations.
+    """
+    chain_id = pair.chain_id
+    quote = quotes.by_chain.get(chain_id)
+    if quote is None or quote.token_usd is None:
+        return None
+
+    protocol = pair.get_vault_protocol()
+    if protocol:
+        # Older metadata may retain brackets around the unknown protocol label.
+        protocol = protocol.strip("<>")
+    index = 0 if direction == "entry" else 1
+    if quotes.use_reference_costs:
+        median_raw = PROTOCOL_MEDIAN_REFERENCE_COST_WEI.get(chain_id, {}).get(protocol, (None, None))[index]
+    elif chain_id == ChainId.ethereum.value and quote.raw_per_gas is not None:
+        gas = PROTOCOL_MEDIAN_GAS_UNITS.get(protocol, (None, None))[index]
+        median_raw = gas * quote.raw_per_gas if gas is not None else None
+    else:
+        return None
+
+    if median_raw is not None:
+        return Decimal(median_raw).scaleb(-18) * quote.token_usd
+    return None
+
+
+def _is_raw_reference_cost(raw: object) -> bool:
+    """Identify a complete native cost in the catalogue integer-string format."""
+    return isinstance(raw, str) and raw.isascii() and raw.isdecimal()
+
+
 def _estimate_reference_cost_usd(
     observation: dict,
     chain_id: int,
@@ -212,7 +293,7 @@ def _estimate_reference_cost_usd(
     if total["chain_id"] != chain_id or total["fee_asset"] not in (ticker, f"native:{chain_id}"):
         return None, "fee_chain_or_asset_mismatch"
     raw = total["total_cost_raw"]
-    if not isinstance(raw, str) or not raw.isascii() or not raw.isdecimal():
+    if not _is_raw_reference_cost(raw):
         return None, "reference_cost_unknown"
     if quote is None or quote.token_usd is None:
         return None, "gas_quote_unavailable"

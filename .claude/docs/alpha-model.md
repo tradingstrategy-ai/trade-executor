@@ -240,14 +240,25 @@ model rechecks buys after cash sizing. Diagnostic estimates and reasons are
 recorded under `signal.other_data["vault_gas_budget"]`. The offline
 [sample strategy](../../strategies/test_only/vault_rebalance_gas_example.py)
 uses mocked Ethereum metadata and fixed backtest prices. Live estimates use
-repriceable Ethereum routes. Missing routes, observations or fees leave the cost
-unknown. An unknown cost leaves the adjustment eligible unless a known gas
-leg already exceeds the cap. In backtests, use `collect_backtest_vault_gas_quotes()`
+repriceable Ethereum routes. In backtests, use `collect_backtest_vault_gas_quotes()`
 to combine fixed native-token USD prices with complete catalogue entry and
 exit costs. The catalogue snapshot is a constant assumption across the replay.
 The live collector uses current DefiLlama and RPC prices. This policy is for
 the synchronous model. Phase-aware parking and promotion need their own gas
 checks before using it.
+
+For each direction, use the vault's own estimate first, then the
+[catalogue protocol median](../../tradeexecutor/strategy/vault_gas_medians.py),
+then zero. The current median snapshot covers Ethereum for live decisions
+and backtests. Median costs use direct-investor observations, including
+when the strategy uses a different route. The model warns once per eligible
+signal per cycle when it needs a fallback. The cycle diagnostics keep the
+reason and the measured subtotal separately from the estimate. Call
+`warn_open_vaults_missing_entry_cost(universe.iterate_pairs())` after universe
+construction to report current catalogue gaps in one warning.
+The table reports catalogue admission, including ignored pairs retained in
+the universe. Run the [ECO smoke test](../../scripts/manual-defi-ecosystem-vault-gas.py)
+against the live catalogue to compare the same decision with the budget off and on.
 
 ## Trade generation
 

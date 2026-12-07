@@ -14,12 +14,14 @@ from tradingstrategy.chain import ChainId
 from tradeexecutor.backtest.backtest_pricing import BacktestPricing
 from tradeexecutor.backtest.vault_gas import collect_backtest_vault_gas_quotes
 from tradeexecutor.ethereum.web3config import Web3Config
+from tradeexecutor.state.identifier import TradingPairIdentifier
 from tradeexecutor.state.state import State
 from tradeexecutor.strategy import vault_gas
 from tradeexecutor.strategy.alpha_model import AlphaModel, TradingPairSignalFlags
 from tradeexecutor.strategy.execution_context import unit_test_execution_context
 from tradeexecutor.strategy.fixed_size_risk import FixedSizeRiskModel
 from tradeexecutor.strategy.pandas_trader.strategy_input import StrategyInput
+from tradeexecutor.strategy.redemption import DepositCheckResult, DepositCheckStage
 from tradeexecutor.strategy.strategy_module import read_strategy_module
 from tradeexecutor.strategy.trading_strategy_universe import TradingStrategyUniverse
 from tradeexecutor.strategy.vault_gas import (
@@ -28,6 +30,7 @@ from tradeexecutor.strategy.vault_gas import (
     collect_live_vault_gas_quotes,
     collect_vault_gas_quotes,
     estimate_vault_gas_usd,
+    warn_open_vaults_missing_entry_cost,
 )
 from tradeexecutor.testing.synthetic_exchange_data import generate_simple_routing_model
 from tradeexecutor.testing.unit_test_trader import UnitTestTrader
@@ -312,3 +315,107 @@ def test_sample_applies_tvl_floor_to_top_ups_only() -> None:
     reduction, = strategy.decide_trades(input)
     assert reduction.is_sell()
     assert reduction.get_planned_value() == pytest.approx(100)
+
+
+@pytest.mark.parametrize("fallback", ["live_median", "reference_median", "zero"])
+def test_unmeasured_entry_uses_median_then_zero(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    fallback: str,
+) -> None:
+    """Missing entry data should neither hide gas costs nor warn for closed vaults.
+
+    1. Load a closed and an open vault that both lack a measured entry cost.
+    2. Verify the universe reports only the open vault in a single warning.
+    3. Check decision-time admission and use the median or zero for the open buy.
+    """
+    # 1. Load a closed and an open vault that both lack a measured entry cost.
+    open_entry = mock_ipor_vault_entry()
+    open_entry["transaction_costs"]["default"].pop("entry")
+    if fallback == "reference_median":
+        open_entry["protocol_slug"] = "<protocol-not-yet-identified>"
+    closed_entry = mock_ipor_vault_entry()
+    closed_entry["transaction_costs"]["default"].pop("entry")
+    closed_entry.update(
+        address="0x" + "6" * 40,
+        share_token_address="0x" + "6" * 40,
+        name="Closed IPOR",
+        protocol_slug=open_entry["protocol_slug"],
+        deposit_status="closed",
+        deposit_closed_reason="Vault closed for deposits",
+    )
+    input = _make_input(create_mock_vault_gas_universe([open_entry, closed_entry]), cash=1_000)
+    pairs = {pair.pool_address: pair for pair in input.strategy_universe.iterate_pairs()}
+    open_pair = pairs[open_entry["address"]]
+    closed_pair = pairs[closed_entry["address"]]
+
+    # 2. Verify the universe reports only the open vault in a single warning.
+    warn_open_vaults_missing_entry_cost(pairs.values())
+    messages = [record.getMessage() for record in caplog.records if record.name == vault_gas.__name__]
+    universe_warning, = messages
+    assert open_pair.pool_address in universe_warning
+    assert closed_pair.pool_address not in universe_warning
+    caplog.clear()
+
+    # 3. Check decision-time admission and use the median or zero for the open buy.
+    if fallback == "reference_median":
+        # Replay the legacy label against the real catalogue median. The cap
+        # below scales with the snapshot so refreshing the table keeps the test valid.
+        quotes = collect_backtest_vault_gas_quotes(TIMESTAMP, {1})
+        entry_wei, _ = vault_gas.PROTOCOL_MEDIAN_REFERENCE_COST_WEI[1]["protocol-not-yet-identified"]
+        expected_entry = float(Decimal(entry_wei).scaleb(-18) * 2_000)
+    else:
+        # Use controlled live observations to exercise both precedence outcomes.
+        quotes = collect_vault_gas_quotes(TIMESTAMP, {1}, mock_native_token_usd, mock_gas_rate)
+        if fallback == "live_median":
+            monkeypatch.setitem(vault_gas.PROTOCOL_MEDIAN_GAS_UNITS, "ipor-fusion", (500_000, 900_000))
+            expected_entry = .04
+        else:
+            monkeypatch.delitem(vault_gas.PROTOCOL_MEDIAN_GAS_UNITS, "ipor-fusion", raising=False)
+            expected_entry = 0.
+    # Return custody admission evidence without a live account or RPC. This
+    # verifies the signal warning respects the decision-time check.
+    admission_checks = Counter()
+
+    def check_deposit(timestamp: datetime.datetime, pair: TradingPairIdentifier, *, stage: DepositCheckStage) -> DepositCheckResult:
+        admission_checks[pair.internal_id] += 1
+        return DepositCheckResult(timestamp=timestamp, stage=stage, can_deposit=pair == open_pair)
+
+    monkeypatch.setattr(input.pricing_model, "check_deposit", check_deposit)
+    alpha = AlphaModel(TIMESTAMP)
+    for pair in pairs.values():
+        alpha.set_signal(pair, 1.0)
+    alpha.select_top_signals(2)
+    alpha.assign_weights()
+    alpha.normalise_weights(
+        investable_equity=1_000.,
+        size_risk_model=FixedSizeRiskModel(input.pricing_model, per_position_cap=200.),
+        max_positions=2,
+    )
+    alpha.calculate_target_positions(input.get_position_manager())
+    budget = VaultGasBudget(
+        max_usd=.08 + (expected_entry / 2 if expected_entry else .02),
+        routes={pair.internal_id: {"entry": DIRECT, "exit": DIRECT} for pair in pairs.values()},
+    )
+    trades = alpha.generate_rebalance_trades_and_triggers(
+        input.get_position_manager(), cap_buys_to_sync_cash=True, vault_gas_budget=budget, vault_gas_quotes=quotes,
+    )
+    diagnostics = alpha.signals[open_pair.internal_id].other_data["vault_gas_budget"]
+    assert diagnostics["exit_usd"] == pytest.approx(.08)
+    assert diagnostics["known_cost_usd"] == pytest.approx(.08)
+    assert diagnostics["entry_usd"] == pytest.approx(expected_entry)
+    assert diagnostics["estimated_usd"] == pytest.approx(.08 + expected_entry)
+    if fallback != "zero":
+        assert trades == []
+        assert diagnostics["protocol_median"] == {"entry": "observation_missing"}
+        assert diagnostics["outcome"] == "suppressed"
+    else:
+        trade, = trades
+        assert trade.is_buy() and trade.pair == open_pair
+        assert diagnostics["unknown"] == {"entry": "observation_missing"}
+        assert diagnostics["outcome"] == "allowed"
+    assert admission_checks == {open_pair.internal_id: 1, closed_pair.internal_id: 1}
+    unknown_warning, = [record.getMessage() for record in caplog.records if "has unknown gas costs" in record.getMessage()]
+    assert open_pair.pool_address in unknown_warning
+    if fallback == "zero":
+        assert "Zero used for {'entry': 'observation_missing'}" in unknown_warning
