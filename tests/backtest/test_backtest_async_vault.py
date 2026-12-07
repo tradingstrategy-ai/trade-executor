@@ -940,12 +940,8 @@ def test_backtest_async_vault_settlement_due_defaults() -> None:
 
 
 @pytest.mark.timeout(300)
-@pytest.mark.parametrize("feature", [
-    ERC4626Feature.d2_like,
-    ERC4626Feature.t3tris_like,
-])
-def test_backtest_protocol_deposit_requires_historical_settlement_event(feature: ERC4626Feature) -> None:
-    """D2 and T3tris deposits need both delay and event evidence.
+def test_backtest_d2_deposit_requires_historical_settlement_event() -> None:
+    """D2 deposits need both delay and event evidence.
 
     The request on 1 January has passed its two-day delay before the historical
     event on 4 January. It must remain in the queue until that event is visible;
@@ -957,7 +953,7 @@ def test_backtest_protocol_deposit_requires_historical_settlement_event(feature:
     """
     # 1. Build a queued vault with an old event and a later qualifying event.
     strategy_universe, pairs = _make_multi_vault_universe([
-        ("VQUEUE", "0x" + "f1" * 20, {feature}),
+        ("VQUEUE", "0x" + "f1" * 20, {ERC4626Feature.d2_like}),
     ])
     pair = pairs["VQUEUE"]
     old_event = START_AT - datetime.timedelta(days=1)
@@ -996,11 +992,7 @@ def test_backtest_protocol_deposit_requires_historical_settlement_event(feature:
 
 
 @pytest.mark.timeout(300)
-@pytest.mark.parametrize("feature", [
-    ERC4626Feature.d2_like,
-    ERC4626Feature.t3tris_like,
-])
-def test_backtest_protocol_deposit_without_observations_uses_grace_period(feature: ERC4626Feature) -> None:
+def test_backtest_d2_deposit_without_observations_uses_grace_period() -> None:
     """No observed settlement history falls back to estimate plus two days.
 
     A vault with *some* historical observations remains evidence-gated. This
@@ -1013,7 +1005,7 @@ def test_backtest_protocol_deposit_without_observations_uses_grace_period(featur
     """
     # 1. Build a queued vault without settlement observations.
     strategy_universe, pairs = _make_multi_vault_universe([
-        ("VQUEUE", "0x" + "f2" * 20, {feature}),
+        ("VQUEUE", "0x" + "f2" * 20, {ERC4626Feature.d2_like}),
     ])
     pair = pairs["VQUEUE"]
 
@@ -1052,12 +1044,13 @@ def test_backtest_protocol_deposit_without_observations_uses_grace_period(featur
 
 
 @pytest.mark.parametrize("legacy_event_gate", [False, True])
-def test_backtest_lagoon_deposit_settles_at_estimated_time(legacy_event_gate: bool) -> None:
-    """Lagoon settles after its published delay, including requests from older states."""
+@pytest.mark.parametrize("feature", [ERC4626Feature.lagoon_like, ERC4626Feature.t3tris_like])
+def test_backtest_deposit_settles_at_estimated_time(feature: ERC4626Feature, legacy_event_gate: bool) -> None:
+    """Lagoon and T3tris settle after their estimates, including older requests."""
     universe, pairs = _make_multi_vault_universe([
-        ("VLAG", "0x" + "ee" * 20, {ERC4626Feature.lagoon_like}),
+        ("VEST", "0x" + "ee" * 20, {feature}),
     ])
-    pair = universe.get_pair_by_id(pairs["VLAG"].internal_id)
+    pair = universe.get_pair_by_id(pairs["VEST"].internal_id)
     estimated_delay = datetime.timedelta(days=3)
     pair.other_data["vault_estimated_settlement"] = estimated_delay
     old_event = START_AT - datetime.timedelta(days=1)
@@ -1092,22 +1085,16 @@ def test_backtest_lagoon_deposit_settles_at_estimated_time(legacy_event_gate: bo
 def test_backtest_t3tris_round_trip_without_overrides() -> None:
     """T3tris metadata must queue both directions without a forced async override.
 
-    1. Load T3tris-only features with an estimate and deposit settlement history.
+    1. Load T3tris-only features with an estimate and an empty settlement history.
     2. Request a deposit and a later redemption through normal strategy execution.
-    3. Check deposit evidence, delayed exit cash and the final wallet balances.
+    3. Check both settlement times, delayed exit cash and the final wallet balances.
     """
-    # 1. Load T3tris-only features with an estimate and deposit settlement history.
+    # 1. Load T3tris-only features with an estimate and an empty settlement history.
     universe, pairs = _make_multi_vault_universe([
         ("VT3", "0x" + "f3" * 20, {ERC4626Feature.t3tris_like}),
     ])
     pair = universe.get_pair_by_id(pairs["VT3"].internal_id)
     pair.other_data["vault_estimated_settlement"] = SETTLEMENT_DELAY
-    event_at = START_AT + datetime.timedelta(days=3)
-    universe.vault_state = pd.DataFrame([
-        dict(timestamp=START_AT + datetime.timedelta(days=day), pair_id=pair.internal_id,
-             address=pair.pool_address, vault_settlement_at=START_AT + datetime.timedelta(days=day))
-        for day in (1, 3)
-    ])
 
     # 2. Request a deposit and a later redemption through normal strategy execution.
     def decide(input: StrategyInput) -> list[TradeExecution]:
@@ -1123,11 +1110,10 @@ def test_backtest_t3tris_round_trip_without_overrides() -> None:
 
     state, _, _ = _run(universe, decide=decide, delay_overrides={})
 
-    # 3. Check deposit evidence, delayed exit cash and the final wallet balances.
+    # 3. Check both settlement times, delayed exit cash and the final wallet balances.
     buy, sell = list(state.portfolio.get_all_trades())
     assert buy.is_success() and sell.is_success()
-    assert buy.executed_at == event_at
-    assert buy.other_data["vault_settlement_historical_event_at"] == event_at.isoformat()
+    assert buy.executed_at == buy.opened_at + SETTLEMENT_DELAY
     assert sell.executed_at == sell.opened_at + SETTLEMENT_DELAY
     assert not sell.other_data.get("vault_settlement_historical_event_required")
     assert state.portfolio.get_cash() == pytest.approx(INITIAL_DEPOSIT)

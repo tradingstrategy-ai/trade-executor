@@ -91,7 +91,7 @@ def fix_sell_token_amount(
 #: window never spans a full cycle and the queue dynamics stay invisible.
 DEFAULT_VAULT_SETTLEMENT_DELAY = datetime.timedelta(days=2)
 
-#: Grace period after an expected D2 or Lagoon deposit settlement. If the
+#: Grace period after an expected D2 deposit settlement. If the
 #: historical feed contains no settlement observations for the vault at all,
 #: settle after this grace period instead of permanently stranding capital.
 NO_HISTORICAL_SETTLEMENT_OBSERVATION_GRACE_PERIOD = datetime.timedelta(days=2)
@@ -493,13 +493,13 @@ class BacktestExecution(ExecutionModel):
     def _requires_historical_deposit_settlement(pair: TradingPairIdentifier) -> bool:
         """Does a backtest deposit need historical settlement evidence?
 
-        D2 and T3tris deposits remain event-gated when the historical
+        D2 deposits remain event-gated when the historical
         feed includes settlement observations. A two-day grace period is used
         only when no observations exist at all.
 
         The request records the requirement and the resolver checks it after
-        the minimum delay. Lagoon deposits use the estimate to settle their
-        queue, and redemptions follow their direction-specific timing.
+        the minimum delay. Lagoon and T3tris deposits use the estimate to
+        settle their queues, and redemptions follow their direction-specific timing.
 
         :param pair:
             Pair being checked for simulated deposit settlement.

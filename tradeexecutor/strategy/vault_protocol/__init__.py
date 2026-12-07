@@ -109,10 +109,10 @@ def resolve_vault_protocol_rules(pair: TradingPairIdentifier) -> VaultProtocolRu
         ERC4626Feature.atoma_like in features
         and atoma.fee_profile(pair.chain_id, pair.pool_address, 0, redemption_fee) == "atoma_standard_exit"
     )
-    # A Lagoon curator could have run settlement on a different schedule if
-    # they had seen the simulated deposit in the queue. Model the request
-    # using the settlement estimate and retain Lagoon's two-stage flow.
-    event_gated = bool(features & {ERC4626Feature.d2_like, ERC4626Feature.t3tris_like})
+    # Lagoon and T3tris operators could have settled at different times if they
+    # had seen the simulated deposit in the queue. Model their two-stage deposits
+    # using the settlement estimate.
+    event_gated = ERC4626Feature.d2_like in features
     queued_deposit = pair.is_async_vault() or event_gated
     queued_redemption = pair.has_delayed_vault_redemption()
     fallback = next((delay.total_seconds() for feature, delay in VAULT_SETTLEMENT_DELAY_FALLBACKS.items()

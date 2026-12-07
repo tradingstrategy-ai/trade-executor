@@ -62,7 +62,7 @@ def test_loaded_protocol_rules_and_real_settlement() -> None:
     assert not pairs['Lagoon'].get_vault_protocol_rules().deposit_requires_settlement_event
     t3tris = pairs['T3tris']
     assert t3tris.is_async_vault() and t3tris.has_delayed_vault_redemption()
-    assert t3tris.get_vault_protocol_rules().deposit_requires_settlement_event
+    assert not t3tris.get_vault_protocol_rules().deposit_requires_settlement_event
     assert t3tris.get_vault_protocol_rules().deposit_delay_seconds == 259200
     assert t3tris.get_vault_protocol_rules().redemption_delay_seconds == 259200
     restored = TradingPairIdentifier.from_json(t3tris.to_json())

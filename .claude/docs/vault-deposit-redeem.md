@@ -465,17 +465,18 @@ does not reliably express a new deposit request for Lagoon, Morpho V2 or
 Yearn. Backtests therefore keep those protocols open by default until their
 readers expose a protocol-specific admission signal; other vaults still honour
 an explicit closed marker or a zero hard cap. D2, Lagoon and T3tris deposits
-use the two-stage flow in backtests. Lagoon settles on the first resolver cycle
-at or after the request timestamp plus the settlement estimate, subject to the
-existing override and default precedence. The Lagoon curator could have
-settled at a different time if they had seen the simulated deposit in the queue.
+use the two-stage flow in backtests. Lagoon and T3tris settle on the first
+resolver cycle at or after the request timestamp plus the settlement estimate,
+subject to the existing override and default precedence. Their operators
+could have settled at a different time if they had seen the simulated deposit
+in the queue.
 
-D2 and T3tris use their reported `estimated_settlement` as a minimum delay.
-D2 uses a documented 14-day fallback when the estimate is absent. If the
-historical feed contains observations, a qualifying event must follow the
-request and meet the minimum delay. An empty feed uses the delay plus a
-conservative two-day grace period, recorded on the trade. Plutus deposits are
-synchronous. The 14-day Plutus fallback applies to delayed Hedge exits.
+D2 uses its reported `estimated_settlement` as a minimum delay, with a
+documented 14-day fallback when the estimate is absent. If the historical
+feed contains observations, a qualifying event must follow the request and
+meet the minimum delay. An empty feed uses the delay plus a conservative
+two-day grace period, recorded on the trade. Plutus deposits are synchronous.
+The 14-day Plutus fallback applies to delayed Hedge exits.
 
 Upshift's positive `estimated_settlement` is honoured for delayed redemptions;
 without a positive estimate it retains the default delay. NB05 supplies NEMO's
@@ -504,7 +505,7 @@ The simulation mirrors the live lifecycle:
   the input for later settlement.
 - On each later cycle the backtest's settlement resolver (the same hook the
   live runner calls) settles every ordinary async trade whose due time has
-  arrived. D2 and T3tris deposits additionally follow the historical
+  arrived. D2 deposits additionally follow the historical
   settlement-evidence rule above. The earliest a trade can settle is the *next*
   cycle, even with a zero delay, because requests are created after the resolver
   step within a cycle.
