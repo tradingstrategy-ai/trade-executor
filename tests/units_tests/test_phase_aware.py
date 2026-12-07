@@ -107,10 +107,14 @@ class _StubSignal:
     position_adjust_ignored: bool = False
     flags: set = dataclasses.field(default_factory=set)
     other_data: dict = dataclasses.field(default_factory=dict)
-    deposit_check_results: list = dataclasses.field(default_factory=list)
+    deposit_check_results: list[DepositCheckResult] = dataclasses.field(default_factory=list)
 
-    def set_deposit_check_result(self, result) -> None:
+    def set_deposit_check_result(self, result: DepositCheckResult) -> None:
         self.deposit_check_results.append(result)
+
+    def get_deposit_check_result(self, stage: DepositCheckStage) -> DepositCheckResult | None:
+        """Let the skip hook reuse a deposit check saved during sizing."""
+        return next((result for result in reversed(self.deposit_check_results) if result.stage == stage), None)
 
 
 @dataclasses.dataclass

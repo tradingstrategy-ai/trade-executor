@@ -483,8 +483,9 @@ def estimate_vault_gas_usd(
     supports repricing observed chargeable units. Replay accepts a complete
     reference fee from the selected catalogue snapshot.
 
-    :param trade_size: Proposed trade amount in USD for the caller's live route
-        quoter. The size is part of the cache key because it can change calldata.
+    :param trade_size: Trade amount in USD supplied to a live route quoter.
+        Use the entire redemption value for a full close. The size is part of
+        the cache key because it can change calldata.
     """
     if route is None:
         return None, "execution_route_unknown"

@@ -2918,6 +2918,15 @@ class AlphaModel:
         :py:meth:`generate_rebalance_trades_and_triggers` calls this again for
         buys after cash sizing, when the final position may be smaller.
 
+        The gas-budget examples use catalogue fees. The ECO smoke test starts
+        with an empty portfolio, and the offline IPOR example keeps a fixed
+        signal. The full-close regression deselects the holding.
+
+        Live route quoting is currently exercised in tests. Before wiring it
+        into a strategy with small non-zero targets, use the actual close size
+        and exit direction when :py:meth:`_is_full_close_target` applies. The
+        target adjustment can describe a partial sale or a buy in that case.
+
         :param position_manager: Provides current vault metadata for deselected holdings.
         :param budget: The strategy's caps and measured routes for this cycle.
         :param quotes: Prices captured once for the current decision cycle.
@@ -2931,6 +2940,8 @@ class AlphaModel:
             pair = signal.synthetic_pair or signal.pair
             if not adjust or signal.position_adjust_ignored or signal.carry_forward_position or not pair.is_vault():
                 continue
+            # Deselection gives the holding a zero target, so the negative
+            # adjustment already represents the entire redemption.
             is_sell = adjust < 0
             if is_sell and (buys_only or signal.pair.internal_id in budget.mandatory_sell_pair_ids):
                 continue
@@ -2965,6 +2976,8 @@ class AlphaModel:
             unknown = {}
             known_cost = Decimal(0)
             for direction in directions:
+                # Catalogue estimates are fixed by route and direction.
+                # Only a live route quoter uses the adjustment amount.
                 cost, reason = estimate_vault_gas_usd(pair, routes.get(direction), direction, quotes, trade_size=abs(adjust))
                 if cost is None:
                     unknown[direction] = reason
