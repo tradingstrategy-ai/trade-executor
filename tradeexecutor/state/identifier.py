@@ -26,6 +26,8 @@ from tradingstrategy.exchange import ExchangeType
 from tradeexecutor.utils.accuracy import sum_decimal, ensure_exact_zero, SUM_EPSILON
 from tradingstrategy.vault import VaultMetadata, VaultProtocolRules
 from tradeexecutor.state.types import JSONHexAddress, USDollarAmount, LeverageMultiplier, USDollarPrice, Percent
+from tradeexecutor.strategy.vault_protocol import has_synchronous_settlement_override
+
 
 #: Asset unique id as a human-readable string.
 #:
@@ -88,11 +90,11 @@ ASYNC_VAULT_FEATURES = {
 }
 
 
-#: Vault feature flags whose redemption cash must not fund a same-cycle buy.
+#: Feature-based fallback for vaults whose redemption cash is delayed.
 #:
-#: D2, Atoma and Gains redemptions are bounded by epoch windows and Ember
-#: redemptions require operator fulfilment. Their deposits remain synchronous, so they
-#: intentionally do not belong to :py:data:`ASYNC_VAULT_FEATURES`.
+#: D2, Atoma and Gains redemptions can be restricted by epoch windows, and
+#: Ember redemptions require operator fulfilment. Reviewed synchronous
+#: deployments take precedence through the vault overlay dispatcher.
 #: Nova Markets inherits the Gains epoch manager; Accountable also deposits
 #: synchronously but defers exit proceeds. Plutus Hedge is covered by its
 #: additional ERC-7540 flag, while Dolomite's Plutus-only flags remain synchronous.
@@ -1053,12 +1055,14 @@ class TradingPairIdentifier:
         the deposit manager's capabilities rather than this planning category.
 
         :return:
-            True if the pair is a vault whose feature flags mark a
-            deposit request/claim queue. With known-empty features, any slug
-            other than an explicit generic ERC-4626 marker (including a missing
-            slug) retains the queued fallback. Missing features return false.
+            True if the vault's feature flags require a deposit queue after
+            applying the reviewed synchronous overrides. With known-empty
+            features, a missing or non-generic protocol slug requires a queue.
+            Missing features return false.
         """
         if not self.is_vault():
+            return False
+        if has_synchronous_settlement_override(self):
             return False
         features = self.get_vault_features()
         if features is None:
@@ -1080,11 +1084,14 @@ class TradingPairIdentifier:
         used for allocation cash accounting, not to choose the live protocol
         adapter.
 
-        This also selects delayed backtest execution and affects satellite
-        bridging. It is not a live claimability check or a per-vault timing
-        model. Backtests use existing delay estimates and overrides.
+        Reviewed synchronous overrides take precedence over feature flags.
+        This classification feeds allocation and satellite bridge planning.
+        Actual claimability comes from the protocol adapter. Backtests apply
+        their delay estimates and overrides separately.
         """
         if not self.is_vault():
+            return False
+        if has_synchronous_settlement_override(self):
             return False
         features = self.get_vault_features()
         if features is None:

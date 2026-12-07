@@ -33,7 +33,7 @@ from tradeexecutor.strategy.execution_context import ExecutionContext, Execution
 from tradeexecutor.strategy.parameters import StrategyParameters
 from tradeexecutor.strategy.pandas_trader.indicator import IndicatorSet
 from tradeexecutor.strategy.vault_fee_data import validate_vault_fee_data
-from tradeexecutor.strategy.vault_protocol import enrich_vault_pair
+from tradeexecutor.strategy.vault_protocol import enrich_vault_pair, settlement_expectation
 from tradeexecutor.strategy.universe_model import UniverseOptions
 from tradeexecutor.testing.vault_protocol_universe import create_vault_protocol_universe
 
@@ -58,10 +58,11 @@ def test_loaded_protocol_rules_and_real_settlement() -> None:
     assert atoma.get_sell_tax() == pytest.approx(0.005)
     assert atoma.base.get_sell_tax() is None
     assert pairs['HYPE++'].get_vault_protocol_rules().deposit_windowed
-    assert pairs['Lagoon'].get_vault_protocol_rules().deposit_requires_settlement_event
+    assert pairs['Lagoon'].get_vault_protocol_rules().deposit_queued
+    assert not pairs['Lagoon'].get_vault_protocol_rules().deposit_requires_settlement_event
     t3tris = pairs['T3tris']
     assert t3tris.is_async_vault() and t3tris.has_delayed_vault_redemption()
-    assert t3tris.get_vault_protocol_rules().deposit_requires_settlement_event
+    assert not t3tris.get_vault_protocol_rules().deposit_requires_settlement_event
     assert t3tris.get_vault_protocol_rules().deposit_delay_seconds == 259200
     assert t3tris.get_vault_protocol_rules().redemption_delay_seconds == 259200
     restored = TradingPairIdentifier.from_json(t3tris.to_json())
@@ -110,6 +111,77 @@ def test_loaded_protocol_rules_and_real_settlement() -> None:
     assert float(sell.executed_reserve) == pytest.approx(995)
     assert float(sell.other_data[FEE_KEY]['realised']['exit_fee']) == pytest.approx(5)
     assert result.state.portfolio.get_total_equity() == pytest.approx(9995)
+
+
+@pytest.mark.parametrize("synthetic_deposit_window", [False, True])
+def test_hype_settles_in_open_phases(synthetic_deposit_window: bool) -> None:
+    """Verify that HYPE++ settles synchronously when the window permits a trade.
+
+    1. Prepare separate deposit and redemption windows and restore old queue rules.
+    2. Submit orders through the normal strategy cycle and check the available cash.
+    3. Verify that both orders fill on their request cycles.
+    """
+    # 1. Load the closed and directional windows.
+    universe = create_vault_protocol_universe()
+    pair = next(pair for pair in universe.iterate_pairs() if pair.get_vault_metadata().vault_name == "HYPE++")
+    start = datetime.datetime(2025, 4, 12)
+    restored = TradingPairIdentifier.from_json(pair.to_json())
+    restored.other_data["vault_protocol_rules"]["deposit_queued"] = True
+    restored.other_data["vault_protocol_rules"]["redemption_queued"] = True
+    for candidate in (pair, restored):
+        assert not candidate.is_async_vault()
+        assert not candidate.has_delayed_vault_redemption()
+    for is_buy in (True, False):
+        assert settlement_expectation(restored, start, is_buy=is_buy) == (False, start)
+        zero_delay = {pair.pool_address.lower(): datetime.timedelta(0)}
+        assert settlement_expectation(restored, start, is_buy=is_buy, overrides=zero_delay) == (True, start)
+
+    universe.vault_state = pd.DataFrame({
+        "pair_id": pair.internal_id,
+        "timestamp": pd.date_range(start, periods=4),
+        "deposits_open": [None, None, False, False] if synthetic_deposit_window else [False, True, False, False],
+        "redemption_open": [False, False, False, True],
+    })
+
+    # 2. Submit eligible orders and check cash on each cycle.
+    def decide(input: StrategyInput) -> list[TradeExecution]:
+        manager = input.get_position_manager()
+        assert not manager.is_async_vault_sell_pair(pair)
+        portfolio = input.state.portfolio
+        position = manager.get_current_position_for_pair(pair)
+        if position is None:
+            if manager.pricing_model.can_deposit(input.timestamp, pair) and not portfolio.closed_positions:
+                return manager.open_spot(pair, value=1_000)
+            assert portfolio.get_cash() == pytest.approx(10_000)
+        else:
+            assert portfolio.get_cash() == pytest.approx(9_000)
+            assert portfolio.get_vault_settlement_pending_value() == 0
+            if manager.pricing_model.check_redemption(input.timestamp, pair).can_redeem:
+                return manager.close_spot_position(position)
+        return []
+
+    result = run_backtest_inline(
+        start_at=start,
+        end_at=start + datetime.timedelta(days=6),
+        client=None,
+        universe=universe,
+        decide_trades=decide,
+        cycle_duration=CycleDuration.cycle_1d,
+        initial_deposit=10_000,
+        trade_routing=TradeRouting.user_supplied_routing_model,
+        routing_model=BacktestRoutingIgnoredModel(pair.quote.address),
+        mode=ExecutionMode.unit_testing,
+        allow_missing_fees=True,
+        engine_version="0.5",
+        parameters=StrategyParameters({"initial_cash": 10_000, "cycle_duration": CycleDuration.cycle_1d}),
+        create_indicators=lambda timestamp, parameters, strategy_universe, execution_context: IndicatorSet(),
+    )
+    # 3. Verify the execution time and resulting reserve.
+    deposit, redemption = result.state.portfolio.get_all_trades()
+    assert deposit.executed_at == deposit.opened_at == start + datetime.timedelta(days=1)
+    assert redemption.executed_at == redemption.opened_at == start + datetime.timedelta(days=3)
+    assert not any(trade.other_data.get("vault_async_flow") for trade in (deposit, redemption))
+    assert result.state.portfolio.get_cash() == pytest.approx(10_000)
 
 
 def test_fee_override_and_observed_window_boundary() -> None:
@@ -204,19 +276,23 @@ def test_other_d2_unknown_history_keeps_existing_policy() -> None:
 
     1. Load HYPE++ and a second D2 identity with no availability samples.
     2. Query deposits before and after the HYPE++ cutoff.
-    3. Confirm only HYPE++ is refused after the cutoff.
+    3. Confirm HYPE++ alone is refused and the other route keeps its event gate.
     """
     # 1. Load HYPE++ and a second D2 identity with no availability samples.
     universe = create_vault_protocol_universe()
     hype = next(p for p in universe.iterate_pairs() if p.get_vault_metadata().vault_name == 'HYPE++')
-    other = replace(hype, pool_address='0x' + '9' * 40)
+    other = replace(hype, pool_address='0x' + '9' * 40, other_data=hype.other_data.copy())
     pricing = BacktestPricing(universe.data_universe.candles,
         BacktestRoutingIgnoredModel(universe.reserve_assets[0].address), pairs=universe.data_universe.pairs)
     # 2. Query deposits before and after the HYPE++ cutoff.
     assert pricing.can_deposit(datetime.datetime(2025, 1, 1), other)
     assert pricing.can_deposit(datetime.datetime(2027, 1, 1), other)
-    # 3. Confirm only HYPE++ is refused after the cutoff.
+    # 3. Confirm HYPE++ alone is refused and the other route keeps its event gate.
     assert not pricing.can_deposit(datetime.datetime(2027, 1, 1), hype)
+    enrich_vault_pair(other)
+    assert other.get_vault_protocol_rules().deposit_requires_settlement_event
+    assert not other.is_async_vault()
+    assert other.has_delayed_vault_redemption()
 
 
 def test_invalid_fee_enrichment_does_not_add_global_assertion() -> None:

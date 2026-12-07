@@ -24,6 +24,7 @@ from tradeexecutor.backtest.backtest_execution import NO_HISTORICAL_SETTLEMENT_O
 from tradeexecutor.backtest.backtest_pricing import BacktestPricing
 from tradeexecutor.backtest.backtest_runner import run_backtest_inline
 from tradeexecutor.cli.loop import ExecutionTestHook
+from tradeexecutor.exchange_account.allocation import calculate_portfolio_target_value
 from tradeexecutor.state.identifier import AssetIdentifier, TradingPairIdentifier, TradingPairKind
 from tradeexecutor.state.position import TradingPosition
 from tradeexecutor.state.reserve import ReservePosition
@@ -940,13 +941,8 @@ def test_backtest_async_vault_settlement_due_defaults() -> None:
 
 
 @pytest.mark.timeout(300)
-@pytest.mark.parametrize("feature", [
-    ERC4626Feature.lagoon_like,
-    ERC4626Feature.d2_like,
-    ERC4626Feature.t3tris_like,
-])
-def test_backtest_protocol_deposit_requires_historical_settlement_event(feature: ERC4626Feature) -> None:
-    """D2, Lagoon and T3tris deposits need both delay and event evidence.
+def test_backtest_d2_deposit_requires_historical_settlement_event() -> None:
+    """D2 deposits need both delay and event evidence.
 
     The request on 1 January has passed its two-day delay before the historical
     event on 4 January. It must remain in the queue until that event is visible;
@@ -958,7 +954,7 @@ def test_backtest_protocol_deposit_requires_historical_settlement_event(feature:
     """
     # 1. Build a queued vault with an old event and a later qualifying event.
     strategy_universe, pairs = _make_multi_vault_universe([
-        ("VQUEUE", "0x" + "f1" * 20, {feature}),
+        ("VQUEUE", "0x" + "f1" * 20, {ERC4626Feature.d2_like}),
     ])
     pair = pairs["VQUEUE"]
     old_event = START_AT - datetime.timedelta(days=1)
@@ -997,12 +993,7 @@ def test_backtest_protocol_deposit_requires_historical_settlement_event(feature:
 
 
 @pytest.mark.timeout(300)
-@pytest.mark.parametrize("feature", [
-    ERC4626Feature.lagoon_like,
-    ERC4626Feature.d2_like,
-    ERC4626Feature.t3tris_like,
-])
-def test_backtest_protocol_deposit_without_observations_uses_grace_period(feature: ERC4626Feature) -> None:
+def test_backtest_d2_deposit_without_observations_uses_grace_period() -> None:
     """No observed settlement history falls back to estimate plus two days.
 
     A vault with *some* historical observations remains evidence-gated. This
@@ -1015,7 +1006,7 @@ def test_backtest_protocol_deposit_without_observations_uses_grace_period(featur
     """
     # 1. Build a queued vault without settlement observations.
     strategy_universe, pairs = _make_multi_vault_universe([
-        ("VQUEUE", "0x" + "f2" * 20, {feature}),
+        ("VQUEUE", "0x" + "f2" * 20, {ERC4626Feature.d2_like}),
     ])
     pair = pairs["VQUEUE"]
 
@@ -1053,25 +1044,58 @@ def test_backtest_protocol_deposit_without_observations_uses_grace_period(featur
     assert row["Simulated no-data settlements"] == 1
 
 
+@pytest.mark.parametrize("legacy_event_gate", [False, True])
+@pytest.mark.parametrize("feature", [ERC4626Feature.lagoon_like, ERC4626Feature.t3tris_like])
+def test_backtest_deposit_settles_at_estimated_time(feature: ERC4626Feature, legacy_event_gate: bool) -> None:
+    """Lagoon and T3tris settle after their estimates, including older requests."""
+    universe, pairs = _make_multi_vault_universe([
+        ("VEST", "0x" + "ee" * 20, {feature}),
+    ])
+    pair = universe.get_pair_by_id(pairs["VEST"].internal_id)
+    estimated_delay = datetime.timedelta(days=3)
+    pair.other_data["vault_estimated_settlement"] = estimated_delay
+    old_event = START_AT - datetime.timedelta(days=1)
+    later_event = START_AT + datetime.timedelta(days=5)
+    universe.vault_state = pd.DataFrame([
+        dict(timestamp=START_AT, pair_id=pair.internal_id,
+             address=pair.pool_address, vault_settlement_at=old_event),
+        dict(timestamp=later_event, pair_id=pair.internal_id,
+             address=pair.pool_address, vault_settlement_at=later_event),
+    ])
+
+    def deposit_once(input: StrategyInput) -> list[TradeExecution]:
+        if input.cycle == 1:
+            return input.get_position_manager().open_spot(pair, value=INITIAL_DEPOSIT * 0.5)
+        if input.cycle == 2:
+            trade = next(iter(input.state.portfolio.get_all_trades()))
+            assert trade.get_status() == TradeStatus.vault_settlement_pending
+            assert "vault_settlement_historical_event_required" not in trade.other_data
+            if legacy_event_gate:
+                # Reproduce the marker persisted by the previous settlement policy.
+                trade.other_data["vault_settlement_historical_event_required"] = True
+        return []
+
+    state, _, _ = _run(universe, decide=deposit_once, delay_overrides={})
+    trade = next(iter(state.portfolio.get_all_trades()))
+    assert trade.is_success()
+    assert trade.executed_at == trade.opened_at + estimated_delay
+    assert "vault_settlement_historical_event_at" not in trade.other_data
+    assert "vault_settlement_fallback_used" not in trade.other_data
+
+
 def test_backtest_t3tris_round_trip_without_overrides() -> None:
     """T3tris metadata must queue both directions without a forced async override.
 
-    1. Load T3tris-only features with an estimate and deposit settlement history.
+    1. Load T3tris-only features with an estimate and an empty settlement history.
     2. Request a deposit and a later redemption through normal strategy execution.
-    3. Check deposit evidence, delayed exit cash and the final wallet balances.
+    3. Check both settlement times, delayed exit cash and the final wallet balances.
     """
-    # 1. Load T3tris-only features with an estimate and deposit settlement history.
+    # 1. Load T3tris-only features with an estimate and an empty settlement history.
     universe, pairs = _make_multi_vault_universe([
         ("VT3", "0x" + "f3" * 20, {ERC4626Feature.t3tris_like}),
     ])
     pair = universe.get_pair_by_id(pairs["VT3"].internal_id)
     pair.other_data["vault_estimated_settlement"] = SETTLEMENT_DELAY
-    event_at = START_AT + datetime.timedelta(days=3)
-    universe.vault_state = pd.DataFrame([
-        dict(timestamp=START_AT + datetime.timedelta(days=day), pair_id=pair.internal_id,
-             address=pair.pool_address, vault_settlement_at=START_AT + datetime.timedelta(days=day))
-        for day in (1, 3)
-    ])
 
     # 2. Request a deposit and a later redemption through normal strategy execution.
     def decide(input: StrategyInput) -> list[TradeExecution]:
@@ -1087,11 +1111,10 @@ def test_backtest_t3tris_round_trip_without_overrides() -> None:
 
     state, _, _ = _run(universe, decide=decide, delay_overrides={})
 
-    # 3. Check deposit evidence, delayed exit cash and the final wallet balances.
+    # 3. Check both settlement times, delayed exit cash and the final wallet balances.
     buy, sell = list(state.portfolio.get_all_trades())
     assert buy.is_success() and sell.is_success()
-    assert buy.executed_at == event_at
-    assert buy.other_data["vault_settlement_historical_event_at"] == event_at.isoformat()
+    assert buy.executed_at == buy.opened_at + SETTLEMENT_DELAY
     assert sell.executed_at == sell.opened_at + SETTLEMENT_DELAY
     assert not sell.other_data.get("vault_settlement_historical_event_required")
     assert state.portfolio.get_cash() == pytest.approx(INITIAL_DEPOSIT)
@@ -1999,3 +2022,41 @@ def test_alpha_model_values_broadcasted_async_requests():
     assert portfolio.get_vault_settlement_pending_value() == pytest.approx(committed_usd)
     assert portfolio.calculate_total_equity() == pytest.approx(2 * committed_usd)
     assert float(vb_position.get_available_trading_quantity()) == pytest.approx(0.0)
+
+    # The portfolio target already excludes pending principal. Keep the
+    # position pinned and the reserve committed when it moves to pending
+    # positions.
+    target = calculate_portfolio_target_value(pm, 1.0)
+    incremental_locked = alpha_model.carry_forward_non_redeemable_positions(
+        pm, pending_deposits_already_deducted=True,
+    )
+    assert incremental_locked == pytest.approx(committed_usd)
+    assert va_signal.position_target == pytest.approx(committed_usd)
+    assert vb_signal.position_target == pytest.approx(committed_usd)
+    assert target - incremental_locked == pytest.approx(0)
+
+    portfolio.pending_positions[va_position.position_id] = portfolio.open_positions.pop(va_position.position_id)
+    assert calculate_portfolio_target_value(pm, 1.0) == pytest.approx(target)
+    pending_only_model = AlphaModel(ts)
+    assert pending_only_model.carry_forward_non_redeemable_positions(
+        pm, pending_deposits_already_deducted=True,
+    ) == pytest.approx(incremental_locked)
+    assert va_pair.internal_id not in pending_only_model.raw_signals
+
+    # A pending top-up still pins its previously settled shares.
+    portfolio.open_positions[va_position.position_id] = portfolio.pending_positions.pop(va_position.position_id)
+    va_buy = _make_async_trade(
+        va_pair, 4, share_quantity,
+        started_at=START_AT,
+        executed_at=START_AT,
+        executed_quantity=share_quantity,
+        executed_price=float(FIXED_PRICE),
+        executed_reserve=Decimal(committed_usd),
+    )
+    va_position.trades[va_buy.trade_id] = va_buy
+    topup_model = AlphaModel(ts)
+    assert topup_model.carry_forward_non_redeemable_positions(
+        pm, pending_deposits_already_deducted=True,
+    ) == pytest.approx(2 * committed_usd)
+    assert topup_model.raw_signals[va_pair.internal_id].position_target == pytest.approx(2 * committed_usd)
+    assert calculate_portfolio_target_value(pm, 1.0) == pytest.approx(2 * committed_usd)

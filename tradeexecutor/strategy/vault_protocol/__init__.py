@@ -5,14 +5,19 @@ and execution also share the timing helper so per-run overrides affect both
 entry-horizon checks and the resulting settlement requests.
 """
 
+from __future__ import annotations
+
 import datetime
 from dataclasses import asdict, replace
+from typing import TYPE_CHECKING
 
 from eth_defi.erc_4626.core import ERC4626Feature
 
 from tradingstrategy.vault import VaultProtocolRules
-from tradeexecutor.state.identifier import TradingPairIdentifier
 from tradeexecutor.strategy.vault_protocol import atoma, autopool, d2, ipor, morpho
+
+if TYPE_CHECKING:
+    from tradeexecutor.state.identifier import TradingPairIdentifier
 
 
 #: Preserve historical waits for protocols lacking a positive metadata estimate.
@@ -25,6 +30,19 @@ VAULT_SETTLEMENT_DELAY_FALLBACKS: dict[ERC4626Feature, datetime.timedelta] = {
 #: Keep historical Ostium runs on the existing next-day 18:00 UTC approximation
 #: when no delay is supplied; changing live intervals must not rewrite that assumption.
 OSTIUM_BACKTEST_SETTLEMENT_HOUR = 18
+
+
+def has_synchronous_settlement_override(pair: TradingPairIdentifier) -> bool:
+    """Identify a reviewed vault with immediate settlement in both directions.
+
+    Window and access checks determine whether a trade may be submitted. The
+    override applies to accepted trades, including new orders for restored
+    positions whose rule snapshots predate the override.
+
+    :param pair: Vault pair with a chain and contract identity.
+    :return: Whether both operations settle in the transaction when accepted.
+    """
+    return d2.is_hype_vault(pair)
 
 
 def get_vault_test_trade_time_skip_seconds(pair: TradingPairIdentifier, requested_seconds: int) -> int:
@@ -109,7 +127,10 @@ def resolve_vault_protocol_rules(pair: TradingPairIdentifier) -> VaultProtocolRu
         ERC4626Feature.atoma_like in features
         and atoma.fee_profile(pair.chain_id, pair.pool_address, 0, redemption_fee) == "atoma_standard_exit"
     )
-    event_gated = bool(features & {ERC4626Feature.d2_like, ERC4626Feature.lagoon_like, ERC4626Feature.t3tris_like})
+    # Lagoon and T3tris operators could have settled at different times if they
+    # had seen the simulated deposit in the queue. Model their two-stage deposits
+    # using the settlement estimate.
+    event_gated = ERC4626Feature.d2_like in features and not has_synchronous_settlement_override(pair)
     queued_deposit = pair.is_async_vault() or event_gated
     queued_redemption = pair.has_delayed_vault_redemption()
     fallback = next((delay.total_seconds() for feature, delay in VAULT_SETTLEMENT_DELAY_FALLBACKS.items()
@@ -186,7 +207,7 @@ def settlement_expectation(
     rules = pair.get_vault_protocol_rules() or resolve_vault_protocol_rules(pair)
     # Pair estimates are mutable request-time inputs, including values loaded by
     # translation. Refresh timing; persisted requests retain their original due time.
-    if pair.other_data.get("vault_estimated_settlement") is not None:
+    if pair.other_data.get("vault_estimated_settlement") is not None or has_synchronous_settlement_override(pair):
         rules = resolve_vault_protocol_rules(pair)
     queued = rules.deposit_queued if is_buy else rules.redemption_queued
     if not queued:

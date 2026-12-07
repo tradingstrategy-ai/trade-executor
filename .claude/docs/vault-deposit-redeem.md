@@ -303,14 +303,12 @@ credits the claim output.
 
 ### Writing a strategy against an async vault
 
-**AlphaModel-based strategies need no special handling** — the framework is
-settlement-aware:
-
-- `carry_forward_non_redeemable_positions()` pins any position with an
-  in-flight settlement at its committed value (settled shares plus pending
-  deposit capital) and counts it into the returned `locked_position_value`,
-  so the standard `deployable = portfolio_target − locked` pattern
-  automatically excludes in-flight capital from fresh allocation.
+- `carry_forward_non_redeemable_positions()` pins positions with an in-flight
+  settlement at the value of their settled shares plus committed deposit cash.
+  If the strategy uses `calculate_portfolio_target_value()`, pass
+  `pending_deposits_already_deducted=True` to the carry-forward method. The
+  portfolio target already excludes that cash, so the locked amount returned
+  for subtraction includes only the settled shares of those pinned positions.
 - `update_old_weights()` values pending deposit capital into the position's
   old value, so adjustment sizing never sees a phantom zero-value position.
 - Trade generation skips any signal whose position has a pending settlement
@@ -464,15 +462,21 @@ their features in `VaultMetadata`.
 does not reliably express a new deposit request for Lagoon, Morpho V2 or
 Yearn. Backtests therefore keep those protocols open by default until their
 readers expose a protocol-specific admission signal; other vaults still honour
-an explicit closed marker or a zero hard cap. D2, Lagoon and T3tris deposits
-use the two-stage flow in backtests. Their reported `estimated_settlement`
-metadata is the minimum delay (D2 uses a documented 14-day fallback
-when it is absent). If the historical feed contains settlement observations,
-the deposit settles only after a qualifying observation after both the request
-and that delay. If the feed has no observations at all, the backtest settles
-after the estimate plus a conservative two-day grace period and records that
-fallback on the trade. Plutus deposits do not require historical settlement
-observations; the 14-day Plutus fallback applies only to delayed Hedge exits.
+an explicit closed marker or a zero hard cap. Lagoon and T3tris deposits
+use the two-stage flow in backtests and settle on the first
+resolver cycle at or after the request timestamp plus the settlement estimate,
+subject to the existing override and default precedence. Their operators
+could have settled at a different time if they had seen the simulated deposit
+in the queue.
+
+HYPE++ on Arbitrum settles eligible deposits and withdrawals in the same
+cycle. The existing directional window rules determine eligibility. Other D2
+deposits use the reported `estimated_settlement` as a minimum delay, with a
+documented 14-day fallback when the estimate is absent. If the historical
+feed contains observations, a qualifying event must follow the request and
+meet the minimum delay. An empty feed uses the delay plus a conservative
+two-day grace period, recorded on the trade. Plutus deposits are synchronous.
+The 14-day Plutus fallback applies to delayed Hedge exits.
 
 Upshift's positive `estimated_settlement` is honoured for delayed redemptions;
 without a positive estimate it retains the default delay. NB05 supplies NEMO's
@@ -486,10 +490,9 @@ only positive adjustments; existing holdings remain available for release throug
 normal PositionManager withdrawal handling. Do not halt the whole strategy merely
 because its parking venue cannot currently accept deposits.
 
-The released vault-history reader does not yet load the optional
-`vault_settlement_at` marker. The executor consumes it whenever a caller
-supplies it in `vault_state`; ordinary downloaded histories therefore use the
-explicit no-observation fallback until upstream marker loading is released.
+The vault-history reader loads the optional `vault_settlement_at` marker
+when the source contains it. For event-gated deposits, the executor uses the
+markers supplied in `vault_state` or the explicit no-observation fallback.
 
 The simulation mirrors the live lifecycle:
 
@@ -501,7 +504,7 @@ The simulation mirrors the live lifecycle:
   the input for later settlement.
 - On each later cycle the backtest's settlement resolver (the same hook the
   live runner calls) settles every ordinary async trade whose due time has
-  arrived. D2, Lagoon and T3tris deposits additionally follow the historical
+  arrived. Event-gated D2 deposits additionally follow the historical
   settlement-evidence rule above. The earliest a trade can settle is the *next*
   cycle, even with a zero delay, because requests are created after the resolver
   step within a cycle.

@@ -901,6 +901,8 @@ class AlphaModel:
     def carry_forward_non_redeemable_positions(
         self,
         position_manager: PositionManager,
+        *,
+        pending_deposits_already_deducted: bool = False,
     ) -> USDollarAmount:
         """Pin current non-redeemable positions at their marked value for this cycle.
 
@@ -915,9 +917,17 @@ class AlphaModel:
         - Positions the pricing model reports as non-redeemable this cycle
           (e.g. Hyperliquid lock-ups).
 
+        :param position_manager:
+            Supplies the portfolio and the decision time.
+        :param pending_deposits_already_deducted:
+            Set when sizing fresh trades from
+            :py:func:`tradeexecutor.exchange_account.allocation.calculate_portfolio_target_value`,
+            which already excludes committed deposit cash. Pinned targets still
+            include all committed cash. The amount returned for a pending
+            deposit position counts only the shares already held.
         :return:
-            Total US dollar value pinned this cycle. Subtract this from the
-            portfolio target value before allocating fresh capital.
+            Locked value in US dollars to subtract from the portfolio target
+            before allocating fresh capital.
         """
         locked_position_value = 0.0
 
@@ -929,7 +939,8 @@ class AlphaModel:
             # the base pricing model always reports can_redeem=True, and live
             # redemption checks may do RPC we can skip for pinned positions.
             if position.has_pending_vault_settlement():
-                pinned_value = position.get_value() + position.get_vault_settlement_pending_value()
+                held_value = position.get_value()
+                pinned_value = held_value + position.get_vault_settlement_pending_value()
                 signal = self.raw_signals.get(position.pair.internal_id)
                 if signal is None:
                     self.set_signal(position.pair, pinned_value)
@@ -944,7 +955,7 @@ class AlphaModel:
                     signal.position_target = pinned_value
                     self._mark_signal_settlement_pending(signal, position)
 
-                locked_position_value += pinned_value
+                locked_position_value += held_value if pending_deposits_already_deducted else pinned_value
                 continue
 
             redemption_result = self._check_redemption_for_position(

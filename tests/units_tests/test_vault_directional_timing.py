@@ -63,19 +63,19 @@ def test_vault_directional_timing() -> None:
     assert execution._get_settlement_due(pair, timestamp) == timestamp + datetime.timedelta(days=2)
 
 
-def test_event_gated_vaults_keep_current_classification_with_old_snapshots() -> None:
-    """Keep historical deposit gates when saved rules lack the current capability.
+def test_deposit_settlement_policy_with_old_snapshots() -> None:
+    """Resolve the current deposit policy for pairs saved in prior States.
 
-    1. Create Lagoon, D2 and T3tris pairs using only their protocol feature.
+    1. Create D2 and T3tris pairs using only their protocol feature.
     2. Restore old rules with a missing or false event flag.
     3. Check the current deposit gate and T3tris timing still use protocol rules.
     """
-    # 1. Create Lagoon, D2 and T3tris pairs using only their protocol feature.
+    # 1. Create D2 and T3tris pairs using only their protocol feature.
     quote = AssetIdentifier(1, "0x" + "11" * 20, "USDC", 6)
     base = AssetIdentifier(1, "0x" + "22" * 20, "SHARE", 18)
     execution = BacktestExecution(SimulatedWallet())
     timestamp = datetime.datetime(2026, 1, 1)
-    for feature in (ERC4626Feature.lagoon_like, ERC4626Feature.d2_like, ERC4626Feature.t3tris_like):
+    for feature in (ERC4626Feature.d2_like, ERC4626Feature.t3tris_like):
         pair = TradingPairIdentifier(base, quote, base.address, base.address, fee=0,
             kind=TradingPairKind.vault, other_data={"vault_features": [feature]})
         # 2. Restore old rules with a missing or false event flag.
@@ -88,7 +88,7 @@ def test_event_gated_vaults_keep_current_classification_with_old_snapshots() -> 
             restored = TradingPairIdentifier.from_json(pair.to_json())
             # 3. Check the current gate, rather than the saved flag, selects events.
             assert not restored.get_vault_protocol_rules().deposit_requires_settlement_event
-            assert execution._requires_historical_deposit_settlement(restored)
+            assert execution._requires_historical_deposit_settlement(restored) is (feature == ERC4626Feature.d2_like)
         if feature == ERC4626Feature.t3tris_like:
             assert pair.is_async_vault() and pair.has_delayed_vault_redemption()
             assert _has_backtest_settlement_logic(pair)
