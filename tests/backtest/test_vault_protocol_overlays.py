@@ -146,6 +146,7 @@ def test_hype_settles_in_open_phases(synthetic_deposit_window: bool) -> None:
     # 2. Submit eligible orders and check cash on each cycle.
     def decide(input: StrategyInput) -> list[TradeExecution]:
         manager = input.get_position_manager()
+        assert not manager.is_async_vault_sell_pair(pair)
         portfolio = input.state.portfolio
         position = manager.get_current_position_for_pair(pair)
         if position is None:

@@ -2009,7 +2009,6 @@ def test_alpha_model_values_broadcasted_async_requests():
     assert va_signal.other_data["pending_deposit_usd"] == pytest.approx(committed_usd)
     assert "pending_redemption_usd" not in va_signal.other_data
     assert vb_signal.other_data["pending_redemption_usd"] == pytest.approx(committed_usd)
-
     assert "pending_deposit_usd" not in vb_signal.other_data
     df = format_signals(alpha_model, signal_type="all")
     va_row = df.loc[df.index.str.startswith("VA")].iloc[0]

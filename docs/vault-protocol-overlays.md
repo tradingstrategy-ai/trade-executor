@@ -71,11 +71,16 @@ protocol-specific execution path.
   backtest cycle. The directional window checks still determine when each
   operation can trade. The shared planning checks use the same synchronous
   override through the dispatcher, including when a position has legacy
-  settlement rules. Other D2 deposits use the historical settlement event
+  settlement rules. The pinned D2 adapter uses a synchronous ERC-4626
+  redemption after checking the withdrawal window and owner eligibility. Live
+  allocation and CCTP planning can therefore count the expected same-cycle
+  HYPE++ proceeds. The cross-chain executor checks confirmed source funds
+  before spending them.
+  Other D2 deposits use the historical settlement event
   gate in backtests and the two-day grace period where observations are
-  absent. T3tris queues both
-  directions and uses its published positive settlement estimate or the global
-  two-day default. T3tris `DepositsSettled` markers remain available for
+  absent. T3tris queues both directions and uses its published positive
+  settlement estimate or the global two-day default. T3tris
+  `DepositsSettled` markers remain available for
   historical diagnostics. Live claimability comes from the protocol adapter.
   Upstream migration 079 and normal scanner/history publication supply the
   estimate and markers.

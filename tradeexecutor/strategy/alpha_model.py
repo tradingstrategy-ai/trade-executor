@@ -923,11 +923,11 @@ class AlphaModel:
             Set when sizing fresh trades from
             :py:func:`tradeexecutor.exchange_account.allocation.calculate_portfolio_target_value`,
             which already excludes committed deposit cash. Pinned targets still
-            include all committed cash, while the returned value only deducts
-            the shares held in those positions.
+            include all committed cash. The amount returned for a pending
+            deposit position counts only the shares already held.
         :return:
-            Total US dollar value pinned this cycle. Subtract this from the
-            portfolio target value before allocating fresh capital.
+            Locked value in US dollars to subtract from the portfolio target
+            before allocating fresh capital.
         """
         locked_position_value = 0.0
 
