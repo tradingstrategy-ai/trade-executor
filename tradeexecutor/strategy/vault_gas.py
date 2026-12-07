@@ -9,17 +9,21 @@ different calls.
 
 Historical replay resolves each required direction independently.
 
-.. mermaid::
+::
 
-    flowchart TD
-        Start["Entry or exit on the proposed route"] --> Own{"Matching observation with a usable reference total and USD price?"}
-        Own -->|Yes| Convert["Convert total wei to native tokens and multiply by fixed USD price"]
-        Own -->|No| Median{"Priced median for this chain, protocol and direction?"}
-        Median -->|Yes| Estimate["Use the median reference fee in USD"]
-        Median -->|No| Zero["Use zero and record the missing evidence"]
-        Convert --> Sum["Sum the required directions for the gas budget"]
-        Estimate --> Sum
-        Zero --> Sum
+    Can we price the vault's reference total for this route and direction?
+      |
+      +-- Yes --> Convert the total from wei to native tokens,
+      |           then multiply by the fixed USD price.
+      |
+      +-- No  --> Is a priced median available for this chain,
+                    protocol and direction?
+                    |
+                    +-- Yes --> Use the median reference fee in USD.
+                    |
+                    +-- No  --> Use zero and record the missing evidence.
+
+    Budget estimate = sum of the USD costs for the required directions.
 
 Replay accepts one complete ``totals[].total_cost_raw`` for the vault's fee
 chain, denominated in its native asset. Ethereum, Base and Optimism are

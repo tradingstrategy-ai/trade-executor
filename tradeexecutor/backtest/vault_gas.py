@@ -18,17 +18,19 @@ entry and exit routes, and the strategy's USD or basis-point limits to
 through its ``vault_gas_quotes`` and ``vault_gas_budget`` arguments. Set
 ``cap_buys_to_sync_cash=True`` so a suppressed sale cannot fund a purchase.
 
-.. mermaid::
+::
 
-    flowchart TD
-        Open["Open a position"] --> Round["Budget for entry and eventual exit"]
-        Add["Increase a holding"] --> Entry["Budget for entry"]
-        Sell["Reduce or close a holding"] --> Exit["Budget for exit"]
-        Round --> Check{"Estimated USD exceeds allowance?"}
-        Entry --> Check
-        Exit --> Check
-        Check -->|Yes| Skip["Suppress this adjustment"]
-        Check -->|No| Size["Apply cash sizing and recheck buys"]
+    Adjustment         Gas to include
+    Open               Entry + eventual exit  --+
+    Increase           Entry only             --+--> Sum in USD
+    Reduce or close    Exit only              --+        |
+                                                         v
+                                    Does the sum exceed the allowance?
+                                        |
+                                        +-- Yes --> Suppress adjustment
+                                        |
+                                        +-- No  --> Apply cash sizing,
+                                                    then recheck buys
 
 The diagram covers discretionary trades. A strategy may exempt mandatory
 sales by pair ID. The basis-point allowance uses the resulting position value
