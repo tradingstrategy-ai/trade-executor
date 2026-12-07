@@ -112,7 +112,7 @@ def resolve_vault_protocol_rules(pair: TradingPairIdentifier) -> VaultProtocolRu
     # Lagoon and T3tris operators could have settled at different times if they
     # had seen the simulated deposit in the queue. Model their two-stage deposits
     # using the settlement estimate.
-    event_gated = ERC4626Feature.d2_like in features
+    event_gated = ERC4626Feature.d2_like in features and not d2.has_synchronous_settlement(pair)
     queued_deposit = pair.is_async_vault() or event_gated
     queued_redemption = pair.has_delayed_vault_redemption()
     fallback = next((delay.total_seconds() for feature, delay in VAULT_SETTLEMENT_DELAY_FALLBACKS.items()
@@ -189,7 +189,7 @@ def settlement_expectation(
     rules = pair.get_vault_protocol_rules() or resolve_vault_protocol_rules(pair)
     # Pair estimates are mutable request-time inputs, including values loaded by
     # translation. Refresh timing; persisted requests retain their original due time.
-    if pair.other_data.get("vault_estimated_settlement") is not None:
+    if pair.other_data.get("vault_estimated_settlement") is not None or d2.has_synchronous_settlement(pair):
         rules = resolve_vault_protocol_rules(pair)
     queued = rules.deposit_queued if is_buy else rules.redemption_queued
     if not queued:

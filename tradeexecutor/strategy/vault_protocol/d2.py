@@ -32,6 +32,15 @@ EARLY_SCHEDULE = VaultWindowSchedule(
 )
 
 
+def has_synchronous_settlement(pair: TradingPairIdentifier) -> bool:
+    """Identify the reviewed HYPE++ deployment with synchronous in-window trades.
+
+    :param pair: Vault pair whose deposit and redemption routes are being classified.
+    :return: Whether an accepted deposit or redemption settles in its transaction.
+    """
+    return (pair.chain_id, pair.pool_address.lower()) == HYPE_VAULT
+
+
 def early_window(pair: TradingPairIdentifier, timestamp: datetime.datetime | None) -> VaultWindowSchedule | None:
     """Return the early HYPE++ schedule for a naive UTC decision time, if covered.
 
