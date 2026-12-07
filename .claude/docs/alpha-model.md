@@ -242,7 +242,10 @@ recorded under `signal.other_data["vault_gas_budget"]`. The offline
 uses mocked Ethereum metadata and fixed backtest prices. Live estimates use
 repriceable Ethereum routes. In backtests, use `collect_backtest_vault_gas_quotes()`
 to combine fixed native-token USD prices with complete catalogue entry and
-exit costs. The catalogue snapshot is a constant assumption across the replay.
+exit costs. The [backtest gas module](../../tradeexecutor/backtest/vault_gas.py)
+explains the fixed-price assumption, the cash-sizing recheck and the USD 200
+IPOR example. The [vault gas pricing module](../../tradeexecutor/strategy/vault_gas.py)
+shows how replay resolves each direction when a catalogue cost is missing.
 The live collector uses current DefiLlama and RPC prices. This policy is for
 the synchronous model. Phase-aware parking and promotion need their own gas
 checks before using it.

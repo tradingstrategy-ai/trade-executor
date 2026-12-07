@@ -1,4 +1,44 @@
-"""Price published investor gas using one quote snapshot per decision cycle."""
+"""Price vault entry and exit gas for a synchronous AlphaModel rebalance.
+
+Trading Strategy publishes observations by scenario and direction in the
+vault JSON's ``transaction_costs``. Pair translation retains each
+``last_success`` in ``vault_transaction_costs`` so a held position can carry
+the evidence through a State round trip. The estimator checks the proposed
+route because a direct deposit and a deposit through a Safe can require
+different calls.
+
+Historical replay resolves each required direction independently.
+
+.. mermaid::
+
+    flowchart TD
+        Start["Entry or exit on the proposed route"] --> Own{"Matching observation with a usable reference total and USD price?"}
+        Own -->|Yes| Convert["Convert total wei to native tokens and multiply by fixed USD price"]
+        Own -->|No| Median{"Priced median for this chain, protocol and direction?"}
+        Median -->|Yes| Estimate["Use the median reference fee in USD"]
+        Median -->|No| Zero["Use zero and record the missing evidence"]
+        Convert --> Sum["Sum the required directions for the gas budget"]
+        Estimate --> Sum
+        Zero --> Sum
+
+Replay accepts one complete ``totals[].total_cost_raw`` for the vault's fee
+chain, denominated in its native asset. Ethereum, Base and Optimism are
+supported for vault-specific reference costs. On these chains the dollar
+cost is ``total_cost_raw / 10**18 * token_usd``. A rollup total already
+includes any published data fee. Adding the step costs again would charge
+twice. Live Ethereum pricing instead multiplies observed chargeable gas units
+by the current gas rate and token price from the shared cycle snapshot.
+
+If only entry is missing, a measured exit still counts in full. Read
+``signal.other_data["vault_gas_budget"]`` to distinguish a cheap route from
+incomplete coverage. ``known_cost_usd`` counts vault-specific observations,
+``estimated_usd`` includes any median, and ``protocol_median`` and ``unknown``
+identify directions that used a median or zero respectively. A zero fallback
+lets the strategy proceed to its other trade checks despite the data gap.
+
+See :py:mod:`tradeexecutor.backtest.vault_gas` for the decision rules and a
+worked example with dollar and basis-point caps.
+"""
 
 import datetime
 import logging

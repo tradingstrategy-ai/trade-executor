@@ -7,8 +7,15 @@ medians use complete published totals separately per chain so backtests can
 reuse their fixed USD prices. Round half units up. None marks a direction
 with no successful sample.
 
-These are estimates of investor gas. They do not measure a specific vault or
-Safe route and exclude separate protocol fees.
+For replay, look up the fee chain first, then the protocol slug. Each tuple
+holds the entry fee followed by the exit fee, both in wei. Grouping by chain
+keeps different fee markets separate. Only Ethereum had usable protocol
+reference medians in this snapshot. A vault on Base can still use its own
+published total, but a missing direction there has no median in this table.
+
+For live Ethereum pricing, the gas-unit table lets the executor apply the
+current gas price. Both tables describe the direct investor route and exclude
+fees charged by the vault itself. A Safe or other wrapper may add calls.
 """
 
 #: Entry and exit investor gas units by published protocol slug.
