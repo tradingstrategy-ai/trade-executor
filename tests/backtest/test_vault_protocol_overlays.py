@@ -128,6 +128,9 @@ def test_hype_settles_in_open_phases(synthetic_deposit_window: bool) -> None:
     restored = TradingPairIdentifier.from_json(pair.to_json())
     restored.other_data["vault_protocol_rules"]["deposit_queued"] = True
     restored.other_data["vault_protocol_rules"]["redemption_queued"] = True
+    for candidate in (pair, restored):
+        assert not candidate.is_async_vault()
+        assert not candidate.has_delayed_vault_redemption()
     for is_buy in (True, False):
         assert settlement_expectation(restored, start, is_buy=is_buy) == (False, start)
         zero_delay = {pair.pool_address.lower(): datetime.timedelta(0)}
@@ -272,19 +275,23 @@ def test_other_d2_unknown_history_keeps_existing_policy() -> None:
 
     1. Load HYPE++ and a second D2 identity with no availability samples.
     2. Query deposits before and after the HYPE++ cutoff.
-    3. Confirm only HYPE++ is refused after the cutoff.
+    3. Confirm HYPE++ alone is refused and the other route keeps its event gate.
     """
     # 1. Load HYPE++ and a second D2 identity with no availability samples.
     universe = create_vault_protocol_universe()
     hype = next(p for p in universe.iterate_pairs() if p.get_vault_metadata().vault_name == 'HYPE++')
-    other = replace(hype, pool_address='0x' + '9' * 40)
+    other = replace(hype, pool_address='0x' + '9' * 40, other_data=hype.other_data.copy())
     pricing = BacktestPricing(universe.data_universe.candles,
         BacktestRoutingIgnoredModel(universe.reserve_assets[0].address), pairs=universe.data_universe.pairs)
     # 2. Query deposits before and after the HYPE++ cutoff.
     assert pricing.can_deposit(datetime.datetime(2025, 1, 1), other)
     assert pricing.can_deposit(datetime.datetime(2027, 1, 1), other)
-    # 3. Confirm only HYPE++ is refused after the cutoff.
+    # 3. Confirm HYPE++ alone is refused and the other route keeps its event gate.
     assert not pricing.can_deposit(datetime.datetime(2027, 1, 1), hype)
+    enrich_vault_pair(other)
+    assert other.get_vault_protocol_rules().deposit_requires_settlement_event
+    assert not other.is_async_vault()
+    assert other.has_delayed_vault_redemption()
 
 
 def test_invalid_fee_enrichment_does_not_add_global_assertion() -> None:

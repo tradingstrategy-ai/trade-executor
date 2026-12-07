@@ -32,6 +32,19 @@ VAULT_SETTLEMENT_DELAY_FALLBACKS: dict[ERC4626Feature, datetime.timedelta] = {
 OSTIUM_BACKTEST_SETTLEMENT_HOUR = 18
 
 
+def has_synchronous_settlement_override(pair: TradingPairIdentifier) -> bool:
+    """Identify a reviewed vault with immediate settlement in both directions.
+
+    Window and access checks determine whether a trade may be submitted. The
+    override applies to accepted trades, including new orders for restored
+    positions whose rule snapshots predate the override.
+
+    :param pair: Vault pair with a chain and contract identity.
+    :return: Whether both operations settle in the transaction when accepted.
+    """
+    return d2.is_hype_vault(pair)
+
+
 def get_vault_test_trade_time_skip_seconds(pair: TradingPairIdentifier, requested_seconds: int) -> int:
     """Limit a simulated holding period before unchanged oracle prices expire.
 
@@ -117,7 +130,7 @@ def resolve_vault_protocol_rules(pair: TradingPairIdentifier) -> VaultProtocolRu
     # Lagoon and T3tris operators could have settled at different times if they
     # had seen the simulated deposit in the queue. Model their two-stage deposits
     # using the settlement estimate.
-    event_gated = ERC4626Feature.d2_like in features and not d2.is_hype_vault(pair)
+    event_gated = ERC4626Feature.d2_like in features and not has_synchronous_settlement_override(pair)
     queued_deposit = pair.is_async_vault() or event_gated
     queued_redemption = pair.has_delayed_vault_redemption()
     fallback = next((delay.total_seconds() for feature, delay in VAULT_SETTLEMENT_DELAY_FALLBACKS.items()
@@ -194,7 +207,7 @@ def settlement_expectation(
     rules = pair.get_vault_protocol_rules() or resolve_vault_protocol_rules(pair)
     # Pair estimates are mutable request-time inputs, including values loaded by
     # translation. Refresh timing; persisted requests retain their original due time.
-    if pair.other_data.get("vault_estimated_settlement") is not None or d2.is_hype_vault(pair):
+    if pair.other_data.get("vault_estimated_settlement") is not None or has_synchronous_settlement_override(pair):
         rules = resolve_vault_protocol_rules(pair)
     queued = rules.deposit_queued if is_buy else rules.redemption_queued
     if not queued:

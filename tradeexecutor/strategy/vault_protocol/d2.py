@@ -43,7 +43,8 @@ def is_hype_vault(pair: TradingPairIdentifier) -> bool:
     :param pair: Vault pair whose deposit and redemption routes are being classified.
     :return: Whether the pair represents the reviewed HYPE++ deployment.
     """
-    return (pair.chain_id, pair.pool_address.lower()) == HYPE_VAULT
+    chain_id, address = HYPE_VAULT
+    return pair.chain_id == chain_id and (pair.pool_address or "").lower() == address
 
 
 def early_window(pair: TradingPairIdentifier, timestamp: datetime.datetime | None) -> VaultWindowSchedule | None:

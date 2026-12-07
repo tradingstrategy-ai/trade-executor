@@ -69,8 +69,11 @@ protocol-specific execution path.
   they must not be described as results of the corrected engine.
 - HYPE++ on Arbitrum settles accepted deposits and redemptions in the same
   backtest cycle. The directional window checks still determine when each
-  operation can trade. Other D2 deposits use the historical settlement event
-  gate and the two-day grace period where observations are absent. T3tris queues both
+  operation can trade. The shared planning checks use the same synchronous
+  override through the dispatcher, including when a position has legacy
+  settlement rules. Other D2 deposits use the historical settlement event
+  gate in backtests and the two-day grace period where observations are
+  absent. T3tris queues both
   directions and uses its published positive settlement estimate or the global
   two-day default. T3tris `DepositsSettled` markers remain available for
   historical diagnostics. Live claimability comes from the protocol adapter.
