@@ -2965,7 +2965,7 @@ class AlphaModel:
             unknown = {}
             known_cost = Decimal(0)
             for direction in directions:
-                cost, reason = estimate_vault_gas_usd(pair, routes.get(direction), direction, quotes)
+                cost, reason = estimate_vault_gas_usd(pair, routes.get(direction), direction, quotes, trade_size=abs(adjust))
                 if cost is None:
                     unknown[direction] = reason
                 else:
@@ -2983,7 +2983,7 @@ class AlphaModel:
                 ):
                     continue
                 for direction, reason in tuple(unknown.items()):
-                    median_cost = estimate_protocol_median_gas_usd(pair, direction, quotes)
+                    median_cost = estimate_protocol_median_gas_usd(pair, direction, quotes, route=routes.get(direction))
                     if median_cost is None:
                         costs[direction] = 0.0
                         continue

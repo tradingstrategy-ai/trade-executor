@@ -92,11 +92,14 @@ def collect_backtest_vault_gas_quotes(
     already includes the fee paid per gas unit at the fork block.
 
     :param timestamp: Naive UTC decision timestamp identifying this snapshot.
-    :param chain_ids: EVM fee chains used by this strategy.
-    :return: Cycle snapshot. A chain without a fixed USD price remains unknown.
+    :param chain_ids: Fee chains used by this strategy.
+    :return: Cycle snapshot with a fixed USD price by asset so a multi-chain
+        route can price its bridge and venue legs independently.
     """
     by_chain = {
         chain_id: VaultGasQuote(BACKTEST_NATIVE_TOKEN_USD.get(CHAIN_GAS_TOKEN_TICKERS[chain_id]), None)
         for chain_id in sorted(chain_ids & CHAIN_GAS_TOKEN_TICKERS.keys())
     }
-    return VaultGasQuoteSnapshot(timestamp, by_chain, use_reference_costs=True)
+    return VaultGasQuoteSnapshot(
+        timestamp, by_chain, use_reference_costs=True, asset_prices=BACKTEST_NATIVE_TOKEN_USD,
+    )

@@ -1,4 +1,4 @@
-- Fall back to protocol gas medians and then zero when a vault has no usable gas estimate, with an ECO smoke test against the live catalogue (2026-12-07).
+- Price complete catalogue vault fees in backtests, fall back to compatible direct-route protocol medians and then zero, and add an ECO smoke test against the live catalogue. Supply exit routes for deselected holdings to budget their redemptions (2026-12-07).
 - Add an optional AlphaModel gas budget for vault rebalances using published route observations and one native gas-token quote per chain and cycle (2026-12-05).
 - Check live vault deposit and redemption minimums during sizing and sequential preflight, keep refused redemptions out of buy funding, and record an unknown deposit minimum while using a zero floor (2026-12-04).
 - Use current UTC for Lagoon live valuations during strategy ticks and refresh stale saved marks through ordinary `correct-accounts` (2026-12-04).

@@ -252,16 +252,22 @@ checks before using it.
 
 For each direction, use the vault's own estimate first, then the
 [catalogue protocol median](../../tradeexecutor/strategy/vault_gas_medians.py),
-then zero. The current median snapshot covers Ethereum for live decisions
-and backtests. Median costs use direct-investor observations, including
-when the strategy uses a different route. The model warns once per eligible
-signal per cycle when it needs a fallback. The cycle diagnostics keep the
-reason and the measured subtotal separately from the estimate. Call
-`warn_open_vaults_missing_entry_cost(universe.iterate_pairs())` after universe
-construction to report current catalogue gaps in one warning.
+then zero. The current median covers Ethereum direct investor routes in live
+decisions and backtests. Safe calls, separate claims and unknown routes use
+zero when a matching fee is unavailable. Include exit routes for existing
+holdings even when they fall out of the selected signals. An omitted exit
+route uses zero and the gas budget allows the exit to proceed to the other
+trade checks. The model warns once per eligible signal per cycle when it needs
+a fallback. The diagnostics record the reason and the measured subtotal.
+Call `warn_open_vaults_missing_entry_cost(universe.iterate_pairs())` after
+universe construction to report missing catalogue evidence. The table covers
+catalogue observations, including historical references. The signal warning
+covers current pricing and route gaps.
 The table reports catalogue admission, including ignored pairs retained in
 the universe. Run the [ECO smoke test](../../scripts/manual-defi-ecosystem-vault-gas.py)
-against the live catalogue to compare the same decision with the budget off and on.
+against the live catalogue to compare two decisions using one Ethereum gas
+quote. The default 30 basis points allows USD 0.60 for a USD 200 deposit and
+eventual withdrawal through the direct investor route.
 
 ## Trade generation
 
