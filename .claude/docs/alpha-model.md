@@ -240,14 +240,34 @@ model rechecks buys after cash sizing. Diagnostic estimates and reasons are
 recorded under `signal.other_data["vault_gas_budget"]`. The offline
 [sample strategy](../../strategies/test_only/vault_rebalance_gas_example.py)
 uses mocked Ethereum metadata and fixed backtest prices. Live estimates use
-repriceable Ethereum routes. Missing routes, observations or fees leave the cost
-unknown. An unknown cost leaves the adjustment eligible unless a known gas
-leg already exceeds the cap. In backtests, use `collect_backtest_vault_gas_quotes()`
+repriceable Ethereum routes. In backtests, use `collect_backtest_vault_gas_quotes()`
 to combine fixed native-token USD prices with complete catalogue entry and
-exit costs. The catalogue snapshot is a constant assumption across the replay.
+exit costs. The [backtest gas module](../../tradeexecutor/backtest/vault_gas.py)
+explains the fixed-price assumption, the cash-sizing recheck and the USD 200
+IPOR example. The [vault gas pricing module](../../tradeexecutor/strategy/vault_gas.py)
+shows how replay resolves each direction when a catalogue cost is missing.
 The live collector uses current DefiLlama and RPC prices. This policy is for
 the synchronous model. Phase-aware parking and promotion need their own gas
 checks before using it.
+
+For each direction, use the vault's own estimate first, then the
+[catalogue protocol median](../../tradeexecutor/strategy/vault_gas_medians.py),
+then zero. The current median covers Ethereum direct investor routes in live
+decisions and backtests. Safe calls, separate claims and unknown routes use
+zero when a matching fee is unavailable. Include exit routes for existing
+holdings even when they fall out of the selected signals. An omitted exit
+route uses zero and the gas budget allows the exit to proceed to the other
+trade checks. The model warns once per eligible signal per cycle when it needs
+a fallback. The diagnostics record the reason and the measured subtotal.
+Call `warn_open_vaults_missing_entry_cost(universe.iterate_pairs())` after
+universe construction to report missing catalogue evidence. The table covers
+catalogue observations, including historical references. The signal warning
+covers current pricing and route gaps.
+The table reports catalogue admission, including ignored pairs retained in
+the universe. Run the [ECO smoke test](../../scripts/manual-defi-ecosystem-vault-gas.py)
+against the live catalogue to compare two decisions using one Ethereum gas
+quote. The default 30 basis points allows USD 0.60 for a USD 200 deposit and
+eventual withdrawal through the direct investor route.
 
 ## Trade generation
 

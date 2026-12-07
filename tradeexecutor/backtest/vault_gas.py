@@ -1,12 +1,55 @@
-"""Fixed native-token USD prices for historical vault gas budgets.
+"""Apply a vault rebalance gas budget in a historical strategy replay.
 
-Use the published vault JSON's complete entry and exit costs as constant route
-assumptions across the replay. Fixed token prices are sufficient for now. They
-are illustrative USD values per whole token, so the estimate describes the
-modelled cost of the route rather than the fees paid on the decision date.
+A small allocation can earn too little to justify even one deposit and
+redemption. To test that decision we need the investor's cost in dollars.
+The catalogue supplies a simulated transaction cost at a particular fork
+block. For now, that observation and a fixed USD price per whole native token
+are sufficient to compare position sizes and budgets under the same fee
+assumptions. Replay applies them even to cycles before the observation date.
+Historical congestion and exchange-rate changes are therefore absent from
+the result. To reproduce a comparison, use the same vault JSON, protocol
+median table and native-token price table for both runs.
 
-:py:func:`collect_backtest_vault_gas_quotes` gives strategies an offline input
-for :py:meth:`tradeexecutor.strategy.alpha_model.AlphaModel.generate_rebalance_trades_and_triggers`.
+In the strategy's decision callback, collect one snapshot for the fee chains
+of candidate vaults and existing holdings. A holding can need an exit quote
+after it drops out of the selected signals. Pass the snapshot, the per-pair
+entry and exit routes, and the strategy's USD or basis-point limits to
+:py:meth:`tradeexecutor.strategy.alpha_model.AlphaModel.generate_rebalance_trades_and_triggers`
+through its ``vault_gas_quotes`` and ``vault_gas_budget`` arguments. Set
+``cap_buys_to_sync_cash=True`` so a suppressed sale cannot fund a purchase.
+
+::
+
+    Adjustment         Gas to include
+    Open               Entry + eventual exit  --+
+    Increase           Entry only             --+--> Sum in USD
+    Reduce or close    Exit only              --+        |
+                                                         v
+                                    Does the sum exceed the allowance?
+                                        |
+                                        +-- Yes --> Suppress adjustment
+                                        |
+                                        +-- No  --> Apply cash sizing,
+                                                    then recheck buys
+
+The diagram covers discretionary trades. A strategy may exempt mandatory
+sales by pair ID. The basis-point allowance uses the resulting position value
+for a buy and the pre-sale holding value for a sell. When both caps are set,
+the smaller dollar allowance applies. Cash sizing can shrink a buy enough to
+breach its percentage cap on the second check. The estimate determines
+whether to plan the trade. It creates no gas debit in the simulated portfolio.
+
+Worked example
+--------------
+The offline IPOR strategy fixture publishes entry and exit totals of
+400,000,000,000,000 and 40,000,000,000,000 wei. At the table's USD 2,000 per
+ETH these cost USD 0.80 and USD 0.08. Opening a USD 200 position therefore
+requires a USD 0.88 round-trip allowance. A 30 basis-point limit allows
+USD 0.60 and suppresses the deposit. A USD 1 limit allows it. Counting only
+entry would understate the capital needed to unwind the position.
+
+See :py:mod:`tradeexecutor.strategy.vault_gas` for the catalogue fields,
+supported fee chains and treatment of a missing direction.
 """
 
 import datetime
@@ -42,14 +85,21 @@ def collect_backtest_vault_gas_quotes(
     timestamp: datetime.datetime,
     chain_ids: set[int],
 ) -> VaultGasQuoteSnapshot:
-    """Supply fixed token USD prices and select the published reference costs.
+    """Build the offline quote snapshot shared by both gas checks in a cycle.
+
+    The timestamp associates these prices with the AlphaModel decision. Each
+    quote leaves the per-gas rate unset because the catalogue reference total
+    already includes the fee paid per gas unit at the fork block.
 
     :param timestamp: Naive UTC decision timestamp identifying this snapshot.
-    :param chain_ids: EVM fee chains used by this strategy.
-    :return: Cycle snapshot. A chain without a fixed USD price remains unknown.
+    :param chain_ids: Fee chains used by this strategy.
+    :return: Cycle snapshot with a fixed USD price by asset so a multi-chain
+        route can price its bridge and venue legs independently.
     """
     by_chain = {
         chain_id: VaultGasQuote(BACKTEST_NATIVE_TOKEN_USD.get(CHAIN_GAS_TOKEN_TICKERS[chain_id]), None)
         for chain_id in sorted(chain_ids & CHAIN_GAS_TOKEN_TICKERS.keys())
     }
-    return VaultGasQuoteSnapshot(timestamp, by_chain, use_reference_costs=True)
+    return VaultGasQuoteSnapshot(
+        timestamp, by_chain, use_reference_costs=True, asset_prices=BACKTEST_NATIVE_TOKEN_USD,
+    )

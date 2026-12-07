@@ -30,7 +30,12 @@ from tradeexecutor.strategy.no_trade_band import NoTradeBandPolicy
 from tradeexecutor.strategy.pandas_trader.position_manager import \
     HypercorePositionReductionPlan, PositionManager
 from tradeexecutor.strategy.vault_closure import can_interact_with_vault
-from tradeexecutor.strategy.vault_gas import VaultGasBudget, VaultGasQuoteSnapshot, estimate_vault_gas_usd
+from tradeexecutor.strategy.vault_gas import (
+    VaultGasBudget,
+    VaultGasQuoteSnapshot,
+    estimate_protocol_median_gas_usd,
+    estimate_vault_gas_usd,
+)
 from tradeexecutor.strategy.redemption import (
     DepositCheckResult,
     DepositCheckStage,
@@ -1263,8 +1268,14 @@ class AlphaModel:
         current_positions: dict,
         frozen_pairs: set,
         individual_rebalance_min_threshold: USDollarAmount,
+        *,
+        cache_deposit_check: bool = False,
     ) -> bool:
-        """Return whether a buy is an executable reserve-spending spot/vault trade."""
+        """Check whether a buy will spend reserve cash.
+
+        The gas gate can save the deposit result when evaluating a missing
+        observation. Cash sizing and trade generation then reuse that check.
+        """
         if signal.position_adjust_usd <= 0:
             return False
 
@@ -1290,7 +1301,12 @@ class AlphaModel:
 
         # The early HyperCore gate and trade generation share this observation.
         # A second API read here could exclude a still-planned buy from its budget.
-        deposit_check = signal.get_deposit_check_result(DepositCheckStage.buy_rebalance) if signal.pair.is_hyperliquid_vault() else None
+        deposit_check = signal.get_deposit_check_result(DepositCheckStage.buy_rebalance)
+        if deposit_check is None and cache_deposit_check:
+            deposit_check = position_manager.pricing_model.check_deposit(
+                self.timestamp, signal.pair, stage=DepositCheckStage.buy_rebalance,
+            )
+            signal.set_deposit_check_result(deposit_check)
         if deposit_check is not None:
             if not can_interact_with_vault(signal.pair, deposit_check=deposit_check):
                 return False
@@ -2434,11 +2450,13 @@ class AlphaModel:
         # Tradable HyperCore buys already passed the early gate. Rechecking
         # after cash sizing could change the budget assumptions for this batch.
         if signal.position_adjust_usd > 0 and not signal.pair.is_hyperliquid_vault():
-            deposit_check = position_manager.pricing_model.check_deposit(
-                self.timestamp,
-                signal.pair,
-                stage=DepositCheckStage.buy_rebalance,
-            )
+            deposit_check = signal.get_deposit_check_result(DepositCheckStage.buy_rebalance)
+            if deposit_check is None:
+                deposit_check = position_manager.pricing_model.check_deposit(
+                    self.timestamp,
+                    signal.pair,
+                    stage=DepositCheckStage.buy_rebalance,
+                )
             if not can_interact_with_vault(signal.pair, deposit_check=deposit_check):
                 return self._on_deposit_window_closed(signal, position_manager, deposit_check)
 
@@ -2900,6 +2918,9 @@ class AlphaModel:
         position_manager: PositionManager,
         budget: VaultGasBudget,
         quotes: VaultGasQuoteSnapshot,
+        current_positions: dict,
+        frozen_pairs: set[TradingPairIdentifier],
+        individual_rebalance_min_threshold: USDollarAmount,
         *,
         buys_only: bool = False,
     ) -> None:
@@ -2908,9 +2929,21 @@ class AlphaModel:
         :py:meth:`generate_rebalance_trades_and_triggers` calls this again for
         buys after cash sizing, when the final position may be smaller.
 
+        The gas-budget examples use catalogue fees. The ECO smoke test starts
+        with an empty portfolio, and the offline IPOR example keeps a fixed
+        signal. The full-close regression deselects the holding.
+
+        Live route quoting is currently exercised in tests. Before wiring it
+        into a strategy with small non-zero targets, use the actual close size
+        and exit direction when :py:meth:`_is_full_close_target` applies. The
+        target adjustment can describe a partial sale or a buy in that case.
+
         :param position_manager: Provides current vault metadata for deselected holdings.
         :param budget: The strategy's caps and measured routes for this cycle.
         :param quotes: Prices captured once for the current decision cycle.
+        :param current_positions: Holdings available for pending settlement checks.
+        :param frozen_pairs: Pairs excluded from trading this cycle.
+        :param individual_rebalance_min_threshold: Minimum executable buy in USD.
         :param buys_only: Recheck purchases after funding has been determined.
         """
         for signal in self.iterate_signals():
@@ -2918,6 +2951,8 @@ class AlphaModel:
             pair = signal.synthetic_pair or signal.pair
             if not adjust or signal.position_adjust_ignored or signal.carry_forward_position or not pair.is_vault():
                 continue
+            # Deselection gives the holding a zero target, so the negative
+            # adjustment already represents the entire redemption.
             is_sell = adjust < 0
             if is_sell and (buys_only or signal.pair.internal_id in budget.mandatory_sell_pair_ids):
                 continue
@@ -2952,28 +2987,57 @@ class AlphaModel:
             unknown = {}
             known_cost = Decimal(0)
             for direction in directions:
-                cost, reason = estimate_vault_gas_usd(pair, routes.get(direction), direction, quotes)
+                # Catalogue estimates are fixed by route and direction.
+                # Only a live route quoter uses the adjustment amount.
+                cost, reason = estimate_vault_gas_usd(pair, routes.get(direction), direction, quotes, trade_size=abs(adjust))
                 if cost is None:
                     unknown[direction] = reason
                 else:
                     costs[direction] = float(cost)
                     known_cost += cost
 
-            blocked = known_cost > allowance
+            estimated_cost = known_cost
+            fallback = {}
+            if unknown:
+                # A closed or otherwise ineligible buy must not produce a
+                # missing-gas warning simply because its data is incomplete.
+                if not is_sell and not self._is_executable_cash_spending_buy(
+                    signal, position_manager, current_positions, frozen_pairs,
+                    individual_rebalance_min_threshold, cache_deposit_check=True,
+                ):
+                    continue
+                for direction, reason in tuple(unknown.items()):
+                    median_cost = estimate_protocol_median_gas_usd(pair, direction, quotes, route=routes.get(direction))
+                    if median_cost is None:
+                        costs[direction] = 0.0
+                        continue
+                    costs[direction] = float(median_cost)
+                    estimated_cost += median_cost
+                    fallback[direction] = reason
+                    unknown.pop(direction)
+                if "vault_gas_budget" not in signal.other_data:
+                    logger.warning(
+                        "Vault %s (%s:%s, %s) has unknown gas costs. Median used for %s. Zero used for %s",
+                        pair.get_vault_name(), pair.chain_id, pair.pool_address, pair.get_vault_protocol(),
+                        fallback or "none", unknown or "none",
+                    )
+
+            blocked = estimated_cost > allowance
             signal.other_data["vault_gas_budget"] = {
                 "position_size_usd": position_size,
                 "allowance_usd": float(allowance),
                 "entry_usd": costs.get("entry"),
                 "exit_usd": costs.get("exit"),
-                "estimated_usd": float(known_cost) if not unknown else None,
+                "estimated_usd": float(estimated_cost),
                 "known_cost_usd": float(known_cost),
                 "unknown": unknown,
-                "outcome": "suppressed" if blocked else ("unknown" if unknown else "allowed"),
+                "protocol_median": fallback,
+                "outcome": "suppressed" if blocked else "allowed",
             }
             if blocked:
                 logger.info(
-                    "Skipping vault rebalance for %s: known %s gas cost $%s exceeds the $%s allowance",
-                    pair.get_ticker(), " and ".join(directions), known_cost, allowance,
+                    "Skipping vault rebalance for %s: estimated %s gas cost $%s exceeds the $%s allowance",
+                    pair.get_ticker(), " and ".join(directions), estimated_cost, allowance,
                 )
                 signal.flags.add(TradingPairSignalFlags.vault_gas_budget_exceeded)
                 signal.position_adjust_usd = 0.0
@@ -3139,7 +3203,10 @@ class AlphaModel:
                 sell_rebalance_min_threshold,
             )
         if gas_budget_enabled:
-            self._apply_vault_gas_budget(position_manager, vault_gas_budget, vault_gas_quotes)
+            self._apply_vault_gas_budget(
+                position_manager, vault_gas_budget, vault_gas_quotes, current_positions,
+                frozen_pairs, individual_rebalance_min_threshold,
+            )
 
         #
         # Would the portfolio value change enough to justify the rebalance.
@@ -3237,7 +3304,10 @@ class AlphaModel:
             )
 
         if gas_budget_enabled:
-            self._apply_vault_gas_budget(position_manager, vault_gas_budget, vault_gas_quotes, buys_only=True)
+            self._apply_vault_gas_budget(
+                position_manager, vault_gas_budget, vault_gas_quotes, current_positions,
+                frozen_pairs, individual_rebalance_min_threshold, buys_only=True,
+            )
 
         for signal in self.iterate_signals():
 
