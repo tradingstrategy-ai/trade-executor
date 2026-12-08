@@ -2,6 +2,7 @@
 
 import datetime
 from collections import Counter
+from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import Mock
@@ -22,6 +23,7 @@ from tradeexecutor.strategy.alpha_model import AlphaModel, TradingPairSignalFlag
 from tradeexecutor.strategy.execution_context import unit_test_execution_context
 from tradeexecutor.strategy.fixed_size_risk import FixedSizeRiskModel
 from tradeexecutor.strategy.pandas_trader.strategy_input import StrategyInput
+from tradeexecutor.strategy.phase_aware import PhaseAwareAlphaModel, read_open_park_events
 from tradeexecutor.strategy.redemption import DepositCheckResult, DepositCheckStage
 from tradeexecutor.strategy.strategy_module import read_strategy_module
 from tradeexecutor.strategy.trading_strategy_universe import TradingStrategyUniverse
@@ -214,6 +216,97 @@ def test_gas_budget_discretionary_full_close(exit_policy: str) -> None:
         assert diagnostics["position_size_usd"] == pytest.approx(100)
         assert diagnostics["outcome"] == "suppressed"
     token_price.assert_called_once_with(1)
+
+
+@pytest.mark.parametrize(
+    ("park_cap", "cash", "should_promote"),
+    [(30, 200, False), (50, 100, False), (50, 200, True)],
+)
+def test_phase_aware_gas_budget(monkeypatch, park_cap, cash, should_promote):
+    """Price a temporary window before parking and recheck when it opens."""
+    from tradeexecutor.strategy import phase_aware
+
+    entry = mock_ipor_vault_entry()
+    input = _make_input(create_mock_vault_gas_universe([entry]), cash=cash)
+    pm = input.get_position_manager()
+    pair, = input.strategy_universe.iterate_pairs()
+    routes = {pair.internal_id: {"entry": DIRECT, "exit": DIRECT}}
+    quotes = collect_backtest_vault_gas_quotes(TIMESTAMP, {1})
+
+    def sized_alpha(cycle):
+        alpha = PhaseAwareAlphaModel(TIMESTAMP, cycle=cycle, window_gated_pair_ids={pair.internal_id})
+        alpha.set_signal(pair, 1.)
+        alpha.select_top_signals(1)
+        alpha.assign_weights()
+        alpha.normalise_weights(investable_equity=200.)
+        alpha.update_old_weights(input.state.portfolio, ignore_credit=False)
+        alpha.calculate_target_positions(pm, investable_equity=200.)
+        return alpha
+
+    monkeypatch.setattr(phase_aware, "can_interact_with_vault", lambda *args, **kwargs: False)
+    monkeypatch.setattr(phase_aware, "get_vault_closure", lambda *args, **kwargs: Mock(reason="window_closed"))
+    waiting = sized_alpha(1)
+    budget = VaultGasBudget(max_bps=park_cap, routes=routes)
+    waiting.apply_phase_aware_intent(pm, vault_gas_budget=budget, vault_gas_quotes=quotes)
+    waiting_signal = waiting.signals[pair.internal_id]
+    assert waiting_signal.other_data["vault_gas_budget"]["stage"] == "parking"
+    assert waiting_signal.other_data["vault_gas_budget"]["estimated_usd"] == pytest.approx(.88)
+    if park_cap == 30:
+        assert not read_open_park_events(input.state.other_data)
+        assert waiting_signal.other_data["vault_gas_budget"]["outcome"] == "suppressed"
+        return
+
+    assert read_open_park_events(input.state.other_data)[pair.internal_id].usd == pytest.approx(200)
+    monkeypatch.setattr(phase_aware, "can_interact_with_vault", lambda *args, **kwargs: True)
+    reopened = sized_alpha(2)
+    reopened.apply_phase_aware_intent(pm, vault_gas_budget=budget, vault_gas_quotes=quotes)
+    trades = reopened.generate_rebalance_trades_and_triggers(
+        pm, cap_buys_to_sync_cash=True, vault_gas_budget=budget, vault_gas_quotes=quotes,
+    )
+    reopened.reconcile_phase_aware_events(pm, trades)
+    signal = reopened.signals[pair.internal_id]
+    assert not read_open_park_events(input.state.other_data)
+    diagnostics = signal.other_data["vault_gas_budget"]
+    assert diagnostics["stage"] == "after_cash_cap"
+    assert diagnostics["allowance_usd"] == pytest.approx(cash * .005)
+    if should_promote:
+        trade, = trades
+        assert trade.is_buy()
+        assert TradingPairSignalFlags.promoted_from_queue_vault in signal.flags
+    else:
+        assert trades == []
+        assert diagnostics["outcome"] == "suppressed"
+
+
+def test_vault_gas_budget_quotes_sub_epsilon_close_as_full_exit():
+    """A positive sized adjustment can still become a full redemption."""
+    entry = mock_ipor_vault_entry()
+    input = _make_input(create_mock_vault_gas_universe([entry]), cash=300)
+    pair, = input.strategy_universe.iterate_pairs()
+    trader = UnitTestTrader(input.state, price_impact=1., lp_fees=0.)
+    trader.time_travel(TIMESTAMP.to_pydatetime() - datetime.timedelta(hours=1))
+    trader.buy(pair, Decimal(200), 1.)
+    alpha = AlphaModel(TIMESTAMP)
+    pm = input.get_position_manager()
+    alpha.set_signal(pair, 1.)
+    alpha.select_top_signals(1)
+    alpha.assign_weights()
+    alpha.normalise_weights(investable_equity=210.)
+    alpha.update_old_weights(input.state.portfolio, ignore_credit=False)
+    alpha.calculate_target_positions(pm, investable_equity=210.)
+    signal = alpha.signals[pair.internal_id]
+    signal.normalised_weight = .004
+    assert signal.position_adjust_usd == pytest.approx(10)
+    quotes = collect_vault_gas_quotes(TIMESTAMP, {1}, mock_native_token_usd, mock_gas_rate)
+    quote_route = Mock(return_value=(VaultGasNativeFee(1, "ETH", 18, 10**15),))
+    quotes = replace(quotes, quote_route=quote_route)
+    budget = VaultGasBudget(max_usd=1, routes={pair.internal_id: {"entry": DIRECT, "exit": DIRECT}})
+    trades = alpha.generate_rebalance_trades_and_triggers(
+        pm, cap_buys_to_sync_cash=True, vault_gas_budget=budget, vault_gas_quotes=quotes,
+    )
+    assert trades == []
+    quote_route.assert_called_once_with(pair, DIRECT, "exit", 200.)
+    assert signal.other_data["vault_gas_budget"]["outcome"] == "suppressed"
 
 
 def test_vault_gas_quote_reuse_and_incomplete_observations(monkeypatch: pytest.MonkeyPatch) -> None:
