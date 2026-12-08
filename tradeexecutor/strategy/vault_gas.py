@@ -241,11 +241,22 @@ def collect_live_vault_gas_quotes(
     The quotes describe the current fee market. For fixed backtest costs use
     :py:func:`tradeexecutor.backtest.vault_gas.collect_backtest_vault_gas_quotes`.
 
+    :py:meth:`tradeexecutor.strategy.pandas_trader.strategy_input.StrategyInput.get_vault_gas_quotes`
+    uses this collector to share one market snapshot between parking and
+    cash sizing. Strategies can deliberately omit ``quote_route``, as ECO
+    does, to keep fee quote latency independent of per-order simulations.
+    The estimator then reprices compatible recorded gas units where supported
+    and reports other routes as unknown.
+
+    :param timestamp: Naive UTC timestamp identifying the decision cycle.
+    :param chain_ids: Chains paying the fees for the strategy's vault routes.
+    :param web3config: Existing RPC connections used for market gas rates.
     :param block_types: Execution block type for chains with separate fee
         markets, when specified by the strategy's route.
     :param quote_route: Current native network fees using the strategy's actual
         investor calls. The callback uses the route and size and does not fetch USD prices.
     :param asset_prices: Cycle USD values for any non-native fee assets.
+    :return: Shared market prices and optional route quoter for this cycle.
     """
     def gas_rate(chain_id: int) -> int | None:
         web3 = web3config.get_connection(ChainId(chain_id))
