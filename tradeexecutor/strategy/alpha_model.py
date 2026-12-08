@@ -2929,15 +2929,6 @@ class AlphaModel:
         :py:meth:`generate_rebalance_trades_and_triggers` calls this again for
         buys after cash sizing, when the final position may be smaller.
 
-        The gas-budget examples use catalogue fees. The ECO smoke test starts
-        with an empty portfolio, and the offline IPOR example keeps a fixed
-        signal. The full-close regression deselects the holding.
-
-        Live route quoting is currently exercised in tests. Before wiring it
-        into a strategy with small non-zero targets, use the actual close size
-        and exit direction when :py:meth:`_is_full_close_target` applies. The
-        target adjustment can describe a partial sale or a buy in that case.
-
         :param position_manager: Provides current vault metadata for deselected holdings.
         :param budget: The strategy's caps and measured routes for this cycle.
         :param quotes: Prices captured once for the current decision cycle.
@@ -2947,102 +2938,137 @@ class AlphaModel:
         :param buys_only: Recheck purchases after funding has been determined.
         """
         for signal in self.iterate_signals():
-            adjust = signal.position_adjust_usd
-            pair = signal.synthetic_pair or signal.pair
-            if not adjust or signal.position_adjust_ignored or signal.carry_forward_position or not pair.is_vault():
-                continue
-            # Deselection gives the holding a zero target, so the negative
-            # adjustment already represents the entire redemption.
-            is_sell = adjust < 0
-            if is_sell and (buys_only or signal.pair.internal_id in budget.mandatory_sell_pair_ids):
-                continue
+            self._apply_vault_gas_budget_to_signal(
+                signal, position_manager, budget, quotes, current_positions,
+                frozen_pairs, individual_rebalance_min_threshold, buys_only=buys_only,
+            )
 
-            old_value = signal.old_value or 0
-            # Cash caps change the adjustment while preserving the original target.
-            position_size = old_value if is_sell else old_value + adjust
-            directions = ("exit",) if is_sell else ("entry",)
-            if not is_sell and not old_value:
-                directions = ("entry", "exit")
+    def _apply_vault_gas_budget_to_signal(
+        self,
+        signal: TradingPairSignal,
+        position_manager: PositionManager,
+        budget: VaultGasBudget,
+        quotes: VaultGasQuoteSnapshot,
+        current_positions: dict,
+        frozen_pairs: set[TradingPairIdentifier],
+        individual_rebalance_min_threshold: USDollarAmount,
+        *,
+        buys_only: bool = False,
+        parking: bool = False,
+    ) -> None:
+        """Check a sized adjustment before it can create a trade or reserve.
 
-            if is_sell:
-                # Deselected holdings enter the model from State. Prefer the
-                # current universe observation when the vault is still listed.
-                universe = position_manager.strategy_universe
-                if universe is not None:
-                    try:
-                        current_pair = universe.get_pair_by_id(pair.internal_id)
-                    except (PairMapEntryMissing, PairNotFoundError):
-                        current_pair = None
-                    if (
-                        current_pair
-                        and current_pair.chain_id == pair.chain_id
-                        and current_pair.pool_address.lower() == pair.pool_address.lower()
-                    ):
-                        pair = current_pair
+        :py:meth:`PhaseAwareAlphaModel.apply_phase_aware_intent` checks a
+        deposit deferred solely by a closed funding window. That deposit
+        cannot currently execute, but its costs still govern the reservation.
+        """
+        adjust = signal.position_adjust_usd
+        pair = signal.synthetic_pair or signal.pair
+        if not adjust or signal.position_adjust_ignored or signal.carry_forward_position or not pair.is_vault():
+            return
+        full_close = self._is_full_close_target(signal)
+        current_position = current_positions.get(signal.pair.internal_id)
+        if full_close and current_position is None:
+            return
 
-            allowance = budget.get_allowance(position_size)
-            assert allowance is not None, "A gas budget needs an enabled cap"
-            routes = budget.routes.get(signal.pair.internal_id, {})
-            costs: dict[str, float] = {}
-            unknown = {}
-            known_cost = Decimal(0)
-            for direction in directions:
-                # Catalogue estimates are fixed by route and direction.
-                # Only a live route quoter uses the adjustment amount.
-                cost, reason = estimate_vault_gas_usd(pair, routes.get(direction), direction, quotes, trade_size=abs(adjust))
-                if cost is None:
-                    unknown[direction] = reason
-                else:
-                    costs[direction] = float(cost)
-                    known_cost += cost
+        is_sell = full_close or adjust < 0
+        trade_size = abs(adjust)
+        if full_close:
+            trade_size = float(current_position.get_available_trading_quantity()) * current_position.get_current_price()
+        if is_sell and (buys_only or signal.pair.internal_id in budget.mandatory_sell_pair_ids):
+            return
 
-            estimated_cost = known_cost
-            fallback = {}
-            if unknown:
-                # A closed or otherwise ineligible buy must not produce a
-                # missing-gas warning simply because its data is incomplete.
-                if not is_sell and not self._is_executable_cash_spending_buy(
-                    signal, position_manager, current_positions, frozen_pairs,
-                    individual_rebalance_min_threshold, cache_deposit_check=True,
+        old_value = signal.old_value or 0
+        # Cash caps change the adjustment while preserving the original target.
+        position_size = old_value if is_sell else old_value + adjust
+        directions = ("exit",) if is_sell else ("entry",)
+        if not is_sell and not old_value:
+            directions = ("entry", "exit")
+
+        if is_sell:
+            # Deselected holdings enter the model from State. Prefer the
+            # current universe observation when the vault is still listed.
+            universe = position_manager.strategy_universe
+            if universe is not None:
+                try:
+                    current_pair = universe.get_pair_by_id(pair.internal_id)
+                except (PairMapEntryMissing, PairNotFoundError):
+                    current_pair = None
+                if (
+                    current_pair
+                    and current_pair.chain_id == pair.chain_id
+                    and current_pair.pool_address.lower() == pair.pool_address.lower()
                 ):
-                    continue
-                for direction, reason in tuple(unknown.items()):
-                    median_cost = estimate_protocol_median_gas_usd(pair, direction, quotes, route=routes.get(direction))
-                    if median_cost is None:
-                        costs[direction] = 0.0
-                        continue
-                    costs[direction] = float(median_cost)
-                    estimated_cost += median_cost
-                    fallback[direction] = reason
-                    unknown.pop(direction)
-                if "vault_gas_budget" not in signal.other_data:
-                    logger.warning(
-                        "Vault %s (%s:%s, %s) has unknown gas costs. Median used for %s. Zero used for %s",
-                        pair.get_vault_name(), pair.chain_id, pair.pool_address, pair.get_vault_protocol(),
-                        fallback or "none", unknown or "none",
-                    )
+                    pair = current_pair
 
-            blocked = estimated_cost > allowance
-            signal.other_data["vault_gas_budget"] = {
-                "position_size_usd": position_size,
-                "allowance_usd": float(allowance),
-                "entry_usd": costs.get("entry"),
-                "exit_usd": costs.get("exit"),
-                "estimated_usd": float(estimated_cost),
-                "known_cost_usd": float(known_cost),
-                "unknown": unknown,
-                "protocol_median": fallback,
-                "outcome": "suppressed" if blocked else "allowed",
-            }
-            if blocked:
-                logger.info(
-                    "Skipping vault rebalance for %s: estimated %s gas cost $%s exceeds the $%s allowance",
-                    pair.get_ticker(), " and ".join(directions), estimated_cost, allowance,
+        allowance = budget.get_allowance(position_size)
+        assert allowance is not None, "A gas budget needs an enabled cap"
+        routes = budget.routes.get(signal.pair.internal_id, {})
+        costs: dict[str, float] = {}
+        unknown = {}
+        known_cost = Decimal(0)
+        for direction in directions:
+            # Catalogue estimates are fixed by route and direction.
+            # Only a live route quoter uses the adjustment amount.
+            cost, reason = estimate_vault_gas_usd(pair, routes.get(direction), direction, quotes, trade_size=trade_size)
+            if cost is None:
+                unknown[direction] = reason
+            else:
+                costs[direction] = float(cost)
+                known_cost += cost
+
+        estimated_cost = known_cost
+        fallback = {}
+        if unknown:
+            # A closed or otherwise ineligible buy must not produce a
+            # missing-gas warning simply because its data is incomplete.
+            if not is_sell and not parking and not self._is_executable_cash_spending_buy(
+                signal, position_manager, current_positions, frozen_pairs,
+                individual_rebalance_min_threshold, cache_deposit_check=True,
+            ):
+                return
+            for direction, reason in tuple(unknown.items()):
+                median_cost = estimate_protocol_median_gas_usd(pair, direction, quotes, route=routes.get(direction))
+                if median_cost is None:
+                    costs[direction] = 0.0
+                    continue
+                costs[direction] = float(median_cost)
+                estimated_cost += median_cost
+                fallback[direction] = reason
+                unknown.pop(direction)
+            if "vault_gas_budget" not in signal.other_data:
+                logger.warning(
+                    "Vault %s (%s:%s, %s) has unknown gas costs. Median used for %s. Zero used for %s",
+                    pair.get_vault_name(), pair.chain_id, pair.pool_address, pair.get_vault_protocol(),
+                    fallback or "none", unknown or "none",
                 )
-                signal.flags.add(TradingPairSignalFlags.vault_gas_budget_exceeded)
-                signal.position_adjust_usd = 0.0
-                signal.position_adjust_quantity = 0.0
-                signal.position_adjust_ignored = True
+
+        stage = "after_cash_cap" if buys_only else "before_cash_cap"
+        if parking:
+            stage = "parking"
+        blocked = estimated_cost > allowance
+        signal.other_data["vault_gas_budget"] = {
+            "position_size_usd": position_size,
+            "trade_size_usd": trade_size,
+            "stage": stage,
+            "allowance_usd": float(allowance),
+            "entry_usd": costs.get("entry"),
+            "exit_usd": costs.get("exit"),
+            "estimated_usd": float(estimated_cost),
+            "known_cost_usd": float(known_cost),
+            "unknown": unknown,
+            "protocol_median": fallback,
+            "outcome": "suppressed" if blocked else "allowed",
+        }
+        if blocked:
+            logger.info(
+                "Skipping vault rebalance for %s: estimated %s gas cost $%s exceeds the $%s allowance",
+                pair.get_ticker(), " and ".join(directions), estimated_cost, allowance,
+            )
+            signal.flags.add(TradingPairSignalFlags.vault_gas_budget_exceeded)
+            signal.position_adjust_usd = 0.0
+            signal.position_adjust_quantity = 0.0
+            signal.position_adjust_ignored = True
 
     def generate_rebalance_trades_and_triggers(
         self,

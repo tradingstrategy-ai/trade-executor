@@ -26,6 +26,7 @@ from tradeexecutor.state.portfolio import Portfolio
 from tradeexecutor.state.position import TradingPosition
 from tradeexecutor.state.types import USDollarAmount
 from tradeexecutor.strategy.alpha_model import AlphaModel, TradingPairSignal, TradingPairSignalFlags
+from tradeexecutor.strategy.vault_gas import VaultGasBudget, VaultGasQuoteSnapshot
 from tradeexecutor.strategy.pandas_trader.position_manager import PositionManager
 from tradeexecutor.strategy.redemption import VaultTradeMinimumReason
 
@@ -424,7 +425,13 @@ class PhaseAwareAlphaModel(AlphaModel):
         return super()._should_carry_forward_position(position)
 
     # -- Phase 1 (park): defer closed-window deposits BEFORE trade generation --
-    def apply_phase_aware_intent(self, position_manager: PositionManager) -> None:
+    def apply_phase_aware_intent(
+        self,
+        position_manager: PositionManager,
+        *,
+        vault_gas_budget: VaultGasBudget | None = None,
+        vault_gas_quotes: VaultGasQuoteSnapshot | None = None,
+    ) -> None:
         """Park closed-window deposits and classify open park events, before trade generation.
 
         Call after :py:meth:`calculate_target_positions` and before
@@ -447,9 +454,19 @@ class PhaseAwareAlphaModel(AlphaModel):
         minimum check still justifies holding the prior reservation.
 
         :param position_manager: State and pricing for the current decision.
+        :param vault_gas_budget: Optional directional gas budget. Use the same
+            budget in :py:meth:`generate_rebalance_trades_and_triggers`, where
+            executable promotions are checked against the funded amount.
+        :param vault_gas_quotes: Quote snapshot shared with trade generation.
         """
         if self.phase_aware_cycle is None:
             return
+        gas_enabled = vault_gas_budget is not None and (
+            vault_gas_budget.max_bps is not None or vault_gas_budget.max_usd is not None
+        )
+        if gas_enabled and (vault_gas_quotes is None or vault_gas_quotes.timestamp != self.timestamp):
+            raise ValueError("Phase-aware vault gas quotes must belong to this decision cycle")
+
         other_data = position_manager.state.other_data
         pricing_model = position_manager.pricing_model
         open_events = read_open_park_events(other_data)
@@ -489,6 +506,16 @@ class PhaseAwareAlphaModel(AlphaModel):
                     signal, position_manager, Decimal(signal.position_adjust_usd), is_buy=True,
                 ):
                     continue
+                if gas_enabled:
+                    # An intent that would be a close cannot justify a deposit earmark.
+                    if self._is_full_close_target(signal):
+                        continue
+                    self._apply_vault_gas_budget_to_signal(
+                        signal, position_manager, vault_gas_budget, vault_gas_quotes,
+                        {}, set(), 0.0, parking=True,
+                    )
+                    if TradingPairSignalFlags.vault_gas_budget_exceeded in signal.flags:
+                        continue
                 self._park_signal(other_data, signal, open_events.get(vault_id))
 
         # 2. Stale-close open park events whose vault is no longer a live parked deposit.
@@ -517,8 +544,8 @@ class PhaseAwareAlphaModel(AlphaModel):
 
         Call after :py:meth:`generate_rebalance_trades_and_triggers`. A promotion
         candidate whose buy was suppressed usually keeps its park event open
-        to retry. A confirmed venue floor above the proposed amount releases
-        the cash for the next allocation. A later cycle can size a fresh order.
+        to retry. A confirmed minimum or gas-budget refusal releases the cash
+        for the next allocation. A later cycle can size a fresh order.
 
         Also records the cycle's blocked redemptions to the durable event log
         (:py:meth:`_reconcile_redemption_waits`) - diagnostic only, no trade decision
@@ -541,7 +568,10 @@ class PhaseAwareAlphaModel(AlphaModel):
             if vault_id not in deposited:
                 if (
                     signal is not None
-                    and signal.other_data.get("vault_trade_minimum_reason_code") == VaultTradeMinimumReason.below_minimum.value
+                    and (
+                        TradingPairSignalFlags.vault_gas_budget_exceeded in signal.flags
+                        or signal.other_data.get("vault_trade_minimum_reason_code") == VaultTradeMinimumReason.below_minimum.value
+                    )
                 ):
                     self._log_phase_aware_event(other_data, EVENT_CLOSE, vault_id, 0.0)
                 continue
