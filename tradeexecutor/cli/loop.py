@@ -555,7 +555,7 @@ class ExecutionLoop:
             debug_details.update(extra_debug_data)
 
         logger.trade(
-            "Performing strategy tick #%d for timestamp %s, cycle length is %s, trigger time was %s, live trading is %s, trading univese is %s, version %s, max cycles %s",
+            "Performing strategy tick #%d for timestamp %s, cycle length is %s, trigger time was %s, live trading is %s, trading universe is %s, version %s, max cycles %s",
             cycle,
             ts,
             cycle_duration.value,
