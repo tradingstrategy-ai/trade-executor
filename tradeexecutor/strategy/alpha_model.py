@@ -2937,72 +2937,93 @@ class AlphaModel:
         :param individual_rebalance_min_threshold: Minimum executable buy in USD.
         :param buys_only: Recheck purchases after funding has been determined.
         """
-        for signal in self.iterate_signals():
-            self._apply_vault_gas_budget_to_signal(
-                signal, position_manager, budget, quotes, current_positions,
-                frozen_pairs, individual_rebalance_min_threshold, buys_only=buys_only,
+        def is_executable_buy(signal: TradingPairSignal) -> bool:
+            return self._is_executable_cash_spending_buy(
+                signal, position_manager, current_positions, frozen_pairs,
+                individual_rebalance_min_threshold, cache_deposit_check=True,
             )
 
-    def _apply_vault_gas_budget_to_signal(
+        stage = "after_cash_cap" if buys_only else "before_cash_cap"
+        for signal in self.iterate_signals():
+            adjust = signal.position_adjust_usd
+            pair = signal.synthetic_pair or signal.pair
+            if not adjust or signal.position_adjust_ignored or signal.carry_forward_position or not pair.is_vault():
+                continue
+            full_close = self._is_full_close_target(signal)
+            current_position = current_positions.get(signal.pair.internal_id)
+            if full_close and current_position is None:
+                continue
+
+            is_sell = full_close or adjust < 0
+            if is_sell and (
+                buys_only or budget.round_trip_buys_only or signal.pair.internal_id in budget.mandatory_sell_pair_ids
+            ):
+                continue
+
+            trade_size = abs(adjust)
+            if full_close:
+                trade_size = float(current_position.get_available_trading_quantity()) * current_position.get_current_price()
+
+            if is_sell:
+                # Deselected holdings enter the model from State. Prefer the
+                # current universe observation when the vault is still listed.
+                universe = position_manager.strategy_universe
+                if universe is not None:
+                    try:
+                        current_pair = universe.get_pair_by_id(pair.internal_id)
+                    except (PairMapEntryMissing, PairNotFoundError):
+                        current_pair = None
+                    if (
+                        current_pair
+                        and current_pair.chain_id == pair.chain_id
+                        and current_pair.pool_address.lower() == pair.pool_address.lower()
+                    ):
+                        pair = current_pair
+
+            self._check_vault_gas_allowance(
+                signal, pair, budget, quotes,
+                trade_size=trade_size,
+                is_sell=is_sell,
+                stage=stage,
+                is_executable_buy=is_executable_buy,
+            )
+
+    def _check_vault_gas_allowance(
         self,
         signal: TradingPairSignal,
-        position_manager: PositionManager,
+        pair: TradingPairIdentifier,
         budget: VaultGasBudget,
         quotes: VaultGasQuoteSnapshot,
-        current_positions: dict,
-        frozen_pairs: set[TradingPairIdentifier],
-        individual_rebalance_min_threshold: USDollarAmount,
         *,
-        buys_only: bool = False,
-        parking: bool = False,
+        trade_size: USDollarAmount,
+        stage: Literal["parking", "before_cash_cap", "after_cash_cap"],
+        is_sell: bool = False,
+        is_executable_buy: Callable[[TradingPairSignal], bool] | None = None,
     ) -> None:
-        """Check a sized adjustment before it can create a trade or reserve.
+        """Price the selected adjustment and record or suppress it on the signal.
 
-        :py:meth:`PhaseAwareAlphaModel.apply_phase_aware_intent` checks a
-        deposit deferred solely by a closed funding window. That deposit
-        cannot currently execute, but its costs still govern the reservation.
+        :py:meth:`tradeexecutor.strategy.alpha_model.AlphaModel._apply_vault_gas_budget`
+        supplies sized trades for the rebalance.
+        :py:meth:`tradeexecutor.strategy.phase_aware.PhaseAwareAlphaModel.apply_phase_aware_intent`
+        supplies deferred deposits so an uneconomic deposit cannot reserve cash.
+
+        :param signal: Sized adjustment to annotate and zero if over budget.
+        :param pair: Vault pair carrying the route observations.
+        :param budget: Enabled cap and expected routes for this cycle.
+        :param quotes: Shared market prices or historical costs for this cycle.
+        :param trade_size: USD value of the immediate adjustment.
+        :param stage: Decision stage stored with the result.
+        :param is_sell: Price a redemption against the original holding value.
+        :param is_executable_buy: Optional executability check
+            before using fallbacks for a buy. Deferred deposits already pass
+            their own eligibility and minimum checks.
         """
-        adjust = signal.position_adjust_usd
-        pair = signal.synthetic_pair or signal.pair
-        if not adjust or signal.position_adjust_ignored or signal.carry_forward_position or not pair.is_vault():
-            return
-        full_close = self._is_full_close_target(signal)
-        current_position = current_positions.get(signal.pair.internal_id)
-        if full_close and current_position is None:
-            return
-
-        is_sell = full_close or adjust < 0
-        if is_sell and (
-            buys_only or budget.round_trip_buys_only or signal.pair.internal_id in budget.mandatory_sell_pair_ids
-        ):
-            return
-
-        trade_size = abs(adjust)
-        if full_close:
-            trade_size = float(current_position.get_available_trading_quantity()) * current_position.get_current_price()
-
         old_value = signal.old_value or 0
         # Cash caps change the adjustment while preserving the original target.
-        position_size = old_value if is_sell else old_value + adjust
+        position_size = old_value if is_sell else old_value + trade_size
         directions = ("exit",) if is_sell else ("entry",)
         if not is_sell and (budget.round_trip_buys_only or not old_value):
             directions = ("entry", "exit")
-
-        if is_sell:
-            # Deselected holdings enter the model from State. Prefer the
-            # current universe observation when the vault is still listed.
-            universe = position_manager.strategy_universe
-            if universe is not None:
-                try:
-                    current_pair = universe.get_pair_by_id(pair.internal_id)
-                except (PairMapEntryMissing, PairNotFoundError):
-                    current_pair = None
-                if (
-                    current_pair
-                    and current_pair.chain_id == pair.chain_id
-                    and current_pair.pool_address.lower() == pair.pool_address.lower()
-                ):
-                    pair = current_pair
 
         allowance = budget.get_allowance(position_size)
         assert allowance is not None, "A gas budget needs an enabled cap"
@@ -3026,10 +3047,7 @@ class AlphaModel:
         if unknown:
             # A closed or otherwise ineligible buy must not produce a
             # missing-gas warning simply because its data is incomplete.
-            if not is_sell and not parking and not self._is_executable_cash_spending_buy(
-                signal, position_manager, current_positions, frozen_pairs,
-                individual_rebalance_min_threshold, cache_deposit_check=True,
-            ):
+            if not is_sell and is_executable_buy and not is_executable_buy(signal):
                 return
             for direction, reason in tuple(unknown.items()):
                 median_cost = estimate_protocol_median_gas_usd(pair, direction, quotes, route=routes.get(direction))
@@ -3047,9 +3065,6 @@ class AlphaModel:
                     fallback or "none", unknown or "none",
                 )
 
-        stage = "after_cash_cap" if buys_only else "before_cash_cap"
-        if parking:
-            stage = "parking"
         blocked = estimated_cost > allowance
         reason_code = TradingPairSignalFlags.vault_gas_budget_exceeded.value if blocked else None
         reason = None
@@ -3193,9 +3208,10 @@ class AlphaModel:
             ``same_cycle_cash_buffer_usd`` as its headroom.
 
         :param vault_gas_budget:
-            Optional investor gas budget for discretionary vault rebalances.
-            An enabled budget requires synchronous cash reconciliation so a
-            suppressed redemption cannot fund buys.
+            Optional investor gas budget for vault rebalances. An enabled
+            budget requires synchronous cash reconciliation before the
+            final buy check. Under the legacy policy, the reconciled cash
+            also excludes proceeds from any suppressed redemption.
 
         :param vault_gas_quotes:
             Reusable quote snapshot for this decision cycle.
@@ -3415,7 +3431,14 @@ class AlphaModel:
         return trades
 
     def get_vault_gas_diagnostics(self, budget: VaultGasBudget) -> list[dict]:
-        """Return JSON-safe gas decisions for the strategy's cycle record."""
+        """Return the assessed signals for the strategy's saved cycle record.
+
+        The ECO and NB24 ``decide_trades`` callbacks save these rows after
+        trade generation so the final gas decisions survive State serialisation.
+
+        :param budget: Decision budget with the route per pair and direction.
+        :return: JSON-safe rows with route names, USD amounts and skip reasons.
+        """
         return [
             {
                 "timestamp": self.timestamp.isoformat(),

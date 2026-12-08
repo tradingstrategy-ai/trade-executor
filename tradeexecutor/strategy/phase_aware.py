@@ -510,10 +510,13 @@ class PhaseAwareAlphaModel(AlphaModel):
                     # An intent that would be a close cannot justify a deposit earmark.
                     if self._is_full_close_target(signal):
                         continue
-                    self._apply_vault_gas_budget_to_signal(
-                        signal, position_manager, vault_gas_budget, vault_gas_quotes,
-                        {}, set(), 0.0, parking=True,
-                    )
+                    pair = signal.synthetic_pair or signal.pair
+                    if pair.is_vault() and not signal.position_adjust_ignored:
+                        self._check_vault_gas_allowance(
+                            signal, pair, vault_gas_budget, vault_gas_quotes,
+                            trade_size=signal.position_adjust_usd,
+                            stage="parking",
+                        )
                     if TradingPairSignalFlags.vault_gas_budget_exceeded in signal.flags:
                         continue
                 self._park_signal(other_data, signal, open_events.get(vault_id))

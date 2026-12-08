@@ -16,9 +16,13 @@ after it drops out of the selected signals. Pass the snapshot, the per-pair
 entry and exit routes, and the strategy's USD or basis-point limits to
 :py:meth:`tradeexecutor.strategy.alpha_model.AlphaModel.generate_rebalance_trades_and_triggers`
 through its ``vault_gas_quotes`` and ``vault_gas_budget`` arguments. Set
-``cap_buys_to_sync_cash=True`` so a suppressed sale cannot fund a purchase.
+``cap_buys_to_sync_cash=True`` to fund only executable buys and recheck
+their gas costs at the funded size. Phase-aware strategies pass the same
+snapshot and budget to
+:py:meth:`tradeexecutor.strategy.phase_aware.PhaseAwareAlphaModel.apply_phase_aware_intent`
+before a deferred deposit reserves cash.
 
-::
+The default policy prices the following adjustments::
 
     Adjustment         Gas to include
     Open               Entry + eventual exit  --+
@@ -32,11 +36,13 @@ through its ``vault_gas_quotes`` and ``vault_gas_budget`` arguments. Set
                                         +-- No  --> Apply cash sizing,
                                                     then recheck buys
 
-The diagram covers discretionary trades. A strategy may exempt mandatory
-sales by pair ID. The basis-point allowance uses the resulting position value
-for a buy and the pre-sale holding value for a sell. When both caps are set,
-the smaller dollar allowance applies. Cash sizing can shrink a buy enough to
-breach its percentage cap on the second check. The estimate determines
+The default policy lets a strategy exempt mandatory sales by pair ID.
+With ``round_trip_buys_only=True``, both opens and increases price the
+deposit and the prospective redemption of the resulting holding. Actual
+reductions bypass the check. The basis-point allowance uses the resulting
+position value for a buy and the pre-sale holding value for a sell. When both
+caps are set, the smaller dollar allowance applies. Cash sizing can shrink
+a buy enough to breach its percentage cap on the second check. The estimate determines
 whether to plan the trade. It creates no gas debit in the simulated portfolio.
 
 Worked example
