@@ -39,10 +39,15 @@ def _observation(direction: str, gas: int) -> dict:
     )
 
 
-def mock_ipor_vault_entry() -> dict:
-    """Return one export-shaped Ethereum IPOR vault with both gas directions."""
-    entry = _observation("entry", 10_000_000)
-    exit_ = _observation("exit", 1_000_000)
+def mock_ipor_vault_entry(*, entry_gas: int = 10_000_000, exit_gas: int = 1_000_000) -> dict:
+    """Return an export-shaped Ethereum IPOR vault for offline gas decisions.
+
+    :param entry_gas: Total gas units across the investor deposit calls.
+    :param exit_gas: Gas units for the investor redemption call.
+    :return: Catalogue row with a fixed reference gas rate for both directions.
+    """
+    entry = _observation("entry", entry_gas)
+    exit_ = _observation("exit", exit_gas)
     address = "0x" + "1" * 40
     usdc = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
     entry.update(input_asset=usdc, input_decimals=6)

@@ -248,20 +248,14 @@ def mixed_rebalance_universe() -> TradingStrategyUniverse:
     """Create distinct synchronous holdings and buys with deterministic route fees."""
     entries = []
     for digit, name in (("3", "Held vault"), ("4", "Expensive buy"), ("5", "Affordable buy")):
-        entry = mock_ipor_vault_entry()
+        entry = (
+            mock_ipor_vault_entry(entry_gas=1_000_000, exit_gas=100_000)
+            if name == "Affordable buy"
+            else mock_ipor_vault_entry()
+        )
         address = "0x" + digit * 40
         entry.update(address=address, share_token_address=address, name=name, share_token=name)
         entry["transaction_costs"]["default"]["exit"]["last_success"]["input_asset"] = address
-        if name == "Affordable buy":
-            # Use a lower recorded reference rate with the same route and gas units.
-            for outcome in entry["transaction_costs"]["default"].values():
-                observation = outcome["last_success"]
-                total, = observation["totals"]
-                for field in ("execution_cost_raw", "total_cost_raw"):
-                    total[field] = str(int(total[field]) // 10)
-                for step in observation["steps"]:
-                    for field in ("gas_price_wei", "gas_cost_raw"):
-                        step[field] = str(int(step[field]) // 10)
         entries.append(entry)
     return create_mock_vault_gas_universe(entries)
 
