@@ -12,6 +12,7 @@ import cachetools
 import pandas as pd
 from web3 import Web3
 
+from tradeexecutor.backtest.vault_gas import collect_backtest_vault_gas_quotes
 from tradeexecutor.state.identifier import TradingPairIdentifier
 from tradeexecutor.state.state import State
 from tradeexecutor.state.types import USDollarPrice
@@ -23,6 +24,7 @@ from tradeexecutor.strategy.pricing_model import PricingModel
 from tradeexecutor.strategy.routing import RoutingState, RoutingModel
 from tradeexecutor.strategy.trading_strategy_universe import TradingStrategyUniverse
 from tradeexecutor.strategy.recorder.recorder import DecisionRecorder
+from tradeexecutor.strategy.vault_gas import VaultGasQuoteSnapshot, VaultGasRouteQuoter, collect_live_vault_gas_quotes
 from tradingstrategy.candle import CandleSampleUnavailable
 from tradingstrategy.liquidity import LiquidityDataUnavailable
 from tradingstrategy.pair import HumanReadableTradingPairDescription
@@ -953,6 +955,35 @@ class StrategyInput:
     #: The recorder stores this path and small position/trade identifiers only;
     #: executor state remains the sole state serialisation authority.
     state_path: Path | None = None
+
+    def get_vault_gas_quotes(
+        self,
+        chain_ids: set[int],
+        *,
+        quote_route: VaultGasRouteQuoter | None = None,
+    ) -> VaultGasQuoteSnapshot:
+        """Create the gas snapshot for this strategy decision.
+
+        :py:meth:`tradeexecutor.strategy.phase_aware.PhaseAwareAlphaModel.apply_phase_aware_intent`
+        checks gas before reserving cash. Rebalance sizing shares the same
+        snapshot to value executable adjustments. Live decisions use current
+        rates from the routing connections and prices in USD per fee token.
+        Replays use fixed catalogue reference costs and token prices offline.
+
+        :param chain_ids: Chains paying fees for the strategy's vault routes.
+        :param quote_route: Optional live provider for the actual investor calls,
+            including wrapping or data fees. Historical pricing ignores it.
+        :return: Quotes for :py:meth:`tradeexecutor.strategy.alpha_model.AlphaModel.generate_rebalance_trades_and_triggers`.
+        :raises ValueError: If live mode has no chain-aware routing connections.
+        """
+        if self.execution_context.mode.is_live_trading():
+            configurator = getattr(self.routing_model, "pair_configurator", None)
+            web3config = getattr(configurator, "web3config", None)
+            if web3config is None:
+                raise ValueError("Live vault gas budgeting requires chain-aware routing connections")
+            return collect_live_vault_gas_quotes(self.timestamp, chain_ids, web3config, quote_route=quote_route)
+
+        return collect_backtest_vault_gas_quotes(self.timestamp, chain_ids)
 
     def get_position_manager(
         self,

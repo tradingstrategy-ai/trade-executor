@@ -226,48 +226,56 @@ Behaviour to expect from a target-relative band:
 
 ## Vault gas budget
 
-A synchronous vault strategy can pass a `VaultGasBudget` and a cycle quote
-snapshot to `generate_rebalance_trades_and_triggers()` with
+A vault strategy can pass a `VaultGasBudget` and a cycle quote snapshot
+to `generate_rebalance_trades_and_triggers()` with
 `cap_buys_to_sync_cash=True`. The budget accepts a USD cap, a basis-point cap
 on position value, or both. Supply a measured route for each applicable
-direction. New positions use the combined entry and exit cost. Top-ups use
-the entry cost, and reductions use the exit cost. Pass mandatory sell pair IDs
-to exempt those exits from the gas budget.
+direction.
 
-The live collector fetches the native token price once per supported chain
-per cycle. A suppressed redemption releases no cash for other trades, and the
-model rechecks buys after cash sizing. Diagnostic estimates and reasons are
-recorded under `signal.other_data["vault_gas_budget"]`. The offline
-[sample strategy](../../strategies/test_only/vault_rebalance_gas_example.py)
-uses mocked Ethereum metadata and fixed backtest prices. Live estimates use
-repriceable Ethereum routes. In backtests, use `collect_backtest_vault_gas_quotes()`
-to combine fixed native-token USD prices with complete catalogue entry and
-exit costs. The [backtest gas module](../../tradeexecutor/backtest/vault_gas.py)
-explains the fixed-price assumption, the cash-sizing recheck and the USD 200
-IPOR example. The [vault gas pricing module](../../tradeexecutor/strategy/vault_gas.py)
-shows how replay resolves each direction when a catalogue cost is missing.
-The live collector uses current DefiLlama and RPC prices. This policy is for
-the synchronous model. Phase-aware parking and promotion need their own gas
-checks before using it.
+- The default policy checks both legs for a new position, the entry leg
+  for a top-up and the exit leg for a reduction. Mandatory sell pair IDs
+  exempt those exits. This check runs before the portfolio threshold.
+  A suppressed redemption releases no cash for other trades.
+- With `round_trip_buys_only=True`, openings and top-ups both check the
+  deposit and the prospective redemption of the resulting position.
+  Reductions and closes bypass the gas budget. The first buy check runs
+  after the portfolio threshold and its full-close exception, before cash
+  sizing. Eligible reductions can still run when the gas budget rejects
+  a buy. Buys skipped by the portfolio threshold carry that reason and
+  are absent from the gas refusal count.
 
-For each direction, use the vault's own estimate first, then the
-[catalogue protocol median](../../tradeexecutor/strategy/vault_gas_medians.py),
-then zero. The current median covers Ethereum direct investor routes in live
-decisions and backtests. Safe calls, separate claims and unknown routes use
-zero when a matching fee is unavailable. Include exit routes for existing
-holdings even when they fall out of the selected signals. An omitted exit
-route uses zero and the gas budget allows the exit to proceed to the other
-trade checks. The model warns once per eligible signal per cycle when it needs
-a fallback. The diagnostics record the reason and the measured subtotal.
-Call `warn_open_vaults_missing_entry_cost(universe.iterate_pairs())` after
-universe construction to report missing catalogue evidence. The table covers
-catalogue observations, including historical references. The signal warning
-covers current pricing and route gaps.
-The table reports catalogue admission, including ignored pairs retained in
-the universe. Run the [ECO smoke test](../../scripts/manual-defi-ecosystem-vault-gas.py)
-against the live catalogue to compare two decisions using one Ethereum gas
-quote. The default 30 basis points allows USD 0.60 for a USD 200 deposit and
-eventual withdrawal through the direct investor route.
+Give phase-aware strategies the same budget and quotes in
+`apply_phase_aware_intent()` so a deferred deposit is checked before it
+reserves cash. The rebalance checks executable purchases again after cash
+sizing. AlphaModel stores the estimate, allowance, stage and skip reason
+under `signal.other_data["vault_gas_budget"]`.
+
+The live collector shares current native token and RPC fee prices across
+the cycle. An optional quoter can supply fees for the actual investor
+route. ECO uses compatible recorded route observations to keep the quote
+work independent of the number of orders. In backtests,
+`collect_backtest_vault_gas_quotes()` uses fixed fee-token prices and
+complete recorded costs. The
+[backtest gas module](../../tradeexecutor/backtest/vault_gas.py) explains
+the USD 200 IPOR example, and the
+[vault gas pricing module](../../tradeexecutor/strategy/vault_gas.py)
+describes the fallback for missing route evidence.
+
+- Use the vault's own estimate, then a compatible
+  [protocol median](../../tradeexecutor/strategy/vault_gas_medians.py), then
+  zero for an unknown leg. The current median covers direct investor routes
+  on Ethereum. The model logs missing evidence and records the measured
+  subtotal. When budgeting actual exits, include routes for holdings that
+  fall out of the selected signals.
+- Call `warn_open_vaults_missing_entry_cost(universe.iterate_pairs())` after
+  universe construction to report missing catalogue observations, including
+  for ignored pairs retained in the universe. The per-signal warning covers
+  current pricing and route gaps.
+- The [ECO smoke test](../../scripts/manual-defi-ecosystem-vault-gas.py)
+  uses a direct investor route and one Ethereum quote. The 30 basis point
+  cap allows USD 0.60 for a USD 200 position. The
+  [offline sample](../../strategies/test_only/vault_rebalance_gas_example.py)
+  uses mocked Ethereum metadata and fixed backtest prices.
 
 ## Trade generation
 

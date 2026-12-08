@@ -37,6 +37,9 @@ incomplete coverage. ``known_cost_usd`` counts vault-specific observations,
 ``estimated_usd`` includes any median, and ``protocol_median`` and ``unknown``
 identify directions that used a median or zero respectively. A zero fallback
 lets the strategy proceed to its other trade checks despite the data gap.
+For a suppressed signal, ``reason_code`` is ``vault_gas_budget_exceeded`` and
+``reason`` gives the USD comparison. ``stage`` identifies when AlphaModel made
+the decision. The same reason appears in the signal table and cycle log.
 
 See :py:mod:`tradeexecutor.backtest.vault_gas` for the decision rules and a
 worked example with dollar and basis-point caps.
@@ -238,11 +241,22 @@ def collect_live_vault_gas_quotes(
     The quotes describe the current fee market. For fixed backtest costs use
     :py:func:`tradeexecutor.backtest.vault_gas.collect_backtest_vault_gas_quotes`.
 
+    :py:meth:`tradeexecutor.strategy.pandas_trader.strategy_input.StrategyInput.get_vault_gas_quotes`
+    uses this collector to share one market snapshot between parking and
+    cash sizing. Strategies can deliberately omit ``quote_route``, as ECO
+    does, to keep fee quote latency independent of per-order simulations.
+    The estimator then reprices compatible recorded gas units where supported
+    and reports other routes as unknown.
+
+    :param timestamp: Naive UTC timestamp identifying the decision cycle.
+    :param chain_ids: Chains paying the fees for the strategy's vault routes.
+    :param web3config: Existing RPC connections used for market gas rates.
     :param block_types: Execution block type for chains with separate fee
         markets, when specified by the strategy's route.
     :param quote_route: Current native network fees using the strategy's actual
         investor calls. The callback uses the route and size and does not fetch USD prices.
     :param asset_prices: Cycle USD values for any non-native fee assets.
+    :return: Shared market prices and optional route quoter for this cycle.
     """
     def gas_rate(chain_id: int) -> int | None:
         web3 = web3config.get_connection(ChainId(chain_id))
@@ -297,6 +311,9 @@ class VaultGasBudget:
     Supply routes explicitly per pair ID and direction to use matching vault
     observations. A missing fee can use a protocol median for a matching route
     or zero. The current median table covers Ethereum direct investor routes.
+
+    With ``round_trip_buys_only``, both opening and increasing exposure use
+    deposit plus prospective redemption gas. Reductions bypass this check.
     Mandatory sell IDs are cycle-specific strategy decisions.
     """
 
@@ -304,6 +321,7 @@ class VaultGasBudget:
     max_usd: float | None = None
     routes: dict[int, dict[str, VaultGasRoute]] = field(default_factory=dict)
     mandatory_sell_pair_ids: frozenset[int] = frozenset()
+    round_trip_buys_only: bool = False
 
     def __post_init__(self):
         for cap in (self.max_bps, self.max_usd):
@@ -320,6 +338,44 @@ class VaultGasBudget:
         if self.max_usd is not None:
             caps.append(Decimal(str(self.max_usd)))
         return min(caps, default=None)
+
+
+def build_round_trip_vault_gas_budget(
+    pairs: Iterable[TradingPairIdentifier],
+    max_bps: float,
+    *,
+    safe_wrapped: bool,
+) -> VaultGasBudget:
+    """Build the buy-only policy for the selected custody route.
+
+    Live Lagoon orders require quotes for the Safe wrapper. The catalogue's
+    direct investor observations are used only for the historical model.
+    Pass any complete Safe route quoter to
+    :py:meth:`tradeexecutor.strategy.pandas_trader.strategy_input.StrategyInput.get_vault_gas_quotes`.
+
+    :param pairs: Vault pairs with the current universe's cost observations.
+    :param max_bps: Maximum round-trip gas as basis points of the resulting holding.
+    :param safe_wrapped: Require Safe route evidence for live EVM custody.
+    :return: Round-trip policy for openings and increases.
+    """
+    routes = {}
+    for pair in pairs:
+        if not pair.is_vault():
+            continue
+        if safe_wrapped:
+            if pair.chain_id in CHAIN_GAS_TOKEN_TICKERS:
+                route = VaultGasRoute("default", "safe")
+                routes[pair.internal_id] = {"entry": route, "exit": route}
+            continue
+        observations = (pair.other_data or {}).get(VAULT_GAS_SNAPSHOT_KEY, {}).get("default", {})
+        routes[pair.internal_id] = {
+            direction: VaultGasRoute("default", observation["route"])
+            for direction, observation in observations.items()
+            if observation["route"] in (
+                "direct_investor", "direct_investor_claim", "direct_investor_operator_payout",
+            )
+        }
+    return VaultGasBudget(max_bps=max_bps, routes=routes, round_trip_buys_only=True)
 
 
 def warn_open_vaults_missing_entry_cost(pairs: Iterable[TradingPairIdentifier]) -> None:

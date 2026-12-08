@@ -1,9 +1,12 @@
 """Exercise the vault gas budget through real metadata, pricing and AlphaModel."""
 
 import datetime
+import logging
 from collections import Counter
+from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pandas as pd
@@ -17,11 +20,13 @@ from tradeexecutor.backtest.vault_gas import collect_backtest_vault_gas_quotes
 from tradeexecutor.ethereum.web3config import Web3Config
 from tradeexecutor.state.identifier import TradingPairIdentifier
 from tradeexecutor.state.state import State
-from tradeexecutor.strategy import vault_gas
-from tradeexecutor.strategy.alpha_model import AlphaModel, TradingPairSignalFlags
-from tradeexecutor.strategy.execution_context import unit_test_execution_context
+from tradeexecutor.strategy import phase_aware, vault_gas
+from tradeexecutor.strategy.alpha_model import AlphaModel, TradingPairSignalFlags, format_signals
+from tradeexecutor.strategy.execution_context import unit_test_execution_context, unit_test_trading_execution_context
 from tradeexecutor.strategy.fixed_size_risk import FixedSizeRiskModel
+from tradeexecutor.strategy.pandas_trader.position_manager import PositionManager
 from tradeexecutor.strategy.pandas_trader.strategy_input import StrategyInput
+from tradeexecutor.strategy.phase_aware import PhaseAwareAlphaModel, read_open_park_events
 from tradeexecutor.strategy.redemption import DepositCheckResult, DepositCheckStage
 from tradeexecutor.strategy.strategy_module import read_strategy_module
 from tradeexecutor.strategy.trading_strategy_universe import TradingStrategyUniverse
@@ -29,12 +34,14 @@ from tradeexecutor.strategy.vault_gas import (
     VaultGasBudget,
     VaultGasNativeFee,
     VaultGasRoute,
+    build_round_trip_vault_gas_budget,
     collect_live_vault_gas_quotes,
     collect_vault_gas_quotes,
     estimate_live_evm_vault_step,
     estimate_vault_gas_usd,
     warn_open_vaults_missing_entry_cost,
 )
+from tradeexecutor.strategy.weighting import weight_passthrouh
 from tradeexecutor.testing.unit_test_trader import UnitTestTrader
 from tradeexecutor.testing.vault_gas import (
     create_mock_vault_gas_universe,
@@ -145,7 +152,7 @@ def test_ipor_gas_budget(bps: int | None, usd: float | None, allowance: float, e
     assert cost == pytest.approx(Decimal(".08"))
 
 
-@pytest.mark.parametrize("exit_policy", ["budgeted", "mandatory", "unknown_route"])
+@pytest.mark.parametrize("exit_policy", ["budgeted", "mandatory", "unknown_route", "buy_only"])
 def test_gas_budget_discretionary_full_close(exit_policy: str) -> None:
     """Ensure a costly full redemption cannot fund a buy unless it is required.
 
@@ -190,6 +197,7 @@ def test_gas_budget_discretionary_full_close(exit_policy: str) -> None:
         max_bps=50,
         routes=routes,
         mandatory_sell_pair_ids=frozenset({held_pair.internal_id} if exit_policy == "mandatory" else ()),
+        round_trip_buys_only=exit_policy == "buy_only",
     )
     trades = alpha.generate_rebalance_trades_and_triggers(
         pm, cap_buys_to_sync_cash=True, vault_gas_budget=budget, vault_gas_quotes=quotes,
@@ -199,6 +207,8 @@ def test_gas_budget_discretionary_full_close(exit_policy: str) -> None:
         close, buy = trades
         assert close.closing and close.is_sell()
         assert buy.is_buy() and buy.get_planned_value() == pytest.approx(200)
+        if exit_policy == "buy_only":
+            assert "vault_gas_budget" not in alpha.signals[held_pair.internal_id].other_data
         if exit_policy == "unknown_route":
             missing = alpha.signals[held_pair.internal_id].other_data["vault_gas_budget"]
             assert missing["exit_usd"] == pytest.approx(0)
@@ -214,6 +224,353 @@ def test_gas_budget_discretionary_full_close(exit_policy: str) -> None:
         assert diagnostics["position_size_usd"] == pytest.approx(100)
         assert diagnostics["outcome"] == "suppressed"
     token_price.assert_called_once_with(1)
+
+
+def _size_vault_signals(
+    alpha: AlphaModel,
+    pm: PositionManager,
+    targets: dict[TradingPairIdentifier, float],
+) -> None:
+    """Translate USD targets into signals for the normal AlphaModel sizing pipeline."""
+    equity = sum(targets.values())
+    for pair, target in targets.items():
+        alpha.set_signal(pair, target / equity)
+    alpha.select_top_signals(len(targets))
+    alpha.assign_weights(weight_passthrouh)
+    alpha.normalise_weights(investable_equity=equity)
+    alpha.update_old_weights(pm.state.portfolio, ignore_credit=False)
+    alpha.calculate_target_positions(pm, investable_equity=equity)
+
+
+@pytest.fixture
+def mixed_rebalance_universe() -> TradingStrategyUniverse:
+    """Create distinct synchronous holdings and buys with deterministic route fees."""
+    entries = []
+    for digit, name in (("3", "Held vault"), ("4", "Expensive buy"), ("5", "Affordable buy")):
+        entry = (
+            mock_ipor_vault_entry(entry_gas=1_000_000, exit_gas=100_000)
+            if name == "Affordable buy"
+            else mock_ipor_vault_entry()
+        )
+        address = "0x" + digit * 40
+        entry.update(address=address, share_token_address=address, name=name, share_token=name)
+        entry["transaction_costs"]["default"]["exit"]["last_success"]["input_asset"] = address
+        entries.append(entry)
+    return create_mock_vault_gas_universe(entries)
+
+
+@pytest.mark.parametrize(("policy", "include_affordable_buy", "expected_orders"), [
+    pytest.param("disabled", False, {"Held vault": -25., "Expensive buy": 100.}, id="control"),
+    pytest.param("legacy", False, {}, id="legacy-order"),
+    pytest.param("buy_only", False, {"Held vault": -25.}, id="keeps-trim"),
+    pytest.param("buy_only", True, {"Held vault": -25., "Affordable buy": 100.}, id="funds-affordable-buy"),
+])
+def test_buy_only_gas_budget_preserves_trim_and_buy_funding(
+    mixed_rebalance_universe: TradingStrategyUniverse,
+    policy: str,
+    include_affordable_buy: bool,
+    expected_orders: dict[str, float],
+) -> None:
+    """Reject an expensive buy without cancelling a trim or starving a cheaper buy.
+
+    1. Size a $25 trim and a $100 buy, with an optional second buy.
+    2. Run the normal rebalance with distinct portfolio and sell minimums.
+    3. Check the planned trades and which gate suppressed the adjustment.
+    """
+    # 1. Fund the two-buy case with $76 of cash plus the $25 trim.
+    input = _make_input(mixed_rebalance_universe, cash=276 if include_affordable_buy else 500)
+    pairs = {pair.get_vault_name(): pair for pair in mixed_rebalance_universe.iterate_pairs()}
+    held, expensive, affordable = (pairs[name] for name in ("Held vault", "Expensive buy", "Affordable buy"))
+    trader = UnitTestTrader(input.state, price_impact=1., lp_fees=0.)
+    trader.time_travel(TIMESTAMP.to_pydatetime() - datetime.timedelta(hours=1))
+    trader.buy(held, Decimal(200), 1.)
+    targets = {held: 175., expensive: 100.}
+    if include_affordable_buy:
+        targets[affordable] = 100.
+    pm = input.get_position_manager()
+    alpha = PhaseAwareAlphaModel(TIMESTAMP, cycle=input.cycle)
+    _size_vault_signals(alpha, pm, targets)
+    trim = alpha.signals[held.internal_id]
+    buy = alpha.signals[expensive.internal_id]
+
+    # 2. Apply the strategy's portfolio and order minimums to the sized signals.
+    budget = None
+    quotes = None
+    if policy != "disabled":
+        budget = VaultGasBudget(
+            max_bps=30,
+            routes={pair.internal_id: {"entry": DIRECT, "exit": DIRECT} for pair in targets},
+            round_trip_buys_only=policy == "buy_only",
+        )
+        quotes = collect_backtest_vault_gas_quotes(TIMESTAMP, {1})
+    trades = alpha.generate_rebalance_trades_and_triggers(
+        pm, min_trade_threshold=50., individual_rebalance_min_threshold=50.,
+        sell_rebalance_min_threshold=10., cap_buys_to_sync_cash=True,
+        vault_gas_budget=budget, vault_gas_quotes=quotes,
+    )
+
+    # 3. The portfolio threshold and trade funding react differently to a buy refusal.
+    assert alpha.max_position_adjust_usd == pytest.approx(25 if policy == "legacy" else 100)
+    assert [trade.pair.get_vault_name() for trade in trades] == list(expected_orders)
+    signed_values = [trade.get_planned_value() * (1 if trade.is_buy() else -1) for trade in trades]
+    assert signed_values == pytest.approx(list(expected_orders.values()))
+    if policy != "disabled":
+        diagnostics = buy.other_data["vault_gas_budget"]
+        assert diagnostics["reason_code"] == "vault_gas_budget_exceeded"
+        assert diagnostics["stage"] == "before_cash_cap"
+    if policy == "legacy":
+        assert TradingPairSignalFlags.max_adjust_too_small in trim.flags
+    if policy == "buy_only":
+        assert not trades[0].closing
+        assert "vault_gas_budget" not in trim.other_data
+
+
+@pytest.mark.parametrize("full_close", [False, True])
+def test_portfolio_gate_takes_precedence_over_buy_only_gas_budget(
+    mixed_rebalance_universe: TradingStrategyUniverse, full_close: bool,
+) -> None:
+    """Preserve the portfolio threshold and its exception for a full close.
+
+    1. Size a $40 buy and a $25 reduction, both below the portfolio threshold.
+    2. Run a buy-only budget whose gas cost would reject the buy.
+    3. Verify that only a full close survives and the buy keeps the portfolio reason.
+    """
+    # 1. Generate a $25 trim or a $25 close alongside the same $40 buy.
+    input = _make_input(mixed_rebalance_universe, cash=500)
+    pairs = {pair.get_vault_name(): pair for pair in mixed_rebalance_universe.iterate_pairs()}
+    held, buy = pairs["Held vault"], pairs["Expensive buy"]
+    trader = UnitTestTrader(input.state, price_impact=1., lp_fees=0.)
+    trader.time_travel(TIMESTAMP.to_pydatetime() - datetime.timedelta(hours=1))
+    trader.buy(held, Decimal(25 if full_close else 200), 1.)
+    pm = input.get_position_manager()
+    alpha = PhaseAwareAlphaModel(TIMESTAMP, cycle=input.cycle)
+    targets = {buy: 40.} if full_close else {held: 175., buy: 40.}
+    _size_vault_signals(alpha, pm, targets)
+
+    # 2. At 30 basis points the $0.88 round trip would exceed $0.12.
+    budget = VaultGasBudget(
+        max_bps=30, routes={buy.internal_id: {"entry": DIRECT, "exit": DIRECT}}, round_trip_buys_only=True,
+    )
+    quotes = collect_backtest_vault_gas_quotes(TIMESTAMP, {1})
+    trades = alpha.generate_rebalance_trades_and_triggers(
+        pm, min_trade_threshold=50., individual_rebalance_min_threshold=50.,
+        sell_rebalance_min_threshold=10., cap_buys_to_sync_cash=True,
+        vault_gas_budget=budget, vault_gas_quotes=quotes,
+    )
+
+    # 3. The portfolio threshold decides the buy before its costs are checked.
+    buy_signal = alpha.signals[buy.internal_id]
+    assert TradingPairSignalFlags.max_adjust_too_small in buy_signal.flags
+    assert "vault_gas_budget" not in buy_signal.other_data
+    if full_close:
+        close, = trades
+        assert close.pair == held and close.is_sell() and close.closing
+        assert close.get_planned_value() == pytest.approx(25)
+    else:
+        assert trades == []
+        assert TradingPairSignalFlags.max_adjust_too_small in alpha.signals[held.internal_id].flags
+
+
+def test_buy_only_gas_budget_rechecks_funded_size() -> None:
+    """Apply the gas allowance to the funded buy as well as the original size.
+
+    1. Size a $400 buy with only $200 of synchronous buying power.
+    2. Run a 30 basis point buy-only budget for a $0.88 round trip.
+    3. Check that the smaller funded amount fails the second gas pass.
+    """
+    # 1. Size a buy whose $1.20 planned allowance exceeds its gas cost.
+    input = _make_input(create_mock_vault_gas_universe(), cash=200)
+    pair, = input.strategy_universe.iterate_pairs()
+    pm = input.get_position_manager()
+    alpha = AlphaModel(TIMESTAMP)
+    _size_vault_signals(alpha, pm, {pair: 400.})
+
+    # 2. Cash sizing halves the buy and its allowance.
+    budget = VaultGasBudget(
+        max_bps=30, routes={pair.internal_id: {"entry": DIRECT, "exit": DIRECT}}, round_trip_buys_only=True,
+    )
+    quotes = input.get_vault_gas_quotes({1})
+    assert quotes.use_reference_costs
+    trades = alpha.generate_rebalance_trades_and_triggers(
+        pm, min_trade_threshold=50., individual_rebalance_min_threshold=50.,
+        cap_buys_to_sync_cash=True, vault_gas_budget=budget, vault_gas_quotes=quotes,
+    )
+
+    # 3. The $200 buy clears the order minimum but its $0.60 gas allowance fails.
+    assert trades == []
+    diagnostics, = alpha.get_vault_gas_diagnostics(budget)
+    assert diagnostics["reason_code"] == "vault_gas_budget_exceeded"
+    assert diagnostics["stage"] == "after_cash_cap"
+    assert diagnostics["trade_size_usd"] == pytest.approx(200)
+    assert diagnostics["estimated_usd"] == pytest.approx(.88)
+    assert diagnostics["allowance_usd"] == pytest.approx(.60)
+
+
+@pytest.mark.parametrize("max_bps", [
+    pytest.param(30, id="refused-before-parking"),
+    pytest.param(50, id="earmark-released-after-cash-cap"),
+])
+def test_phase_aware_gas_budget(
+    monkeypatch: pytest.MonkeyPatch, max_bps: int,
+) -> None:
+    """Prevent over-budget deposits from holding a cash earmark.
+
+    1. Size a deposit for a temporarily closed vault.
+    2. Compare the gas cost with the allowance before parking.
+    3. If cash was earmarked, release it when the funded deposit fails the recheck.
+    """
+    # 1. Size a deposit for a temporarily closed vault.
+    input = _make_input(create_mock_vault_gas_universe(), cash=100)
+    pm = input.get_position_manager()
+    pair, = input.strategy_universe.iterate_pairs()
+    routes = {pair.internal_id: {"entry": DIRECT, "exit": DIRECT}}
+    quotes = collect_backtest_vault_gas_quotes(TIMESTAMP, {1})
+
+    def sized_alpha(cycle: int) -> PhaseAwareAlphaModel:
+        alpha = PhaseAwareAlphaModel(TIMESTAMP, cycle=cycle, window_gated_pair_ids={pair.internal_id})
+        _size_vault_signals(alpha, pm, {pair: 200.})
+        return alpha
+
+    # 2. Compare the gas cost before parking. Control the window locally so the
+    # test can open it in the next cycle without protocol schedule fixtures.
+    monkeypatch.setattr(phase_aware, "can_interact_with_vault", lambda *args, **kwargs: False)
+    monkeypatch.setattr(phase_aware, "get_vault_closure", lambda *args, **kwargs: Mock(reason="window_closed"))
+    waiting = sized_alpha(1)
+    budget = VaultGasBudget(max_bps=max_bps, routes=routes, round_trip_buys_only=True)
+    waiting.apply_phase_aware_intent(pm, vault_gas_budget=budget, vault_gas_quotes=quotes)
+    if max_bps == 30:
+        diagnostics, = waiting.get_vault_gas_diagnostics(budget)
+        assert diagnostics["stage"] == "parking"
+        assert diagnostics["reason_code"] == "vault_gas_budget_exceeded"
+        assert not read_open_park_events(input.state.other_data)
+        return
+
+    # 3. The reopened window can only fund $100, which allows $0.50 of gas.
+    assert read_open_park_events(input.state.other_data)[pair.internal_id].usd == pytest.approx(200)
+    monkeypatch.setattr(phase_aware, "can_interact_with_vault", lambda *args, **kwargs: True)
+    reopened = sized_alpha(2)
+    reopened.apply_phase_aware_intent(pm, vault_gas_budget=budget, vault_gas_quotes=quotes)
+    trades = reopened.generate_rebalance_trades_and_triggers(
+        pm, cap_buys_to_sync_cash=True, vault_gas_budget=budget, vault_gas_quotes=quotes,
+    )
+    reopened.reconcile_phase_aware_events(pm, trades)
+    assert trades == []
+    assert not read_open_park_events(input.state.other_data)
+    diagnostics, = reopened.get_vault_gas_diagnostics(budget)
+    assert diagnostics["stage"] == "after_cash_cap"
+    assert diagnostics["reason_code"] == "vault_gas_budget_exceeded"
+
+
+def test_vault_gas_budget_quotes_sub_epsilon_close_as_full_exit() -> None:
+    """Quote a full redemption when a tiny target weight calls for a close.
+
+    1. Open a holding and create a positive adjustment with a close target.
+    2. Quote the executable direction and size through an offline provider.
+    3. Verify that the gas check prices the full redemption and skips it.
+    """
+    # 1. Create a positive adjustment with a close target.
+    input = _make_input(create_mock_vault_gas_universe(), cash=300)
+    pair, = input.strategy_universe.iterate_pairs()
+    trader = UnitTestTrader(input.state, price_impact=1., lp_fees=0.)
+    trader.time_travel(TIMESTAMP.to_pydatetime() - datetime.timedelta(hours=1))
+    trader.buy(pair, Decimal(200), 1.)
+    alpha = AlphaModel(TIMESTAMP)
+    pm = input.get_position_manager()
+    _size_vault_signals(alpha, pm, {pair: 210.})
+    signal = alpha.signals[pair.internal_id]
+    signal.normalised_weight = .004
+    assert signal.position_adjust_usd == pytest.approx(10)
+
+    # 2. Use a fixed fee so the mock can verify the exact quote direction and size.
+    quotes = collect_vault_gas_quotes(TIMESTAMP, {1}, mock_native_token_usd, mock_gas_rate)
+    quote_route = Mock(return_value=(VaultGasNativeFee(1, "ETH", 18, 10**15),))
+    quotes = replace(quotes, quote_route=quote_route)
+    budget = VaultGasBudget(max_usd=1, routes={pair.internal_id: {"entry": DIRECT, "exit": DIRECT}})
+    trades = alpha.generate_rebalance_trades_and_triggers(
+        pm, cap_buys_to_sync_cash=True, vault_gas_budget=budget, vault_gas_quotes=quotes,
+    )
+    # 3. The executable redemption breaches the allowance.
+    assert trades == []
+    quote_route.assert_called_once_with(pair, DIRECT, "exit", 200.)
+    assert signal.other_data["vault_gas_budget"]["outcome"] == "suppressed"
+
+
+def test_round_trip_buy_policy_quotes_full_position_on_top_up() -> None:
+    """Include the full future redemption when budgeting a top-up.
+
+    1. Start with a $200 holding and add $100 at a fixed fee per direction.
+    2. Verify that the quote covers the $100 buy and eventual $300 redemption.
+    """
+    # 1. Use a fixed native fee to exercise the exact quoted amounts without RPC.
+    input = _make_input(create_mock_vault_gas_universe(), cash=300)
+    pair, = input.strategy_universe.iterate_pairs()
+    trader = UnitTestTrader(input.state, price_impact=1., lp_fees=0.)
+    trader.time_travel(TIMESTAMP.to_pydatetime() - datetime.timedelta(hours=1))
+    trader.buy(pair, Decimal(200), 1.)
+    pm = input.get_position_manager()
+    quote_route = Mock(return_value=(VaultGasNativeFee(1, "ETH", 18, 220_000_000_000_000),))
+    quotes = replace(collect_vault_gas_quotes(TIMESTAMP, {1}, mock_native_token_usd, mock_gas_rate), quote_route=quote_route)
+    budget = VaultGasBudget(
+        max_usd=.85, routes={pair.internal_id: {"entry": DIRECT, "exit": DIRECT}}, round_trip_buys_only=True,
+    )
+
+    # 2. The deposit and full future exit together exceed the top-up allowance.
+    alpha = AlphaModel(TIMESTAMP)
+    _size_vault_signals(alpha, pm, {pair: 300.})
+    trades = alpha.generate_rebalance_trades_and_triggers(
+        pm, cap_buys_to_sync_cash=True, vault_gas_budget=budget, vault_gas_quotes=quotes,
+    )
+    assert trades == []
+    assert quote_route.call_count == 2
+    quote_route.assert_any_call(pair, DIRECT, "entry", 100.)
+    quote_route.assert_any_call(pair, DIRECT, "exit", 300.)
+
+
+def test_live_gas_budget_reports_skip(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Show the same live gas refusal in the diagnostics, signal table and log.
+
+    1. Prepare recorded costs and deterministic market quotes.
+    2. Size a buy and run the decision with the correct quote mode.
+    3. Compare the saved reason, signal table and log.
+    """
+    # 1. Supply market prices locally so the live collector needs no network.
+    entry = mock_ipor_vault_entry()
+    for observation in entry["transaction_costs"]["default"].values():
+        observation["last_success"].update(route="safe", observed_at="2025-03-31T12:00:00Z")
+
+    input = _make_input(create_mock_vault_gas_universe([entry]), cash=1_000)
+    input.execution_context = unit_test_trading_execution_context
+    web3config = Mock(spec=Web3Config)
+    input.routing_model = SimpleNamespace(pair_configurator=SimpleNamespace(web3config=web3config))
+    monkeypatch.setattr(vault_gas, "get_current_gas_token_price", mock_native_token_usd)
+    monkeypatch.setattr(vault_gas, "estimate_gas_price", lambda *args, **kwargs: GasPriceSuggestion(
+        method=GasPriceMethod.legacy, legacy_gas_price=mock_gas_rate(1),
+    ))
+
+    # 2. Size the buy and use the correct quote mode.
+    pair, = input.strategy_universe.iterate_pairs()
+    pm = input.get_position_manager()
+    alpha = AlphaModel(TIMESTAMP)
+    _size_vault_signals(alpha, pm, {pair: 200.})
+
+    budget = build_round_trip_vault_gas_budget([pair], 30, safe_wrapped=True)
+    quotes = input.get_vault_gas_quotes({1})
+    with caplog.at_level(logging.INFO):
+        trades = alpha.generate_rebalance_trades_and_triggers(
+            pm, execution_context=input.execution_context, cap_buys_to_sync_cash=True,
+            vault_gas_budget=budget, vault_gas_quotes=quotes,
+        )
+    # 3. Check that the reason reaches every diagnostic surface.
+    web3config.get_connection.assert_called_once_with(ChainId.ethereum)
+    assert trades == []
+    diagnostics, = alpha.get_vault_gas_diagnostics(budget)
+    assert diagnostics["reason_code"] == "vault_gas_budget_exceeded"
+    assert diagnostics["estimated_usd"] == pytest.approx(.88)
+    assert diagnostics["reason"] in caplog.text
+    assert diagnostics["reason_code"] in caplog.text
+    assert format_signals(alpha)["Gas skip reason"].iloc[0] == diagnostics["reason"]
 
 
 def test_vault_gas_quote_reuse_and_incomplete_observations(monkeypatch: pytest.MonkeyPatch) -> None:
