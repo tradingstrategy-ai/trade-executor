@@ -297,6 +297,9 @@ class VaultGasBudget:
     Supply routes explicitly per pair ID and direction to use matching vault
     observations. A missing fee can use a protocol median for a matching route
     or zero. The current median table covers Ethereum direct investor routes.
+
+    With ``round_trip_buys_only``, both opening and increasing exposure use
+    deposit plus prospective redemption gas. Reductions bypass this check.
     Mandatory sell IDs are cycle-specific strategy decisions.
     """
 
@@ -304,6 +307,7 @@ class VaultGasBudget:
     max_usd: float | None = None
     routes: dict[int, dict[str, VaultGasRoute]] = field(default_factory=dict)
     mandatory_sell_pair_ids: frozenset[int] = frozenset()
+    round_trip_buys_only: bool = False
 
     def __post_init__(self):
         for cap in (self.max_bps, self.max_usd):

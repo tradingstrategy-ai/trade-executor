@@ -147,7 +147,7 @@ def test_ipor_gas_budget(bps: int | None, usd: float | None, allowance: float, e
     assert cost == pytest.approx(Decimal(".08"))
 
 
-@pytest.mark.parametrize("exit_policy", ["budgeted", "mandatory", "unknown_route"])
+@pytest.mark.parametrize("exit_policy", ["budgeted", "mandatory", "unknown_route", "buy_only"])
 def test_gas_budget_discretionary_full_close(exit_policy: str) -> None:
     """Ensure a costly full redemption cannot fund a buy unless it is required.
 
@@ -192,6 +192,7 @@ def test_gas_budget_discretionary_full_close(exit_policy: str) -> None:
         max_bps=50,
         routes=routes,
         mandatory_sell_pair_ids=frozenset({held_pair.internal_id} if exit_policy == "mandatory" else ()),
+        round_trip_buys_only=exit_policy == "buy_only",
     )
     trades = alpha.generate_rebalance_trades_and_triggers(
         pm, cap_buys_to_sync_cash=True, vault_gas_budget=budget, vault_gas_quotes=quotes,
@@ -201,6 +202,8 @@ def test_gas_budget_discretionary_full_close(exit_policy: str) -> None:
         close, buy = trades
         assert close.closing and close.is_sell()
         assert buy.is_buy() and buy.get_planned_value() == pytest.approx(200)
+        if exit_policy == "buy_only":
+            assert "vault_gas_budget" not in alpha.signals[held_pair.internal_id].other_data
         if exit_policy == "unknown_route":
             missing = alpha.signals[held_pair.internal_id].other_data["vault_gas_budget"]
             assert missing["exit_usd"] == pytest.approx(0)
@@ -307,6 +310,51 @@ def test_vault_gas_budget_quotes_sub_epsilon_close_as_full_exit():
     assert trades == []
     quote_route.assert_called_once_with(pair, DIRECT, "exit", 200.)
     assert signal.other_data["vault_gas_budget"]["outcome"] == "suppressed"
+
+
+def test_round_trip_buy_policy_checks_top_up_and_skips_trim():
+    """A top-up budgets its future unwind, while a trim can still execute."""
+    entry = mock_ipor_vault_entry()
+    input = _make_input(create_mock_vault_gas_universe([entry]), cash=300)
+    pair, = input.strategy_universe.iterate_pairs()
+    trader = UnitTestTrader(input.state, price_impact=1., lp_fees=0.)
+    trader.time_travel(TIMESTAMP.to_pydatetime() - datetime.timedelta(hours=1))
+    trader.buy(pair, Decimal(200), 1.)
+    pm = input.get_position_manager()
+    quote_route = Mock(return_value=(VaultGasNativeFee(1, "ETH", 18, 220_000_000_000_000),))
+    quotes = replace(collect_vault_gas_quotes(TIMESTAMP, {1}, mock_native_token_usd, mock_gas_rate), quote_route=quote_route)
+    budget = VaultGasBudget(
+        max_usd=.85, routes={pair.internal_id: {"entry": DIRECT, "exit": DIRECT}}, round_trip_buys_only=True,
+    )
+
+    def generate_trades(target: float):
+        alpha = AlphaModel(TIMESTAMP)
+        alpha.set_signal(pair, 1.)
+        alpha.select_top_signals(1)
+        alpha.assign_weights()
+        alpha.normalise_weights(investable_equity=target)
+        alpha.update_old_weights(input.state.portfolio, ignore_credit=False)
+        alpha.calculate_target_positions(pm, investable_equity=target)
+        trades = alpha.generate_rebalance_trades_and_triggers(
+            pm, cap_buys_to_sync_cash=True, vault_gas_budget=budget, vault_gas_quotes=quotes,
+        )
+        return trades, alpha.signals[pair.internal_id]
+
+    trades, signal = generate_trades(300.)
+    assert trades == []
+    diagnostics = signal.other_data["vault_gas_budget"]
+    assert diagnostics["estimated_usd"] == pytest.approx(.88)
+    assert diagnostics["outcome"] == "suppressed"
+    assert quote_route.call_count == 2
+    quote_route.assert_any_call(pair, DIRECT, "entry", 100.)
+    quote_route.assert_any_call(pair, DIRECT, "exit", 300.)
+
+    quote_route.reset_mock()
+    trades, signal = generate_trades(150.)
+    trade, = trades
+    assert trade.is_sell() and not trade.closing
+    assert "vault_gas_budget" not in signal.other_data
+    quote_route.assert_not_called()
 
 
 def test_vault_gas_quote_reuse_and_incomplete_observations(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -2972,17 +2972,20 @@ class AlphaModel:
             return
 
         is_sell = full_close or adjust < 0
+        if is_sell and (
+            buys_only or budget.round_trip_buys_only or signal.pair.internal_id in budget.mandatory_sell_pair_ids
+        ):
+            return
+
         trade_size = abs(adjust)
         if full_close:
             trade_size = float(current_position.get_available_trading_quantity()) * current_position.get_current_price()
-        if is_sell and (buys_only or signal.pair.internal_id in budget.mandatory_sell_pair_ids):
-            return
 
         old_value = signal.old_value or 0
         # Cash caps change the adjustment while preserving the original target.
         position_size = old_value if is_sell else old_value + adjust
         directions = ("exit",) if is_sell else ("entry",)
-        if not is_sell and not old_value:
+        if not is_sell and (budget.round_trip_buys_only or not old_value):
             directions = ("entry", "exit")
 
         if is_sell:
@@ -3010,7 +3013,8 @@ class AlphaModel:
         for direction in directions:
             # Catalogue estimates are fixed by route and direction.
             # Only a live route quoter uses the adjustment amount.
-            cost, reason = estimate_vault_gas_usd(pair, routes.get(direction), direction, quotes, trade_size=trade_size)
+            route_size = position_size if direction == "exit" and not is_sell else trade_size
+            cost, reason = estimate_vault_gas_usd(pair, routes.get(direction), direction, quotes, trade_size=route_size)
             if cost is None:
                 unknown[direction] = reason
             else:
