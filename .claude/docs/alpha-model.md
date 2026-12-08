@@ -234,10 +234,15 @@ direction.
 
 - The default policy checks both legs for a new position, the entry leg
   for a top-up and the exit leg for a reduction. Mandatory sell pair IDs
-  exempt those exits. A suppressed redemption releases no cash for other trades.
+  exempt those exits. This check runs before the portfolio threshold.
+  A suppressed redemption releases no cash for other trades.
 - With `round_trip_buys_only=True`, openings and top-ups both check the
   deposit and the prospective redemption of the resulting position.
-  Reductions and closes bypass the gas budget.
+  Reductions and closes bypass the gas budget. The first buy check runs
+  after the portfolio threshold and its full-close exception, before cash
+  sizing. Eligible reductions can still run when the gas budget rejects
+  a buy. Buys skipped by the portfolio threshold carry that reason and
+  are absent from the gas refusal count.
 
 Give phase-aware strategies the same budget and quotes in
 `apply_phase_aware_intent()` so a deferred deposit is checked before it

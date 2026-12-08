@@ -3210,8 +3210,10 @@ class AlphaModel:
         :param vault_gas_budget:
             Optional investor gas budget for vault rebalances. An enabled
             budget requires synchronous cash reconciliation before the
-            final buy check. Under the legacy policy, the reconciled cash
-            also excludes proceeds from any suppressed redemption.
+            final buy check. The buy-only policy first checks gas after
+            the portfolio threshold so a rejected buy cannot cancel an
+            otherwise eligible reduction. The legacy policy can suppress
+            redemptions before the threshold and cash reconciliation.
 
         :param vault_gas_quotes:
             Reusable quote snapshot for this decision cycle.
@@ -3260,7 +3262,7 @@ class AlphaModel:
                 individual_rebalance_min_threshold,
                 sell_rebalance_min_threshold,
             )
-        if gas_budget_enabled:
+        if gas_budget_enabled and not vault_gas_budget.round_trip_buys_only:
             self._apply_vault_gas_budget(
                 position_manager, vault_gas_budget, vault_gas_quotes, current_positions,
                 frozen_pairs, individual_rebalance_min_threshold,
@@ -3320,6 +3322,14 @@ class AlphaModel:
                 signal.position_adjust_usd = 0.0
                 signal.position_adjust_quantity = 0.0
                 signal.flags.add(TradingPairSignalFlags.max_adjust_too_small)
+
+        if gas_budget_enabled and vault_gas_budget.round_trip_buys_only:
+            # Once the portfolio qualifies, exclude expensive buys before they
+            # can take a share of the cash available to the other purchases.
+            self._apply_vault_gas_budget(
+                position_manager, vault_gas_budget, vault_gas_quotes, current_positions,
+                frozen_pairs, individual_rebalance_min_threshold,
+            )
 
         # Buys are normally financed by this cycle's sells executing first;
         # async vault redemptions only enter the queue and pay out cycles later,
