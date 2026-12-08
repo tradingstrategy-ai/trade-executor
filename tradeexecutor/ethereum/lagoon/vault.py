@@ -206,6 +206,11 @@ class LagoonSettlementPreflight:
     # Current pending redemption share balance in the Lagoon Silo, in raw units.
     pending_redemption_shares_raw: int = 0
 
+    @property
+    def waits_for_window_reset(self) -> bool:
+        """The queue fits a fresh window, so a later cycle settles it without Safe governance."""
+        return self.manual_settlement_required and self.actual_amount_raw <= self.max_amount_raw
+
 
 def fetch_lagoon_guard_v0_settlement_metadata(
     vault: LagoonVault,
@@ -1312,6 +1317,42 @@ class LagoonVaultSyncModel(AddressSyncModel):
             pending_redemption_shares_raw=pending_redemption_shares_raw,
         )
 
+    def _log_lagoon_settlement_window_wait(
+        self,
+        preflight: LagoonSettlementPreflight,
+    ) -> None:
+        """Report a queue that only has to wait for the GuardV0 window to reset.
+
+        This is the normal outcome of a large deposit, so it is a trade log
+        line, rather than an alert asking the operator to do something.
+
+        The NAV update has already been sent when this runs. The window end is
+        only shown to the operator, so an RPC failure while reading it falls
+        back to a generic description instead of failing the treasury sync.
+        """
+        underlying_token = self.vault.underlying_token
+        try:
+            metadata = fetch_lagoon_guard_v0_settlement_metadata(self.vault)
+        except Exception as e:
+            logger.warning("Could not read the GuardV0 settlement window end for the wait message: %s", e)
+            metadata = None
+        window_end = (
+            f"{native_datetime_utc_fromtimestamp(metadata['settlement_window_end_timestamp'])} UTC"
+            if metadata
+            else "the window end"
+        )
+        logger.trade(
+            "Lagoon settlement waiting for the GuardV0 window: %s %s queued, %s %s left of the %s %s budget. "
+            "Settles automatically on the first cycle after %s.",
+            underlying_token.convert_to_decimals(preflight.actual_amount_raw),
+            underlying_token.symbol,
+            underlying_token.convert_to_decimals(preflight.max_amount_raw - preflight.already_used_raw),
+            underlying_token.symbol,
+            underlying_token.convert_to_decimals(preflight.max_amount_raw),
+            underlying_token.symbol,
+            window_end,
+        )
+
     def _log_manual_lagoon_settlement_required(
         self,
         preflight: LagoonSettlementPreflight,
@@ -1323,12 +1364,12 @@ class LagoonVaultSyncModel(AddressSyncModel):
         assert preflight.max_amount_raw is not None
         underlying_token = self.vault.underlying_token
         logger.error(
-            "Lagoon automated settlement skipped: queue exceeds the remaining "
+            "Lagoon automated settlement skipped: queue exceeds the whole "
             "GuardV0 settlement-window budget. "
             "chain=%d vault=%s safe_address=%s module=%s pending_deposit=%s %s "
             "pending_redemption_shares_raw=%d gross_flow=%s %s (%d raw) already_used=%s %s (%d raw) cap=%s %s (%d raw). "
-            "NAV update succeeded and both queues remain pending. Wait for the "
-            "window to reset or use direct Safe governance. Gnosis Safe Transaction Builder: "
+            "NAV update succeeded and both queues remain pending. A window reset "
+            "cannot help: use direct Safe governance. Gnosis Safe Transaction Builder: "
             "Safe=%s, to=%s, value=0, operation=0, ABI=%s, _newTotalAssets=%d.",
             self.chain_id.value,
             self.vault.address,
@@ -1605,7 +1646,9 @@ class LagoonVaultSyncModel(AddressSyncModel):
             pending_redemptions = flow_manager.calculate_underlying_needed_for_redemptions(metadata_block_number)
             share_count = vault.fetch_total_supply(metadata_block_number)
 
-            if preflight.manual_settlement_required:
+            if preflight.waits_for_window_reset:
+                self._log_lagoon_settlement_window_wait(preflight)
+            elif preflight.manual_settlement_required:
                 # Gross flow is above the GuardV0 cap. The Safe, rather than
                 # the guarded asset manager, must deliberately settle it.
                 self._log_manual_lagoon_settlement_required(

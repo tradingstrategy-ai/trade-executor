@@ -14,13 +14,14 @@ from eth_defi.erc_4626.vault_protocol.lagoon.deployment import (
     LagoonDeploymentParameters,
     deploy_automated_lagoon_vault,
 )
-from eth_defi.compat import native_datetime_utc_now
+from eth_defi.compat import native_datetime_utc_fromtimestamp, native_datetime_utc_now
 from eth_defi.hotwallet import HotWallet, SignedTransactionWithNonce
 from eth_defi.token import TokenDetails, USDC_NATIVE_TOKEN
 from eth_defi.trace import assert_transaction_success_with_explanation
 from tradingstrategy.chain import ChainId
 
 from tradeexecutor.cli.bootstrap import create_metadata
+from tradeexecutor.cli.log import setup_custom_log_levels
 from tradeexecutor.ethereum.lagoon import vault as lagoon_sync
 from tradeexecutor.ethereum.lagoon.vault import (
     LAGOON_SETTLE_DEPOSIT_SAFE_TRANSACTION_BUILDER_ABI,
@@ -348,7 +349,7 @@ def test_lagoon_guard_posts_nav_but_defers_flow_exceeding_window_budget(
     assert base_usdc_token.fetch_balance_of(vault.address) == vault_balance_before
     assert vault.trading_strategy_module.functions.getLagoonSettlementSafetyConfig(vault.address).call()[6:] == safety_before[6:]
     assert state.sync.treasury.pending_redemptions == pytest.approx(2)
-    assert "remaining GuardV0 settlement-window budget" in caplog.text
+    assert "whole GuardV0 settlement-window budget" in caplog.text
     assert "gross_flow=" in caplog.text
     assert "(10999999 raw)" in caplog.text
     assert "already_used=5" in caplog.text
@@ -358,3 +359,51 @@ def test_lagoon_guard_posts_nav_but_defers_flow_exceeding_window_budget(
     assert f"safe_address={vault.safe_address}" in caplog.text
     assert LAGOON_SETTLE_DEPOSIT_SAFE_TRANSACTION_BUILDER_ABI in caplog.text
     assert f"_newTotalAssets={base_usdc_token.convert_to_raw(Decimal(5))}" in caplog.text
+
+
+def test_lagoon_guard_waits_for_window_reset_when_flow_fits_the_cap(
+    web3: Web3,
+    guarded_lagoon_vault: LagoonAutomatedDeployment,
+    base_usdc_token: TokenDetails,
+    vault_strategy_universe: TradingStrategyUniverse,
+    depositor: HexAddress,
+    asset_manager: HotWallet,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A queue that only overflows the remaining budget is not an operator alert.
+
+    1. Bootstrap and finalise a below-cap deposit, consuming half of the budget.
+    2. Queue a deposit within the cap but above the remaining budget.
+    3. Force the post-valuation treasury sync.
+    4. Verify it posts NAV only, keeps the queue and logs the wait without an error.
+    """
+    setup_custom_log_levels()
+    vault = guarded_lagoon_vault.vault
+    sync_model = LagoonVaultSyncModel(vault=vault, hot_wallet=asset_manager)
+    state = State()
+    sync_model.sync_initial(state, reserve_asset=vault_strategy_universe.get_reserve_asset(), reserve_token_price=1.0)
+
+    # 1. Bootstrap and finalise a below-cap deposit, consuming half of the budget.
+    _request_deposit(guarded_lagoon_vault, base_usdc_token, depositor, Decimal(5))
+    assert len(sync_model.sync_treasury(native_datetime_utc_now(), state, post_valuation=True)) == 1
+    window_end = vault.trading_strategy_module.functions.getLagoonSettlementSafetyConfig(vault.address).call()[7]
+
+    # 2. Queue a deposit within the cap but above the remaining budget.
+    _request_deposit(guarded_lagoon_vault, base_usdc_token, depositor, Decimal(7))
+    nonce_before = web3.eth.get_transaction_count(asset_manager.address)
+
+    # 3. Force the post-valuation treasury sync.
+    with caplog.at_level(logging.INFO):
+        events = sync_model.sync_treasury(native_datetime_utc_now(), state, post_valuation=True, force_valuation=True)
+
+    # 4. Verify it posts NAV only, keeps the queue and logs the wait without an error.
+    assert events == []
+    assert web3.eth.get_transaction_count(asset_manager.address) == nonce_before + 1
+    assert base_usdc_token.fetch_balance_of(vault.silo_address) == Decimal(7)
+    wait_records = [r for r in caplog.records if "waiting for the GuardV0 window" in r.getMessage()]
+    assert [r.levelno for r in wait_records] == [logging.TRADE]
+    message = wait_records[0].getMessage()
+    assert "7 USDC queued" in message
+    assert "5 USDC left of the 10 USDC budget" in message
+    assert str(native_datetime_utc_fromtimestamp(window_end)) in message
+    assert "Lagoon automated settlement skipped" not in caplog.text
