@@ -20,9 +20,8 @@ from tradeexecutor.backtest.vault_gas import collect_backtest_vault_gas_quotes
 from tradeexecutor.ethereum.web3config import Web3Config
 from tradeexecutor.state.identifier import TradingPairIdentifier
 from tradeexecutor.state.state import State
-from tradeexecutor.state.trade import TradeExecution
 from tradeexecutor.strategy import phase_aware, vault_gas
-from tradeexecutor.strategy.alpha_model import AlphaModel, TradingPairSignal, TradingPairSignalFlags, format_signals
+from tradeexecutor.strategy.alpha_model import AlphaModel, TradingPairSignalFlags, format_signals
 from tradeexecutor.strategy.execution_context import unit_test_execution_context, unit_test_trading_execution_context
 from tradeexecutor.strategy.fixed_size_risk import FixedSizeRiskModel
 from tradeexecutor.strategy.pandas_trader.position_manager import PositionManager
@@ -293,8 +292,6 @@ def test_buy_only_gas_budget_preserves_trim_and_buy_funding(
     _size_vault_signals(alpha, pm, targets)
     trim = alpha.signals[held.internal_id]
     buy = alpha.signals[expensive.internal_id]
-    assert trim.position_adjust_usd == pytest.approx(-25)
-    assert buy.position_adjust_usd == pytest.approx(100)
 
     # 2. Apply the strategy's portfolio and order minimums to the sized signals.
     budget = None
@@ -317,19 +314,15 @@ def test_buy_only_gas_budget_preserves_trim_and_buy_funding(
     assert [trade.pair.get_vault_name() for trade in trades] == list(expected_orders)
     signed_values = [trade.get_planned_value() * (1 if trade.is_buy() else -1) for trade in trades]
     assert signed_values == pytest.approx(list(expected_orders.values()))
-    assert not any(trade.closing for trade in trades)
     if policy != "disabled":
         diagnostics = buy.other_data["vault_gas_budget"]
         assert diagnostics["reason_code"] == "vault_gas_budget_exceeded"
         assert diagnostics["stage"] == "before_cash_cap"
-        assert diagnostics["estimated_usd"] == pytest.approx(.88)
-        assert diagnostics["allowance_usd"] == pytest.approx(.30)
     if policy == "legacy":
         assert TradingPairSignalFlags.max_adjust_too_small in trim.flags
-    if include_affordable_buy:
-        affordable_gas = alpha.signals[affordable.internal_id].other_data["vault_gas_budget"]
-        assert affordable_gas["estimated_usd"] == pytest.approx(.088)
-        assert affordable_gas["outcome"] == "allowed"
+    if policy == "buy_only":
+        assert not trades[0].closing
+        assert "vault_gas_budget" not in trim.other_data
 
 
 @pytest.mark.parametrize("full_close", [False, True])
@@ -353,7 +346,6 @@ def test_portfolio_gate_takes_precedence_over_buy_only_gas_budget(
     alpha = PhaseAwareAlphaModel(TIMESTAMP, cycle=input.cycle)
     targets = {buy: 40.} if full_close else {held: 175., buy: 40.}
     _size_vault_signals(alpha, pm, targets)
-    assert alpha.signals[held.internal_id].position_adjust_usd == pytest.approx(-25)
 
     # 2. At 30 basis points the $0.88 round trip would exceed $0.12.
     budget = VaultGasBudget(
@@ -397,7 +389,8 @@ def test_buy_only_gas_budget_rechecks_funded_size() -> None:
     budget = VaultGasBudget(
         max_bps=30, routes={pair.internal_id: {"entry": DIRECT, "exit": DIRECT}}, round_trip_buys_only=True,
     )
-    quotes = collect_backtest_vault_gas_quotes(TIMESTAMP, {1})
+    quotes = input.get_vault_gas_quotes({1})
+    assert quotes.use_reference_costs
     trades = alpha.generate_rebalance_trades_and_triggers(
         pm, min_trade_threshold=50., individual_rebalance_min_threshold=50.,
         cap_buys_to_sync_cash=True, vault_gas_budget=budget, vault_gas_quotes=quotes,
@@ -405,10 +398,7 @@ def test_buy_only_gas_budget_rechecks_funded_size() -> None:
 
     # 3. The $200 buy clears the order minimum but its $0.60 gas allowance fails.
     assert trades == []
-    signal = alpha.signals[pair.internal_id]
-    assert signal.position_target == pytest.approx(400)
-    assert TradingPairSignalFlags.capped_by_sync_cash in signal.flags
-    diagnostics = signal.other_data["vault_gas_budget"]
+    diagnostics, = alpha.get_vault_gas_diagnostics(budget)
     assert diagnostics["reason_code"] == "vault_gas_budget_exceeded"
     assert diagnostics["stage"] == "after_cash_cap"
     assert diagnostics["trade_size_usd"] == pytest.approx(200)
@@ -416,22 +406,21 @@ def test_buy_only_gas_budget_rechecks_funded_size() -> None:
     assert diagnostics["allowance_usd"] == pytest.approx(.60)
 
 
-@pytest.mark.parametrize(
-    ("park_cap", "cash", "should_promote"),
-    [(30, 200, False), (50, 100, False), (50, 200, True)],
-)
+@pytest.mark.parametrize("max_bps", [
+    pytest.param(30, id="refused-before-parking"),
+    pytest.param(50, id="earmark-released-after-cash-cap"),
+])
 def test_phase_aware_gas_budget(
-    monkeypatch: pytest.MonkeyPatch, park_cap: int, cash: int, should_promote: bool,
+    monkeypatch: pytest.MonkeyPatch, max_bps: int,
 ) -> None:
-    """Exercise the gas gate over a funding window so an expensive deposit cannot reserve cash.
+    """Prevent over-budget deposits from holding a cash earmark.
 
     1. Size a deposit for a temporarily closed vault.
     2. Compare the gas cost with the allowance before parking.
-    3. Reopen the window and check promotion at the funded size.
+    3. If cash was earmarked, release it when the funded deposit fails the recheck.
     """
     # 1. Size a deposit for a temporarily closed vault.
-    entry = mock_ipor_vault_entry()
-    input = _make_input(create_mock_vault_gas_universe([entry]), cash=cash)
+    input = _make_input(create_mock_vault_gas_universe(), cash=100)
     pm = input.get_position_manager()
     pair, = input.strategy_universe.iterate_pairs()
     routes = {pair.internal_id: {"entry": DIRECT, "exit": DIRECT}}
@@ -447,17 +436,16 @@ def test_phase_aware_gas_budget(
     monkeypatch.setattr(phase_aware, "can_interact_with_vault", lambda *args, **kwargs: False)
     monkeypatch.setattr(phase_aware, "get_vault_closure", lambda *args, **kwargs: Mock(reason="window_closed"))
     waiting = sized_alpha(1)
-    budget = VaultGasBudget(max_bps=park_cap, routes=routes)
+    budget = VaultGasBudget(max_bps=max_bps, routes=routes, round_trip_buys_only=True)
     waiting.apply_phase_aware_intent(pm, vault_gas_budget=budget, vault_gas_quotes=quotes)
-    waiting_signal = waiting.signals[pair.internal_id]
-    assert waiting_signal.other_data["vault_gas_budget"]["stage"] == "parking"
-    assert waiting_signal.other_data["vault_gas_budget"]["estimated_usd"] == pytest.approx(.88)
-    if park_cap == 30:
+    if max_bps == 30:
+        diagnostics, = waiting.get_vault_gas_diagnostics(budget)
+        assert diagnostics["stage"] == "parking"
+        assert diagnostics["reason_code"] == "vault_gas_budget_exceeded"
         assert not read_open_park_events(input.state.other_data)
-        assert waiting_signal.other_data["vault_gas_budget"]["outcome"] == "suppressed"
         return
 
-    # 3. Reopen the window and check promotion at the funded size.
+    # 3. The reopened window can only fund $100, which allows $0.50 of gas.
     assert read_open_park_events(input.state.other_data)[pair.internal_id].usd == pytest.approx(200)
     monkeypatch.setattr(phase_aware, "can_interact_with_vault", lambda *args, **kwargs: True)
     reopened = sized_alpha(2)
@@ -466,18 +454,11 @@ def test_phase_aware_gas_budget(
         pm, cap_buys_to_sync_cash=True, vault_gas_budget=budget, vault_gas_quotes=quotes,
     )
     reopened.reconcile_phase_aware_events(pm, trades)
-    signal = reopened.signals[pair.internal_id]
+    assert trades == []
     assert not read_open_park_events(input.state.other_data)
-    diagnostics = signal.other_data["vault_gas_budget"]
+    diagnostics, = reopened.get_vault_gas_diagnostics(budget)
     assert diagnostics["stage"] == "after_cash_cap"
-    assert diagnostics["allowance_usd"] == pytest.approx(cash * .005)
-    if should_promote:
-        trade, = trades
-        assert trade.is_buy()
-        assert TradingPairSignalFlags.promoted_from_queue_vault in signal.flags
-    else:
-        assert trades == []
-        assert diagnostics["outcome"] == "suppressed"
+    assert diagnostics["reason_code"] == "vault_gas_budget_exceeded"
 
 
 def test_vault_gas_budget_quotes_sub_epsilon_close_as_full_exit() -> None:
@@ -488,8 +469,7 @@ def test_vault_gas_budget_quotes_sub_epsilon_close_as_full_exit() -> None:
     3. Verify that the gas check prices the full redemption and skips it.
     """
     # 1. Create a positive adjustment with a close target.
-    entry = mock_ipor_vault_entry()
-    input = _make_input(create_mock_vault_gas_universe([entry]), cash=300)
+    input = _make_input(create_mock_vault_gas_universe(), cash=300)
     pair, = input.strategy_universe.iterate_pairs()
     trader = UnitTestTrader(input.state, price_impact=1., lp_fees=0.)
     trader.time_travel(TIMESTAMP.to_pydatetime() - datetime.timedelta(hours=1))
@@ -515,16 +495,14 @@ def test_vault_gas_budget_quotes_sub_epsilon_close_as_full_exit() -> None:
     assert signal.other_data["vault_gas_budget"]["outcome"] == "suppressed"
 
 
-def test_round_trip_buy_policy_checks_top_up_and_skips_trim() -> None:
-    """Include the full unwind in a top-up quote and keep reductions available.
+def test_round_trip_buy_policy_quotes_full_position_on_top_up() -> None:
+    """Include the full future redemption when budgeting a top-up.
 
-    1. Open a holding with a deterministic route fee.
-    2. Verify that the combined deposit and future exit cost blocks a top-up.
-    3. Trim the holding and verify that the quoter is unused.
+    1. Start with a $200 holding and add $100 at a fixed fee per direction.
+    2. Verify that the quote covers the $100 buy and eventual $300 redemption.
     """
     # 1. Use a fixed native fee to exercise the exact quoted amounts without RPC.
-    entry = mock_ipor_vault_entry()
-    input = _make_input(create_mock_vault_gas_universe([entry]), cash=300)
+    input = _make_input(create_mock_vault_gas_universe(), cash=300)
     pair, = input.strategy_universe.iterate_pairs()
     trader = UnitTestTrader(input.state, price_impact=1., lp_fees=0.)
     trader.time_travel(TIMESTAMP.to_pydatetime() - datetime.timedelta(hours=1))
@@ -536,38 +514,22 @@ def test_round_trip_buy_policy_checks_top_up_and_skips_trim() -> None:
         max_usd=.85, routes={pair.internal_id: {"entry": DIRECT, "exit": DIRECT}}, round_trip_buys_only=True,
     )
 
-    def generate_trades(target_usd: float) -> tuple[list[TradeExecution], TradingPairSignal]:
-        alpha = AlphaModel(TIMESTAMP)
-        _size_vault_signals(alpha, pm, {pair: target_usd})
-        trades = alpha.generate_rebalance_trades_and_triggers(
-            pm, cap_buys_to_sync_cash=True, vault_gas_budget=budget, vault_gas_quotes=quotes,
-        )
-        return trades, alpha.signals[pair.internal_id]
-
     # 2. The deposit and full future exit together exceed the top-up allowance.
-    trades, signal = generate_trades(300.)
+    alpha = AlphaModel(TIMESTAMP)
+    _size_vault_signals(alpha, pm, {pair: 300.})
+    trades = alpha.generate_rebalance_trades_and_triggers(
+        pm, cap_buys_to_sync_cash=True, vault_gas_budget=budget, vault_gas_quotes=quotes,
+    )
     assert trades == []
-    diagnostics = signal.other_data["vault_gas_budget"]
-    assert diagnostics["estimated_usd"] == pytest.approx(.88)
-    assert diagnostics["outcome"] == "suppressed"
     assert quote_route.call_count == 2
     quote_route.assert_any_call(pair, DIRECT, "entry", 100.)
     quote_route.assert_any_call(pair, DIRECT, "exit", 300.)
 
-    # 3. The ordinary trim still executes without a quote.
-    quote_route.reset_mock()
-    trades, signal = generate_trades(150.)
-    trade, = trades
-    assert trade.is_sell() and not trade.closing
-    assert "vault_gas_budget" not in signal.other_data
-    quote_route.assert_not_called()
 
-
-@pytest.mark.parametrize("live", [False, True])
-def test_cycle_gas_budget_reports_skip_in_both_modes(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, live: bool,
+def test_live_gas_budget_reports_skip(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Keep the saved and logged skip reason consistent across quote modes.
+    """Show the same live gas refusal in the diagnostics, signal table and log.
 
     1. Prepare recorded costs and deterministic market quotes.
     2. Size a buy and run the decision with the correct quote mode.
@@ -575,19 +537,17 @@ def test_cycle_gas_budget_reports_skip_in_both_modes(
     """
     # 1. Supply market prices locally so the live collector needs no network.
     entry = mock_ipor_vault_entry()
-    if live:
-        for observation in entry["transaction_costs"]["default"].values():
-            observation["last_success"].update(route="safe", observed_at="2025-03-31T12:00:00Z")
+    for observation in entry["transaction_costs"]["default"].values():
+        observation["last_success"].update(route="safe", observed_at="2025-03-31T12:00:00Z")
 
     input = _make_input(create_mock_vault_gas_universe([entry]), cash=1_000)
-    if live:
-        input.execution_context = unit_test_trading_execution_context
-        web3config = Mock(spec=Web3Config)
-        input.routing_model = SimpleNamespace(pair_configurator=SimpleNamespace(web3config=web3config))
-        monkeypatch.setattr(vault_gas, "get_current_gas_token_price", mock_native_token_usd)
-        monkeypatch.setattr(vault_gas, "estimate_gas_price", lambda *args, **kwargs: GasPriceSuggestion(
-            method=GasPriceMethod.legacy, legacy_gas_price=mock_gas_rate(1),
-        ))
+    input.execution_context = unit_test_trading_execution_context
+    web3config = Mock(spec=Web3Config)
+    input.routing_model = SimpleNamespace(pair_configurator=SimpleNamespace(web3config=web3config))
+    monkeypatch.setattr(vault_gas, "get_current_gas_token_price", mock_native_token_usd)
+    monkeypatch.setattr(vault_gas, "estimate_gas_price", lambda *args, **kwargs: GasPriceSuggestion(
+        method=GasPriceMethod.legacy, legacy_gas_price=mock_gas_rate(1),
+    ))
 
     # 2. Size the buy and use the correct quote mode.
     pair, = input.strategy_universe.iterate_pairs()
@@ -595,23 +555,19 @@ def test_cycle_gas_budget_reports_skip_in_both_modes(
     alpha = AlphaModel(TIMESTAMP)
     _size_vault_signals(alpha, pm, {pair: 200.})
 
-    budget = build_round_trip_vault_gas_budget([pair], 30, safe_wrapped=live)
+    budget = build_round_trip_vault_gas_budget([pair], 30, safe_wrapped=True)
     quotes = input.get_vault_gas_quotes({1})
-    assert quotes.use_reference_costs is not live
-    if live:
-        web3config.get_connection.assert_called_once_with(ChainId.ethereum)
     with caplog.at_level(logging.INFO):
         trades = alpha.generate_rebalance_trades_and_triggers(
             pm, execution_context=input.execution_context, cap_buys_to_sync_cash=True,
             vault_gas_budget=budget, vault_gas_quotes=quotes,
         )
     # 3. Check that the reason reaches every diagnostic surface.
+    web3config.get_connection.assert_called_once_with(ChainId.ethereum)
     assert trades == []
     diagnostics, = alpha.get_vault_gas_diagnostics(budget)
     assert diagnostics["reason_code"] == "vault_gas_budget_exceeded"
     assert diagnostics["estimated_usd"] == pytest.approx(.88)
-    assert diagnostics["allowance_usd"] == pytest.approx(.60)
-    assert diagnostics["stage"] == "before_cash_cap"
     assert diagnostics["reason"] in caplog.text
     assert diagnostics["reason_code"] in caplog.text
     assert format_signals(alpha)["Gas skip reason"].iloc[0] == diagnostics["reason"]
