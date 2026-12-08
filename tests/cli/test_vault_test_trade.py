@@ -3160,45 +3160,6 @@ def test_vault_redemption_amount_reconciles_only_small_share_shortfalls() -> Non
         )
 
 
-def test_vault_redemption_preflight_replays_the_wrapped_lagoon_call() -> None:
-    """Redemption diagnostics call the exact wrapped transaction from its sender.
-
-    1. Construct a prepared Lagoon wrapper transaction with unsigned calldata.
-    2. Capture its pre-broadcast ``eth_call`` against a known fork block.
-    3. Verify the wrapper target, sender and calldata are replayed unchanged.
-    """
-    # 1. Construct a prepared Lagoon wrapper transaction with unsigned calldata.
-    transaction = BlockchainTransaction(
-        chain_id=ChainId.base.value,
-        from_address="0x0000000000000000000000000000000000000001",
-        contract_address="0x0000000000000000000000000000000000000002",
-        function_selector="prepareCall",
-        wrapped_target="0x0000000000000000000000000000000000000003",
-        wrapped_function_selector="redeem",
-        details={"data": "0x1234", "value": 0, "gas": 500_000},
-    )
-    web3 = MagicMock()
-    web3.eth.block_number = 123_456
-    web3.eth.call.return_value = b"\x01"
-
-    # 2. Capture its pre-broadcast ``eth_call`` against a known fork block.
-    result = vault_routing._capture_wrapped_redemption_preflight(transaction, web3)
-
-    # 3. Verify the wrapper target, sender and calldata are replayed unchanged.
-    assert result["pre_broadcast_block_number"] == 123_456
-    assert result["eth_call_result"] == "01"
-    web3.eth.call.assert_called_once_with(
-        {
-            "from": transaction.from_address,
-            "to": transaction.contract_address,
-            "data": "0x1234",
-            "value": 0,
-            "gas": 500_000,
-        },
-        block_identifier=123_456,
-    )
-
-
 def test_async_vault_request_transaction_roles_ignore_selectors() -> None:
     """Async settlement selects persisted request roles instead of function names.
 

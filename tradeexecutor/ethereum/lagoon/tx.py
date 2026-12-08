@@ -5,9 +5,10 @@ from pprint import pformat
 from typing import List, Optional
 from decimal import Decimal
 
+from web3 import Web3
 from web3.contract.contract import Contract, ContractFunction
 
-from eth_defi.abi import present_solidity_args
+from eth_defi.abi import encode_function_call, present_solidity_args
 from eth_defi.gas import GasPriceSuggestion, apply_gas
 from eth_defi.hotwallet import HotWallet
 from eth_defi.erc_4626.vault_protocol.lagoon.vault import AutomatedSafe
@@ -76,6 +77,24 @@ class LagoonTransactionBuilder(TransactionBuilder):
         """
         bound_prepare_call = self.vault.transact_via_trading_strategy_module(args_bound_func)
         return bound_prepare_call.estimate_gas({"from": self.hot_wallet.address})
+
+    def get_simulation_call(self, args_bound_func: ContractFunction) -> dict:
+        """Describe the TradingStrategyModuleV0 transaction the hot wallet sends.
+
+        Simulating this outer call includes the module, the guard and the Safe,
+        so its gas use covers the whole signed transaction.
+        """
+        bound_prepare_call = self.vault.transact_via_trading_strategy_module(args_bound_func)
+        return {
+            "from": Web3.to_checksum_address(self.hot_wallet.address),
+            "to": bound_prepare_call.address,
+            "data": Web3.to_hex(encode_function_call(bound_prepare_call, bound_prepare_call.args)),
+            "value": "0x0",
+        }
+
+    def get_wrapped_call_gas_overhead(self) -> int:
+        """A wrapped call's ``gas_limit`` is signed with :py:attr:`extra_gnosis_gas` added."""
+        return self.extra_gnosis_gas
 
     def sign_transaction(
         self,

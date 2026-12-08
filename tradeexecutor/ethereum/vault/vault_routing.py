@@ -10,6 +10,7 @@ The selected eth-defi deposit manager supplies protocol calls and analysis.
 """
 
 import logging
+from dataclasses import dataclass
 from decimal import Decimal
 from typing import cast
 
@@ -34,6 +35,12 @@ from eth_defi.vault.deposit_redeem import (
 
 from tradeexecutor.ethereum.swap import get_swap_transactions, report_failure
 from tradeexecutor.ethereum.token_cache import get_default_token_cache
+from tradeexecutor.ethereum.vault.gas_preflight import (
+    PlannedVaultCall,
+    VaultGasPlan,
+    VaultGasPreflightRefused,
+    plan_vault_transaction_gas,
+)
 from tradeexecutor.ethereum.vault.settlement_estimate import refresh_vault_settlement_estimate
 from tradeexecutor.ethereum.vault.settlement_policy import validate_single_redemption_ticket
 from tradeexecutor.ethereum.vault.vault_utils import is_explicit_generic_erc4626_pair
@@ -107,47 +114,6 @@ def reconcile_vault_redemption_amount(
         )
 
     return onchain_balance
-
-
-def _capture_wrapped_redemption_preflight(
-    transaction: BlockchainTransaction,
-    web3: Web3,
-) -> dict:
-    """Execute the signed Lagoon wrapper as an ``eth_call`` for diagnostics.
-
-    The normal execution path remains authoritative. This call records whether
-    the exact wrapper was already rejected at the pre-broadcast block, without
-    deciding whether the prepared transaction may be broadcast.
-    """
-
-    details = transaction.details or {}
-    call = {
-        "from": transaction.from_address,
-        "to": transaction.contract_address,
-        "data": details.get("data"),
-        "value": details.get("value", 0),
-        "gas": details.get("gas"),
-    }
-    call = {key: value for key, value in call.items() if value is not None}
-    result = {
-        "sender": transaction.from_address,
-        "target": transaction.contract_address,
-        "function_selector": transaction.function_selector,
-        "wrapped_target": transaction.wrapped_target,
-        "wrapped_function_selector": transaction.wrapped_function_selector,
-        "calldata": str(details.get("data")) if details.get("data") else None,
-    }
-    try:
-        pre_broadcast_block_number = int(web3.eth.block_number)
-        result["pre_broadcast_block_number"] = pre_broadcast_block_number
-        output = web3.eth.call(call, block_identifier=pre_broadcast_block_number)
-        result["eth_call_result"] = HexBytes(output).hex()
-    except Exception as error:
-        result["eth_call_error_type"] = (
-            f"{error.__class__.__module__}.{error.__class__.__qualname__}"
-        )
-        result["eth_call_error"] = str(error)
-    return result
 
 
 def convert_vault_flow_analysis(
@@ -265,6 +231,70 @@ def get_async_vault_request_transactions(
     return request_transactions
 
 
+def _get_planned_vault_amount(trade: TradeExecution) -> Decimal:
+    """Return the trade amount a prepared flow's calldata was built from.
+
+    ``start_execution()`` can snap a buy's planned reserve down by less than
+    one raw unit to match the cash actually available, after the flow was
+    prepared. Comparing this amount detects that change.
+    """
+    if trade.is_buy():
+        return trade.get_planned_reserve()
+    return trade.planned_quantity
+
+
+@dataclass(slots=True)
+class PreparedVaultFlow:
+    """Unsigned calls of one vault trade with their verified gas plan.
+
+    :py:meth:`VaultRouting.prepare_vault_flow` creates this before the trade
+    starts, and :py:meth:`VaultRouting.deposit_or_redeem` signs it.
+    """
+
+    #: ``deposit`` or ``redeem``.
+    direction: str
+
+    #: Whether the request needs settlement before the trade completes.
+    is_async: bool
+
+    #: Custody address that owns the deposit or the shares.
+    owner: HexAddress
+
+    #: Decimal deposit amount or share count actually requested.
+    amount: Decimal
+
+    #: Manager request, which supplies raw amounts and the number of request calls.
+    request: object
+
+    #: Manager that created the request.
+    deposit_manager: object
+
+    #: Vault the trade targets.
+    target_vault: ERC4626Vault
+
+    #: Calls in the order they are signed and sent.
+    calls: list[PlannedVaultCall]
+
+    #: Gas limits and fee caps checked against the gas wallet.
+    gas_plan: VaultGasPlan
+
+    #: Trade amount the calls were built from, see :py:func:`_get_planned_vault_amount`.
+    planned_amount: Decimal
+
+    def is_current(self, trade: TradeExecution, tx_builder: TransactionBuilder) -> bool:
+        """Whether the calls and gas plan still match the trade and the signer.
+
+        :param trade: Trade about to be signed.
+        :param tx_builder: Builder that will sign it.
+        :return: ``False`` if the amount, chain or gas wallet changed since preparation.
+        """
+        return (
+            self.planned_amount == _get_planned_vault_amount(trade)
+            and self.gas_plan.chain_id == tx_builder.chain_id
+            and self.gas_plan.gas_wallet.lower() == tx_builder.get_gas_wallet_address().lower()
+        )
+
+
 class VaultRoutingState(RoutingState):
     """Capture trade executor state what we need for one strategy cycle of ERC-4626 deposits and redeems.
 
@@ -321,6 +351,11 @@ class VaultRouting(RoutingModel):
         # looks like a vault liquidity failure but is purely our own cap.
         # Base enforces a per-transaction gas cap of 16,777,216, so stay below
         # it while leaving headroom above the measured worst case.
+        #
+        # This is only the fallback limit for a manager call. Where ordered
+        # simulation is available, measured limits replace it, because the
+        # node requires the wallet to hold this limit times the fee cap:
+        # see :py:mod:`tradeexecutor.ethereum.vault.gas_preflight`.
         self.vault_interaction_gas_limit = 15_000_000
 
         # 2.5% is the maximum relative difference for redeeming vault shares,
@@ -328,12 +363,20 @@ class VaultRouting(RoutingModel):
         self.redeem_epsilon = redeem_epsilon
         self.token_cache: TokenDiskCache | None = None
 
+        #: Flows prepared and gas-checked before their trades started, by trade id.
+        #:
+        #: Filled by :py:meth:`prepare_trade_before_execution` and consumed by
+        #: :py:meth:`deposit_or_redeem` within the same execution cycle.
+        self.prepared_flows: dict[int, PreparedVaultFlow] = {}
+
     def create_routing_state(
         self,
         universe: StrategyExecutionUniverse,
         execution_details: dict
     ) -> VaultRoutingState:
         self.token_cache = execution_details.get("token_cache")
+        # A flow prepared in an earlier cycle has stale gas prices and balances.
+        self.prepared_flows.clear()
         return VaultRoutingState(
             tx_builder=execution_details["tx_builder"],
             strategy_universe=cast(TradingStrategyUniverse, universe),
@@ -349,23 +392,82 @@ class VaultRouting(RoutingModel):
         logger.info("Routing details")
         self.reserve_asset_logging(pair_universe)
 
+    def prepare_trade_before_execution(
+        self,
+        state: State,
+        routing_state: VaultRoutingState,
+        trade: TradeExecution,
+    ) -> str | None:
+        """Prepare and gas-check a vault trade before it reserves capital.
+
+        Execution calls this before the trade starts. A trade the gas wallet
+        cannot pay for is refused here, so it is expired with no signed
+        transaction rather than left started or half-broadcast.
+        The prepared flow is kept for :py:meth:`deposit_or_redeem`.
+
+        :param state: Authoritative executor portfolio state.
+        :param routing_state: Transaction builder for the trade's chain.
+        :param trade: Planned vault trade about to start.
+        :return: Refusal reason, or ``None`` to proceed.
+        """
+        try:
+            prepared = self.prepare_vault_flow(state, routing_state, trade)
+        except VaultGasPreflightRefused as refusal:
+            trade.other_data["vault_gas_preflight"] = refusal.plan.as_dict()
+            logger.warning("Vault trade #%s refused before execution: %s", trade.trade_id, refusal)
+            return str(refusal)
+        self.prepared_flows[trade.trade_id] = prepared
+        return None
+
     def deposit_or_redeem(
         self,
         state: State,
         routing_state: VaultRoutingState,
         trade: TradeExecution,
     ) -> list[BlockchainTransaction]:
-        """Prepare a manager-owned deposit or redemption on the existing trade.
+        """Sign a manager-owned deposit or redemption on the existing trade.
 
-        Resolve the execution adapter and use its request, approval and analysis
-        interfaces. The funded input and native payout must match the reserve
-        unless a verified conversion is implemented.
+        Use the flow prepared before the trade started, unless the trade amount
+        or signer changed since then, otherwise prepare it now.
 
         :param state: Authoritative executor portfolio state.
         :param routing_state: Chain-aware transaction builder and universe.
         :param trade: Existing trade receiving signed calls and ticket metadata.
-        :return: Prepared transactions for this manager request.
+        :return: Signed transactions for this manager request.
         :raises IncompatibleDepositAsset: If input or payout needs conversion.
+        :raises VaultGasPreflightRefused: If the gas wallet cannot pay for the
+            calls. Nothing has been signed.
+        """
+        prepared = self.prepared_flows.pop(trade.trade_id, None)
+        if prepared is not None and not prepared.is_current(trade, routing_state.tx_builder):
+            logger.info(
+                "Preparing vault trade #%s again: its amount, chain or gas wallet changed after the preflight",
+                trade.trade_id,
+            )
+            prepared = None
+        if prepared is None:
+            prepared = self.prepare_vault_flow(state, routing_state, trade)
+        return self._sign_vault_flow(routing_state.tx_builder, trade, prepared)
+
+    def prepare_vault_flow(
+        self,
+        state: State,
+        routing_state: VaultRoutingState,
+        trade: TradeExecution,
+    ) -> PreparedVaultFlow:
+        """Build a deposit or redemption's calls and choose their gas limits, without signing.
+
+        Resolve the execution adapter and use its request and approval
+        interfaces. The funded input and native payout must match the reserve
+        unless a verified conversion is implemented. The calls are then sized
+        by ordered simulation, see :py:mod:`tradeexecutor.ethereum.vault.gas_preflight`.
+
+        :param state: Authoritative executor portfolio state.
+        :param routing_state: Chain-aware transaction builder and universe.
+        :param trade: Trade receiving preflight metadata.
+        :return: Unsigned calls with a gas plan the gas wallet can pay for.
+        :raises IncompatibleDepositAsset: If input or payout needs conversion.
+        :raises VaultGasPreflightRefused: If the gas wallet cannot pay for the calls.
         """
 
         assert isinstance(state, State)
@@ -548,7 +650,7 @@ class VaultRouting(RoutingModel):
                 trade.other_data["vault_settlement_immediate"] = True
             direction = "redeem"
 
-        txs: list[BlockchainTransaction] = []
+        calls: list[PlannedVaultCall] = []
 
         # Managers can supply their own input approval. Keep that call in the
         # request sequence so persisted ordinals remain compatible, and avoid
@@ -564,46 +666,101 @@ class VaultRouting(RoutingModel):
                 for function in request.funcs
             )
             if not has_input_approval:
-                approve_call = deposit_token.approve(approval_target, swap_amount)
-                approve_tx = tx_builder.sign_transaction(
+                calls.append(PlannedVaultCall(
                     contract=deposit_token.contract,
-                    args_bound_func=approve_call,
-                    gas_limit=500_000,
-                    asset_deltas=[],
-                    notes=trade.notes,
-                )
-                _mark_vault_transaction(approve_tx, role="vault_approval")
-                txs.append(approve_tx)
+                    function=deposit_token.approve(approval_target, swap_amount),
+                    role="vault_approval",
+                    request_ordinal=None,
+                    fallback_gas_limit=500_000,
+                ))
 
         if direction == "redeem":
             trade.other_data["vault_redemption_preflight"].update(request.get_preflight_data())
 
         for ordinal, function in enumerate(request.funcs):
-            request_tx = tx_builder.sign_transaction(
+            calls.append(PlannedVaultCall(
                 contract=_get_contract_for_vault_function(target_vault, function),
-                args_bound_func=function,
-                gas_limit=self.vault_interaction_gas_limit,
-                asset_deltas=[],
-                notes=trade.notes,
-            )
-            _mark_vault_transaction(
-                request_tx,
+                function=function,
                 role="vault_request",
                 request_ordinal=ordinal,
-            )
-            if direction == "redeem":
-                redemption_preflight = trade.other_data["vault_redemption_preflight"]
-                manager_calls = redemption_preflight.setdefault("manager_calls", [])
-                manager_calls.append(
-                    _capture_wrapped_redemption_preflight(request_tx, tx_builder.web3)
-                )
-            txs.append(request_tx)
+                fallback_gas_limit=self.vault_interaction_gas_limit,
+            ))
 
-        if not is_async:
+        # Size every call by simulating them in order, because a request can
+        # depend on the approval before it, and refuse before signing if the
+        # gas wallet cannot pay the upfront cost the node checks.
+        # Batch execution prepares every trade before signing any, so earlier
+        # unsigned trades of the same gas wallet compete for its balance.
+        gas_wallet = tx_builder.get_gas_wallet_address().lower()
+        committed_wei = sum(
+            flow.gas_plan.required_wei
+            for flow in self.prepared_flows.values()
+            if flow.gas_plan.chain_id == tx_builder.chain_id and flow.gas_plan.gas_wallet.lower() == gas_wallet
+        )
+        gas_plan = plan_vault_transaction_gas(tx_builder, calls, committed_wei=committed_wei)
+        trade.other_data["vault_gas_preflight"] = gas_plan.as_dict()
+
+        return PreparedVaultFlow(
+            planned_amount=_get_planned_vault_amount(trade),
+            direction=direction,
+            is_async=is_async,
+            owner=address,
+            amount=swap_amount,
+            request=request,
+            deposit_manager=deposit_manager,
+            target_vault=target_vault,
+            calls=calls,
+            gas_plan=gas_plan,
+        )
+
+    def _sign_vault_flow(
+        self,
+        tx_builder: TransactionBuilder,
+        trade: TradeExecution,
+        prepared: PreparedVaultFlow,
+    ) -> list[BlockchainTransaction]:
+        """Sign the prepared calls with their planned limits and fee caps, and persist request identity.
+
+        Every call is signed with the fee caps the gas plan checked against
+        the gas wallet balance.
+
+        :param tx_builder: Builder for the trade's chain, as used during setup.
+        :param trade: Trade receiving the signed transactions and ticket metadata.
+        :param prepared: Unsigned calls and their gas plan.
+        :return: Signed transactions in sending order.
+        """
+        gas_plan = prepared.gas_plan
+        request = prepared.request
+        direction = prepared.direction
+
+        txs: list[BlockchainTransaction] = []
+        for call, gas_limit in zip(prepared.calls, gas_plan.gas_limits):
+            if gas_plan.verified:
+                gas_kwargs = {"total_gas_limit": gas_limit}
+            else:
+                # The builder adds its own wrapper overhead to a fixed limit.
+                gas_kwargs = {"gas_limit": call.fallback_gas_limit}
+            tx = tx_builder.sign_transaction(
+                contract=call.contract,
+                args_bound_func=call.function,
+                gas_price_suggestion=gas_plan.gas_price_suggestion,
+                asset_deltas=[],
+                notes=trade.notes,
+                **gas_kwargs,
+            )
+            _mark_vault_transaction(
+                tx,
+                role=call.role,
+                request_ordinal=call.request_ordinal,
+            )
+            txs.append(tx)
+
+        if not prepared.is_async:
             return txs
 
         # Persist request identity and reconstruction inputs.  The transaction
         # indices and roles survive a re-sign; the hashes do not define identity.
+        address = prepared.owner
         trade.other_data["vault_async_flow"] = True
         trade.other_data["vault_direction"] = direction
         trade.other_data["vault_owner_address"] = address
@@ -614,13 +771,13 @@ class VaultRouting(RoutingModel):
         )
         if direction == "deposit":
             trade.other_data["vault_raw_amount"] = str(request.raw_amount)
-            trade.other_data["vault_deposit_amount"] = str(swap_amount)
+            trade.other_data["vault_deposit_amount"] = str(prepared.amount)
             try:
-                settles_at = deposit_manager.get_deposit_delay_over(address)
+                settles_at = prepared.deposit_manager.get_deposit_delay_over(address)
             except Exception as error:
                 logger.warning(
                     "Could not estimate vault deposit settlement time for %s: %s",
-                    target_vault.vault_address,
+                    prepared.target_vault.vault_address,
                     error,
                 )
                 settles_at = None

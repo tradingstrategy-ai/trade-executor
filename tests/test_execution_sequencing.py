@@ -127,6 +127,7 @@ def test_execute_trades_runs_sequential_router_one_trade_at_a_time(
     routing_model = MagicMock()
     routing_model.needs_sequential_trade_execution.return_value = True
     routing_model.check_trade_before_execution.return_value = None
+    routing_model.prepare_trade_before_execution.return_value = None
     routing_model.get_sequential_trade_execution_reason.return_value = "router needs settlement sequencing"
     routing_state = SimpleNamespace()
     trades = [_make_trade(1), _make_trade(2)]
@@ -178,6 +179,7 @@ def test_execute_trades_keeps_batch_mode_for_normal_routes(
     state = MagicMock()
     routing_model = MagicMock()
     routing_model.needs_sequential_trade_execution.return_value = False
+    routing_model.prepare_trade_before_execution.return_value = None
     routing_state = SimpleNamespace()
     trades = [_make_trade(10), _make_trade(11)]
 
@@ -228,6 +230,7 @@ def test_execute_trades_stops_sequential_batch_after_failed_trade(
     routing_model = MagicMock()
     routing_model.needs_sequential_trade_execution.return_value = True
     routing_model.check_trade_before_execution.return_value = None
+    routing_model.prepare_trade_before_execution.return_value = None
     routing_model.get_sequential_trade_execution_reason.return_value = "router needs settlement sequencing"
     routing_state = SimpleNamespace()
     trades = [_make_trade(21), _make_trade(22)]
@@ -275,6 +278,62 @@ def test_execute_trades_stops_sequential_batch_after_failed_trade(
     assert execution.logged_outcomes == [21]
 
 
+def test_sequential_gas_preflight_refusal_leaves_redemption_and_funded_buy_unsent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A redemption the gas wallet cannot pay for is expired before it is signed.
+
+    In issue #1749 ECO signed and stored an Ethereum approval the node then
+    refused, leaving an interrupted trade that needed a manual state repair.
+    A refusal from the router's transaction preparation must instead leave the
+    sale and the buy it may fund unstarted and unsigned, while another exit
+    still executes.
+
+    1. Plan a refused sale, another exit and a buy in a sequential batch.
+    2. Execute the batch with a router whose preparation refuses only the sale.
+    3. Verify the sale and the buy expire without being started or set up, and the other exit runs.
+    """
+    # 1. Plan a refused sale, another exit and a buy in a sequential batch.
+    execution = RecordingExecution()
+    state = MagicMock()
+    state.portfolio.open_positions = {}
+    state.portfolio.get_bridge_position_for_chain.return_value = None
+    monkeypatch.setattr("tradeexecutor.ethereum.execution.freeze_position_on_failed_trade", MagicMock())
+    refused, other_exit, funded_buy = [_make_trade(trade_id) for trade_id in (31, 32, 33)]
+    for trade in (refused, other_exit, funded_buy):
+        trade.is_buy.return_value = trade is funded_buy
+        trade.is_sell.return_value = trade is not funded_buy
+        trade.get_status.return_value = TradeStatus.planned
+        trade.blockchain_transactions = []
+        trade.other_data = {}
+        trade.mark_expired.side_effect = lambda timestamp, trade=trade: setattr(
+            trade.get_status, "return_value", TradeStatus.expired,
+        )
+
+    # 2. Execute the batch with a router whose preparation refuses only the sale.
+    routing_model = MagicMock()
+    routing_model.needs_sequential_trade_execution.return_value = True
+    routing_model.check_trade_before_execution.return_value = None
+    routing_model.prepare_trade_before_execution.side_effect = lambda state_arg, routing_state_arg, trade: (
+        "Gas wallet cannot pay the verified gas limits. Nothing was signed." if trade is refused else None
+    )
+    execution.execute_trades(
+        ts=datetime.datetime(2026, 12, 5, 0, 30),
+        state=state,
+        trades=[refused, other_exit, funded_buy],
+        routing_model=routing_model,
+        routing_state=SimpleNamespace(),
+    )
+
+    # 3. Verify the sale and the buy expire without being started or set up, and the other exit runs.
+    assert [call.args[1] for call in state.start_execution.call_args_list] == [other_exit]
+    assert [call.kwargs["trades"] for call in routing_model.setup_trades.call_args_list] == [[other_exit]]
+    assert execution.executed_batches == [[other_exit.trade_id]]
+    assert refused.get_status() == funded_buy.get_status() == TradeStatus.expired
+    assert refused.other_data["execution_preflight_reason"].endswith("Nothing was signed.")
+    assert "refused vault redemption #31" in funded_buy.other_data["execution_preflight_reason"]
+
+
 @pytest.mark.parametrize("is_buy", [True, False], ids=["buy", "sell"])
 @pytest.mark.parametrize("minimum_available", [True, False], ids=["known_floor", "read_error"])
 def test_sequential_vault_minimum_preflight(
@@ -297,6 +356,7 @@ def test_sequential_vault_minimum_preflight(
     inner_router = MagicMock()
     inner_router.needs_sequential_trade_execution.return_value = True
     inner_router.check_trade_before_execution.return_value = None
+    inner_router.prepare_trade_before_execution.return_value = None
     inner_router.get_sequential_trade_execution_reason.return_value = None
     token = TokenDetails(contract=None, symbol="USDC" if is_buy else "VAULT", decimals=6)
     live_pricing = VaultPricing(None)
@@ -314,7 +374,7 @@ def test_sequential_vault_minimum_preflight(
     )
     monkeypatch.setattr(live_pricing, "get_vault", lambda pair: vault)
     router = GenericRouting(None)
-    config = SimpleNamespace(pricing_model=live_pricing)
+    config = SimpleNamespace(pricing_model=live_pricing, routing_id=SimpleNamespace(router_name="vault"))
     monkeypatch.setattr(router, "get_router", lambda pair: (inner_router, config))
     setup_trades = MagicMock()
     monkeypatch.setattr(router, "setup_trades", setup_trades)
@@ -346,7 +406,7 @@ def test_sequential_vault_minimum_preflight(
         state=state,
         trades=trades,
         routing_model=router,
-        routing_state=SimpleNamespace(),
+        routing_state=SimpleNamespace(state_map={}),
     )
 
     # 3. An unreadable deposit floor defaults to zero. The order and its

@@ -33,6 +33,7 @@ def test_routing_rejects_payout_different_from_funded_reserve(monkeypatch: pytes
     builder = MagicMock()
     routing_state = vault_routing.VaultRoutingState(builder, SimpleNamespace(get_reserve_asset=lambda: reserve))
     trade = MagicMock(spec=TradeExecution)
+    trade.trade_id = 1
     trade.is_vault.return_value = True
     trade.slippage_tolerance = 0.01
     trade.is_buy.return_value = buy

@@ -221,6 +221,7 @@ def _execute_two_top_ups(
     execution.max_slippage = None
     router = MagicMock()
     router.check_trade_before_execution.return_value = None
+    router.prepare_trade_before_execution.return_value = None
     router.recover_failed_trade.side_effect = routing.recover_failed_trade
 
     def prepare(**kwargs: object) -> None:

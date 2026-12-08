@@ -57,6 +57,7 @@ def test_pending_lighter_batch_expires_unfunded_pool_buys() -> None:
     executor.max_slippage = None
     routing = mock.Mock()
     routing.check_trade_before_execution.return_value = None
+    routing.prepare_trade_before_execution.return_value = None
 
     def submit_pending(**kwargs) -> None:
         trade = kwargs["trades"][0]
