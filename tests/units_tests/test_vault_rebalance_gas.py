@@ -1,10 +1,12 @@
 """Exercise the vault gas budget through real metadata, pricing and AlphaModel."""
 
 import datetime
+import logging
 from collections import Counter
 from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pandas as pd
@@ -19,8 +21,8 @@ from tradeexecutor.ethereum.web3config import Web3Config
 from tradeexecutor.state.identifier import TradingPairIdentifier
 from tradeexecutor.state.state import State
 from tradeexecutor.strategy import vault_gas
-from tradeexecutor.strategy.alpha_model import AlphaModel, TradingPairSignalFlags
-from tradeexecutor.strategy.execution_context import unit_test_execution_context
+from tradeexecutor.strategy.alpha_model import AlphaModel, TradingPairSignalFlags, format_signals
+from tradeexecutor.strategy.execution_context import unit_test_execution_context, unit_test_trading_execution_context
 from tradeexecutor.strategy.fixed_size_risk import FixedSizeRiskModel
 from tradeexecutor.strategy.pandas_trader.strategy_input import StrategyInput
 from tradeexecutor.strategy.phase_aware import PhaseAwareAlphaModel, read_open_park_events
@@ -31,6 +33,7 @@ from tradeexecutor.strategy.vault_gas import (
     VaultGasBudget,
     VaultGasNativeFee,
     VaultGasRoute,
+    build_round_trip_vault_gas_budget,
     collect_live_vault_gas_quotes,
     collect_vault_gas_quotes,
     estimate_live_evm_vault_step,
@@ -355,6 +358,55 @@ def test_round_trip_buy_policy_checks_top_up_and_skips_trim():
     assert trade.is_sell() and not trade.closing
     assert "vault_gas_budget" not in signal.other_data
     quote_route.assert_not_called()
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_cycle_gas_budget_reports_skip_in_both_modes(monkeypatch, caplog, live):
+    """Use the mode-specific quotes through a normal AlphaModel decision."""
+    entry = mock_ipor_vault_entry()
+    if live:
+        for observation in entry["transaction_costs"]["default"].values():
+            observation["last_success"].update(route="safe", observed_at="2025-03-31T12:00:00Z")
+
+    input = _make_input(create_mock_vault_gas_universe([entry]), cash=1_000)
+    if live:
+        input.execution_context = unit_test_trading_execution_context
+        web3config = Mock(spec=Web3Config)
+        input.routing_model = SimpleNamespace(pair_configurator=SimpleNamespace(web3config=web3config))
+        monkeypatch.setattr(vault_gas, "get_current_gas_token_price", mock_native_token_usd)
+        monkeypatch.setattr(vault_gas, "estimate_gas_price", lambda *args, **kwargs: GasPriceSuggestion(
+            method=GasPriceMethod.legacy, legacy_gas_price=mock_gas_rate(1),
+        ))
+
+    pair, = input.strategy_universe.iterate_pairs()
+    pm = input.get_position_manager()
+    alpha = AlphaModel(TIMESTAMP)
+    alpha.set_signal(pair, 1.)
+    alpha.select_top_signals(1)
+    alpha.assign_weights()
+    alpha.normalise_weights(investable_equity=200.)
+    alpha.update_old_weights(input.state.portfolio, ignore_credit=False)
+    alpha.calculate_target_positions(pm, investable_equity=200.)
+
+    budget = build_round_trip_vault_gas_budget([pair], 30, safe_wrapped=live)
+    quotes = input.get_vault_gas_quotes({1})
+    assert quotes.use_reference_costs is not live
+    if live:
+        web3config.get_connection.assert_called_once_with(ChainId.ethereum)
+    with caplog.at_level(logging.INFO):
+        trades = alpha.generate_rebalance_trades_and_triggers(
+            pm, execution_context=input.execution_context, cap_buys_to_sync_cash=True,
+            vault_gas_budget=budget, vault_gas_quotes=quotes,
+        )
+    assert trades == []
+    diagnostics, = alpha.get_vault_gas_diagnostics(budget)
+    assert diagnostics["reason_code"] == "vault_gas_budget_exceeded"
+    assert diagnostics["estimated_usd"] == pytest.approx(.88)
+    assert diagnostics["allowance_usd"] == pytest.approx(.60)
+    assert diagnostics["stage"] == "before_cash_cap"
+    assert diagnostics["reason"] in caplog.text
+    assert diagnostics["reason_code"] in caplog.text
+    assert format_signals(alpha)["Gas skip reason"].iloc[0] == diagnostics["reason"]
 
 
 def test_vault_gas_quote_reuse_and_incomplete_observations(monkeypatch: pytest.MonkeyPatch) -> None:

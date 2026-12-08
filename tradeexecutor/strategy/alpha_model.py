@@ -3051,6 +3051,14 @@ class AlphaModel:
         if parking:
             stage = "parking"
         blocked = estimated_cost > allowance
+        reason_code = TradingPairSignalFlags.vault_gas_budget_exceeded.value if blocked else None
+        reason = None
+        if blocked:
+            action = "redemption" if is_sell else "deposit"
+            reason = (
+                f"Estimated {' + '.join(directions)} gas ${estimated_cost:.6g} exceeds "
+                f"the ${allowance:.6g} {action} allowance"
+            )
         signal.other_data["vault_gas_budget"] = {
             "position_size_usd": position_size,
             "trade_size_usd": trade_size,
@@ -3063,11 +3071,15 @@ class AlphaModel:
             "unknown": unknown,
             "protocol_median": fallback,
             "outcome": "suppressed" if blocked else "allowed",
+            "reason_code": reason_code,
+            "reason": reason,
         }
         if blocked:
             logger.info(
-                "Skipping vault rebalance for %s: estimated %s gas cost $%s exceeds the $%s allowance",
-                pair.get_ticker(), " and ".join(directions), estimated_cost, allowance,
+                "Skipping vault adjustment for %s (%s:%s) at %s [%s, %s]: %s "
+                "(adjustment $%.2f, position $%.2f, unknown=%s, protocol_median=%s)",
+                pair.get_ticker(), pair.chain_id, pair.pool_address, self.timestamp, stage, reason_code,
+                reason, trade_size, position_size, unknown, fallback,
             )
             signal.flags.add(TradingPairSignalFlags.vault_gas_budget_exceeded)
             signal.position_adjust_usd = 0.0
@@ -3402,6 +3414,24 @@ class AlphaModel:
         # Return all rebalance trades
         return trades
 
+    def get_vault_gas_diagnostics(self, budget: VaultGasBudget) -> list[dict]:
+        """Return JSON-safe gas decisions for the strategy's cycle record."""
+        return [
+            {
+                "timestamp": self.timestamp.isoformat(),
+                "chain": int(signal.pair.chain_id),
+                "address": signal.pair.pool_address.lower(),
+                "vault": signal.pair.get_vault_name(),
+                "routes": {
+                    direction: route.route
+                    for direction, route in budget.routes.get(signal.pair.internal_id, {}).items()
+                },
+                **signal.other_data["vault_gas_budget"],
+            }
+            for signal in self.iterate_signals()
+            if "vault_gas_budget" in signal.other_data
+        ]
+
     def get_missed_vault_events(self) -> list[dict]:
         """Return compact missed vault deposit/redemption diagnostics for this cycle."""
         rows = []
@@ -3545,6 +3575,7 @@ def format_signals(
             raise NotImplementedError()
 
     sorted_signals = sorted([s   for s in signals], key=lambda s: s.pair.base.token_symbol)
+    has_gas_diagnostics = any("vault_gas_budget" in signal.other_data for signal in sorted_signals)
     # print(f"{timestamp} cycle signals")
     for s in sorted_signals:
         pair = s.pair
@@ -3608,6 +3639,15 @@ def format_signals(
                 })
             case _:
                 raise NotImplementedError(f"Unknown column mode {column_mode}")
+
+        if has_gas_diagnostics:
+            gas = s.other_data.get("vault_gas_budget", {})
+            data[-1].update({
+                "Gas estimate USD": gas.get("estimated_usd"),
+                "Gas allowance USD": gas.get("allowance_usd"),
+                "Gas check stage": gas.get("stage"),
+                "Gas skip reason": gas.get("reason"),
+            })
 
         #print(f"Pair: {pair.get_ticker()}, signal: {s.signal}")
 
