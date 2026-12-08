@@ -110,17 +110,17 @@ def format_position(
     allocation = position.get_value() / total_equity if total_equity else 0
 
     if position.is_open():
-        duration = position.get_duration()
+        duration = position.get_duration(partial=True)
     else:
         duration = native_datetime_utc_now() - position.opened_at
 
     if duration:
-        duration_str = f"age: {duration}",
+        duration_str = f"age: {datetime.timedelta(seconds=int(duration.total_seconds()))}"
     else:
         duration_str = "just opened"
 
     lines = [
-        f"{symbol} #{position.position_id} {position.pair.get_human_description()} {position_label} value: ${position.get_value():,.2f}, {allocation:.2f}% of portfolio",
+        f"{symbol} #{position.position_id} {position.pair.get_human_description()} {position_label} value: ${position.get_value():,.2f}, {allocation:.2%} of portfolio",
         f"profit: {(position.get_total_profit_percent() * 100):.2f} % ({position.get_total_profit_usd():,.4f} USD), {duration_str}",
     ]
 

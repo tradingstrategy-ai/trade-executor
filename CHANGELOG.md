@@ -1,3 +1,4 @@
+- Show open position age and portfolio allocation correctly in Discord position status messages (2026-12-08).
 - Log a Lagoon settlement queue that fits the GuardV0 window cap, but not what remains of the window, as a wait that settles after the reset. Keep the manual Safe settlement alert for a queue over the whole cap (2026-12-08).
 - Price complete catalogue vault fees in backtests, fall back to compatible direct-route protocol medians and then zero, and add an ECO smoke test against the live catalogue. Supply exit routes for deselected holdings to budget their redemptions (2026-12-07).
 - Add an optional AlphaModel gas budget for vault rebalances using published route observations and one native gas-token quote per chain and cycle (2026-12-05).
