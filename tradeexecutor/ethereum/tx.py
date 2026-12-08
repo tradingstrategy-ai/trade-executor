@@ -15,6 +15,7 @@ from hexbytes import HexBytes
 from web3 import Web3
 from web3.contract.contract import ContractFunction, Contract
 
+from eth_defi.abi import encode_function_call
 from eth_defi.compat import native_datetime_utc_now
 from eth_defi.gas import GasPriceSuggestion, apply_gas, estimate_gas_fees
 from eth_defi.hotwallet import HotWallet, SignedTransactionWithNonce
@@ -69,6 +70,34 @@ class TransactionBuilder(ABC):
     def fetch_gas_price_suggestion(self) -> GasPriceSuggestion:
         """Calculate the suggested gas price based on a policy."""
         return estimate_gas_fees(self.web3)
+
+    def get_simulation_call(self, args_bound_func: ContractFunction) -> dict | None:
+        """Describe the outer transaction that signing this call would send.
+
+        :py:func:`tradeexecutor.ethereum.vault.gas_preflight.plan_vault_transaction_gas`
+        simulates these calls in order to size gas limits before anything is
+        signed. A builder that cannot describe its outer transaction returns
+        ``None`` and callers keep their fixed gas limits.
+
+        :param args_bound_func:
+            The call the custody account will make.
+        :return:
+            ``eth_call``-style ``from``, ``to``, ``data`` and ``value`` fields,
+            or ``None`` if this builder does not support simulation.
+        """
+        return None
+
+    def get_wrapped_call_gas_overhead(self) -> int:
+        """Gas units the builder adds on top of a wrapped call's ``gas_limit``.
+
+        Callers that compare a transaction's full gas limit against the gas
+        wallet balance use this to convert a fixed per-call limit to the
+        limit that is actually signed.
+
+        :return:
+            Additional gas units, zero when the call is sent directly.
+        """
+        return 0
 
     def broadcast(self, tx: BlockchainTransaction) -> HexBytes:
         """Broadcast the transaction.
@@ -275,6 +304,15 @@ class HotWalletTransactionBuilder(TransactionBuilder):
         """
         return self.hot_wallet.get_native_currency_balance(self.web3)
 
+    def get_simulation_call(self, args_bound_func: ContractFunction) -> dict:
+        """The hot wallet sends the call directly to its target contract."""
+        return {
+            "from": Web3.to_checksum_address(self.hot_wallet.address),
+            "to": args_bound_func.address,
+            "data": Web3.to_hex(encode_function_call(args_bound_func, args_bound_func.args)),
+            "value": "0x0",
+        }
+
     def sign_transaction(
         self,
         contract: Contract,
@@ -283,10 +321,16 @@ class HotWalletTransactionBuilder(TransactionBuilder):
         gas_price_suggestion: Optional[GasPriceSuggestion] = None,
         asset_deltas: Optional[List[AssetDelta]] = None,
         notes: str = "",
+        total_gas_limit: int | None = None,
     ) -> BlockchainTransaction:
         """Sign a transaction with the hot wallet private key.
 
         See also :py:meth:`sign_transaction_data`.
+
+        :param total_gas_limit:
+            The whole transaction's gas limit. A direct call has no wrapper,
+            so this is the same as ``gas_limit``. It exists so callers can use
+            one signature with :py:class:`tradeexecutor.ethereum.lagoon.tx.LagoonTransactionBuilder`.
         """
 
         assert isinstance(contract, Contract), f"Expected Contract, got {contract}"
@@ -294,6 +338,9 @@ class HotWalletTransactionBuilder(TransactionBuilder):
 
         if gas_price_suggestion is None:
             gas_price_suggestion = self.fetch_gas_price_suggestion()
+
+        if total_gas_limit is not None:
+            gas_limit = total_gas_limit
 
         if gas_limit is None:
             gas_limit = 500_000

@@ -236,6 +236,7 @@ def test_reduced_native_payout_refuses_bridge_burn(exit_price: float, performanc
     executor = MagicMock(spec=EthereumExecution)
     routing_live = MagicMock()
     routing_live.check_trade_before_execution.return_value = None
+    routing_live.prepare_trade_before_execution.return_value = None
     with pytest.raises(ExecutionHaltableIssue, match='insufficient source cash'):
         EthereumExecution._execute_trades_sequentially(executor, START, state, [back, out],
             routing_live, MagicMock(), check_balances=False, rebroadcast=False, triggered=False)
@@ -335,6 +336,7 @@ def test_sequential_buy_snaps_dust_before_refusing_unfunded_buy(satellite: bool)
     # Mock transport and executor wiring to exercise real State allocation without RPCs.
     routing = MagicMock()
     routing.check_trade_before_execution.return_value = None
+    routing.prepare_trade_before_execution.return_value = None
     routing.setup_trades.side_effect = lambda **kwargs: state.mark_broadcasted(START, kwargs['trades'][0])
     executor = MagicMock(spec=EthereumExecution)
     executor.max_slippage = None
@@ -392,6 +394,7 @@ def test_manual_lighter_buy_reserves_idle_before_cash_check() -> None:
     # Mock transport and executor wiring while real State consumes both funding sources.
     routing = MagicMock()
     routing.check_trade_before_execution.return_value = None
+    routing.prepare_trade_before_execution.return_value = None
     routing.setup_trades.side_effect = lambda **kwargs: state.mark_broadcasted(START, buy)
 
     def settle(web3: object, settled_state: State, trade: TradeExecution, receipts: dict) -> None:
@@ -442,6 +445,7 @@ def test_internal_transfer_in_bridge_batch_uses_account_cash() -> None:
     # Mock protocol transport; real account completion and State keep custody accounting.
     routing = MagicMock()
     routing.check_trade_before_execution.return_value = None
+    routing.prepare_trade_before_execution.return_value = None
     routing.setup_trades.side_effect = lambda **kwargs: state.mark_broadcasted(START, transfer)
 
     def settle(web3: object, settled_state: State, trade: TradeExecution, receipts: dict) -> None:

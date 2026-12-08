@@ -3,6 +3,8 @@
 See :py:mod:`tradeexecutor.ethereum.routing_data` for per-chain and per-protocol configuration data.
 """
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Dict, TypeAlias, List, Tuple
 import logging
 
@@ -146,78 +148,114 @@ class GenericRouting(RoutingModel):
                 getattr(self, "_pre_broadcast_state_sync_callback", None),
             )
 
-            # Multichain: if the trade targets a satellite chain, temporarily
-            # swap the tx_builder and web3 so transactions are signed for and
-            # contract calls hit the correct chain.
-            original_tx_builder = None
-            original_web3 = None
-            web3config = getattr(self.pair_configurator, 'web3config', None)
-            if (web3config
-                and hasattr(router_state, 'tx_builder')
-                and router_state.tx_builder is not None):
-                # For CCTP bridge buys, execution (depositForBurn) happens on
-                # the source chain, not the pair's chain_id (which is the
-                # destination chain where bridged value resides).
-                if t.pair.is_cctp_bridge() and t.is_buy():
-                    trade_chain_id = t.pair.get_source_chain_id()
+            with self._use_trade_chain(router_state, t):
+                router.setup_trades(
+                    state=state,
+                    routing_state=router_state,
+                    trades=[t],
+                    check_balances=check_balances,
+                    rebroadcast=rebroadcast,
+                )
+
+    @contextmanager
+    def _use_trade_chain(self, router_state: RoutingState | None, t: TradeExecution) -> Iterator[None]:
+        """Temporarily point a router state at the chain the trade executes on.
+
+        Multichain: if the trade targets a satellite chain, swap the
+        ``tx_builder`` and ``web3`` so transactions are signed for, and
+        contract calls hit, the correct chain. Both :py:meth:`setup_trades`
+        and :py:meth:`prepare_trade_before_execution` use this, so a
+        transaction prepared before a trade starts is built on the same chain
+        it is signed on. The originals are restored on exit.
+
+        :param router_state: The protocol router's state, or ``None`` if it has none.
+        :param t: Trade about to be prepared or signed.
+        """
+        original_tx_builder = None
+        original_web3 = None
+        web3config = getattr(self.pair_configurator, 'web3config', None)
+        if (web3config
+            and hasattr(router_state, 'tx_builder')
+            and router_state.tx_builder is not None):
+            # For CCTP bridge buys, execution (depositForBurn) happens on
+            # the source chain, not the pair's chain_id (which is the
+            # destination chain where bridged value resides).
+            if t.pair.is_cctp_bridge() and t.is_buy():
+                trade_chain_id = t.pair.get_source_chain_id()
+            else:
+                trade_chain_id = t.pair.chain_id
+
+            # Native-vault pairs carry synthetic dataset chain ids: 9999 for
+            # Hypercore vaults and 9998 for Lighter public pools. Their EVM
+            # transactions run on the custody chain, HyperEVM (999) and
+            # Ethereum (1), where the satellite Safe, web3 connection and
+            # deployer nonce live. satellite_vaults and web3config only know
+            # real EVM chains. See normalise_custody_chain_id().
+            trade_chain_id = normalise_custody_chain_id(trade_chain_id)
+
+            if trade_chain_id != router_state.tx_builder.chain_id:
+                from eth_defi.hotwallet import HotWallet as EthHotWallet
+                from tradeexecutor.ethereum.tx import HotWalletTransactionBuilder
+                satellite_web3 = web3config.get_connection(ChainId(trade_chain_id))
+                original_tx_builder = router_state.tx_builder
+
+                # Create a separate HotWallet with its own nonce counter
+                # so the original wallet's nonce isn't corrupted
+                satellite_wallet = EthHotWallet(original_tx_builder.hot_wallet.account)
+                satellite_wallet.sync_nonce(satellite_web3)
+
+                # For Lagoon vaults, wrap satellite chain transactions through
+                # the satellite's TradingStrategyModuleV0 guard
+                from tradeexecutor.ethereum.lagoon.tx import LagoonTransactionBuilder
+                if isinstance(original_tx_builder, LagoonTransactionBuilder):
+                    satellite_vaults = getattr(self.pair_configurator, 'satellite_vaults', None) or {}
+                    satellite_vault = satellite_vaults.get(trade_chain_id)
+                    assert satellite_vault, (
+                        f"No satellite vault configured for chain {trade_chain_id}. "
+                        f"Available satellite chains: {list(satellite_vaults.keys())}"
+                    )
+                    router_state.tx_builder = LagoonTransactionBuilder(
+                        satellite_vault, satellite_wallet, original_tx_builder.extra_gnosis_gas,
+                    )
                 else:
-                    trade_chain_id = t.pair.chain_id
+                    router_state.tx_builder = HotWalletTransactionBuilder(
+                        satellite_web3, satellite_wallet,
+                    )
 
-                # Native-vault pairs carry synthetic dataset chain ids: 9999 for
-                # Hypercore vaults and 9998 for Lighter public pools. Their EVM
-                # transactions run on the custody chain, HyperEVM (999) and
-                # Ethereum (1), where the satellite Safe, web3 connection and
-                # deployer nonce live. satellite_vaults and web3config only know
-                # real EVM chains. See normalise_custody_chain_id().
-                trade_chain_id = normalise_custody_chain_id(trade_chain_id)
-
-                if trade_chain_id != router_state.tx_builder.chain_id:
-                    from eth_defi.hotwallet import HotWallet as EthHotWallet
-                    from tradeexecutor.ethereum.tx import HotWalletTransactionBuilder
-                    satellite_web3 = web3config.get_connection(ChainId(trade_chain_id))
-                    original_tx_builder = router_state.tx_builder
-
-                    # Create a separate HotWallet with its own nonce counter
-                    # so the original wallet's nonce isn't corrupted
-                    satellite_wallet = EthHotWallet(original_tx_builder.hot_wallet.account)
-                    satellite_wallet.sync_nonce(satellite_web3)
-
-                    # For Lagoon vaults, wrap satellite chain transactions through
-                    # the satellite's TradingStrategyModuleV0 guard
-                    from tradeexecutor.ethereum.lagoon.tx import LagoonTransactionBuilder
-                    if isinstance(original_tx_builder, LagoonTransactionBuilder):
-                        satellite_vaults = getattr(self.pair_configurator, 'satellite_vaults', None) or {}
-                        satellite_vault = satellite_vaults.get(trade_chain_id)
-                        assert satellite_vault, (
-                            f"No satellite vault configured for chain {trade_chain_id}. "
-                            f"Available satellite chains: {list(satellite_vaults.keys())}"
-                        )
-                        router_state.tx_builder = LagoonTransactionBuilder(
-                            satellite_vault, satellite_wallet, original_tx_builder.extra_gnosis_gas,
-                        )
-                    else:
-                        router_state.tx_builder = HotWalletTransactionBuilder(
-                            satellite_web3, satellite_wallet,
-                        )
-
-                    # Also swap the routing state's web3 for contract calls
-                    if hasattr(router_state, 'web3'):
-                        original_web3 = router_state.web3
-                        router_state.web3 = satellite_web3
-
-            router.setup_trades(
-                state=state,
-                routing_state=router_state,
-                trades=[t],
-                check_balances=check_balances,
-                rebroadcast=rebroadcast,
-            )
-
+                # Also swap the routing state's web3 for contract calls
+                if hasattr(router_state, 'web3'):
+                    original_web3 = router_state.web3
+                    router_state.web3 = satellite_web3
+        try:
+            yield
+        finally:
             # Restore originals after signing
             if original_tx_builder is not None:
                 router_state.tx_builder = original_tx_builder
             if original_web3 is not None:
                 router_state.web3 = original_web3
+
+    def prepare_trade_before_execution(
+        self,
+        state: State,
+        routing_state: GenericRoutingState,
+        trade: TradeExecution,
+    ) -> str | None:
+        """Let the trade's protocol router prepare it on the chain it executes on.
+
+        :param state: Authoritative executor state.
+        :param routing_state: Per-router states for this cycle.
+        :param trade: Still-planned trade about to start.
+        :return: The protocol router's refusal reason, or ``None``.
+        """
+        router, protocol_config = self.get_router(trade.pair)
+        if isinstance(router, RoutingModel) and type(router).prepare_trade_before_execution is RoutingModel.prepare_trade_before_execution:
+            # Most routers prepare nothing. Skip the satellite builder swap,
+            # which syncs a nonce over RPC, for every trade of a batch.
+            return None
+        router_state = routing_state.state_map.get(protocol_config.routing_id.router_name)
+        with self._use_trade_chain(router_state, trade):
+            return router.prepare_trade_before_execution(state, router_state, trade)
 
     def needs_sequential_trade_execution(
         self,

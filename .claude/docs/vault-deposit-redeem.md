@@ -597,6 +597,44 @@ treasury snapshot older than these home-chain flows, using its existing deferred
 error before reconciling reserves or publishing NAV; see the
 [treasury guide](lagoon-treasury-settlement.md).
 
+### Gas limits of vault transactions
+
+A node refuses a transaction unless the hot wallet holds its gas limit times
+its maximum fee, regardless of the gas it would use. Do not sign vault calls
+with a fixed allowance for the most expensive vault. On 5 December 2026 ECO's
+Ethereum nUSDC share approval and `requestRedeem` each carried 15,500,000 gas
+and needed 0.634 ETH upfront, while both calls used 375,098 gas together
+([#1749](https://github.com/tradingstrategy-ai/trade-executor/issues/1749)).
+
+`VaultRouting.prepare_vault_flow()` builds every call of a trade, including
+the router's own approval, without signing.
+[gas_preflight.py](../../tradeexecutor/ethereum/vault/gas_preflight.py) then:
+
+- simulates the exact outer transactions (Safe-wrapped for Lagoon) in order
+  with `eth_simulateV1`, so a request is measured after the approval it
+  depends on; `eth_estimateGas` reverts with `ERC20InsufficientAllowance`;
+- gives each call its measured gas plus 100,000 and 10% headroom, and signs
+  every call with the same fee caps;
+- refuses when the sum of the limits times the signed fee cap, plus the
+  cost of trades already prepared but not yet signed, exceeds the gas
+  wallet balance, then verifies the selected limits by a second simulation
+  with the real balance; a failed verification also refuses;
+- keeps the old fixed limits on chains other than Ethereum mainnet, when the
+  RPC cannot simulate, or when a call reverts in the measuring simulation, for
+  example because an earlier trade of the batch funds it. The affordability
+  check still applies. Rollups charge for posting data to Ethereum in ways an
+  unsigned simulation does not reproduce reliably; see #1748 for Arbitrum.
+
+Both execution paths call `RoutingModel.prepare_trade_before_execution()`
+before any trade starts: sequential execution per trade, batch execution for
+every trade in order before `start_execution_all()`. `GenericRouting` points
+the router state at the trade's chain first, as in `setup_trades()`. A
+refusal expires the trade before anything is signed or any nonce is used, and
+a refused sale expires the buys and bridge transfers it may fund. Signing
+reuses the prepared flow unless the trade amount, chain or gas wallet changed,
+for example when `start_execution()` snaps a buy to the available cash. The
+plan is persisted as `trade.other_data["vault_gas_preflight"]`.
+
 ### Commands cannot wait for settlement
 
 An ERC-7540 queue has no deadline — a Lagoon operator might settle in a
@@ -708,6 +746,7 @@ The execution layer, in trade-executor:
 | Module | Role |
 |---|---|
 | [tradeexecutor/ethereum/vault/vault_routing.py](../../tradeexecutor/ethereum/vault/vault_routing.py) | Chooses instant vs queued flow, builds request transactions, persists the ticket |
+| [tradeexecutor/ethereum/vault/gas_preflight.py](../../tradeexecutor/ethereum/vault/gas_preflight.py) | Ordered `eth_simulateV1` gas sizing and gas wallet affordability check before signing |
 | [tradeexecutor/ethereum/vault/settlement_retry.py](../../tradeexecutor/ethereum/vault/settlement_retry.py) | Live settlement resolver: poll, claim/reclaim, robust receipt wait and idempotent retry |
 | [tradeexecutor/ethereum/vault/settlement_policy.py](../../tradeexecutor/ethereum/vault/settlement_policy.py) | Small protocol exceptions for stored-ticket admission and original request upgrade evidence; no RPC or separate state |
 | [tradeexecutor/strategy/execution_model.py](../../tradeexecutor/strategy/execution_model.py) | The polymorphic settlement hook called by the runner each cycle |

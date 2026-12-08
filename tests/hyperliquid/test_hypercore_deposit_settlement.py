@@ -365,6 +365,7 @@ def test_execution_persists_at_risk_marker_before_broadcast() -> None:
     state.portfolio.get_bridge_position_for_chain.return_value = None
     routing = MagicMock()
     routing.check_trade_before_execution.return_value = None
+    routing.prepare_trade_before_execution.return_value = None
     checkpointed_markers: list[dict] = []
 
     def create_marker(*args, **kwargs) -> None:

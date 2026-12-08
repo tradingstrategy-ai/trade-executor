@@ -327,6 +327,31 @@ class RoutingModel(abc.ABC):
         """
         return None
 
+    def prepare_trade_before_execution(
+        self,
+        state: State,
+        routing_state: RoutingState,
+        trade: TradeExecution,
+    ) -> str | None:
+        """Build a trade's transactions without signing and refuse it if they cannot be sent.
+
+        Sequential execution calls this after :py:meth:`check_trade_before_execution`
+        and before ``start_execution()``. Batch execution calls it for every
+        trade, in order, before ``start_execution_all()``. A refusal expires the trade, and a
+        refused sale also expires the buys and bridge transfers it may fund,
+        so nothing is signed or left pending. A router may keep the prepared
+        work for :py:meth:`setup_trades`. The default prepares nothing.
+
+        :py:meth:`tradeexecutor.ethereum.vault.vault_routing.VaultRouting.prepare_trade_before_execution`
+        refuses a vault trade whose verified gas limits the gas wallet cannot pay for.
+
+        :param state: Authoritative executor state.
+        :param routing_state: This router's state for the current cycle.
+        :param trade: Still-planned trade about to execute.
+        :return: Refusal reason, or ``None`` to proceed.
+        """
+        return None
+
     def settle_trade(
         self,
         web3,

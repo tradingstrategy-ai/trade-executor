@@ -75,6 +75,48 @@ def _expire_planned_trades(state: State, trades: list[TradeExecution]) -> None:
             del state.portfolio.open_positions[position.position_id]
 
 
+def _expire_refused_trade(
+    state: State,
+    trade: TradeExecution,
+    later_trades: list[TradeExecution],
+    reason: str,
+    expire_dependents: bool,
+) -> list[TradeExecution]:
+    """Expire a trade refused before execution, and any later trades it may fund.
+
+    A refused redemption may have funded an unsent buy or bridge transfer in
+    the original plan. Other exits are kept, and the next decision sizes fresh
+    funding from the actual balances.
+
+    :param state: Authoritative executor state, saved by the caller after expiry.
+    :param trade: The refused, still-planned trade.
+    :param later_trades: Trades after it in the same batch.
+    :param reason: Refusal reason, persisted on the trade.
+    :param expire_dependents: Whether a refused sale also expires later buys and bridge transfers.
+    :return: The trades that were expired.
+    """
+    trade.other_data["execution_preflight_reason"] = reason
+    expiry = [trade]
+    if trade.is_sell() and expire_dependents:
+        for dependent in later_trades:
+            if (
+                dependent.get_status() == TradeStatus.planned
+                and not dependent.blockchain_transactions
+                and (dependent.is_buy() or dependent.pair.is_cctp_bridge())
+            ):
+                dependent.other_data["execution_preflight_reason"] = (
+                    f"Funding may depend on refused vault redemption #{trade.trade_id}"
+                )
+                expiry.append(dependent)
+    _expire_planned_trades(state, expiry)
+    logger.warning(
+        "Skipping trade_id=%s before execution: %s",
+        trade.trade_id,
+        reason,
+    )
+    return expiry
+
+
 # TODO check with tradeexuctor.strategy.execution ExecutionModel
 class EthereumExecution(ExecutionModel):
     """Execute EVM trades through the configured custody and protocol routers."""
@@ -784,35 +826,28 @@ class EthereumExecution(ExecutionModel):
                 # A venue can disable deposits after the strategy sizes a buy.
                 # Expire it before start_execution() reserves any cash.
                 preflight_refusal = routing_model.check_trade_before_execution(trade)
+                # A sale refused by its minimum or by transaction preparation
+                # may fund later buys or bridge transfers. A plain venue
+                # refusal keeps them.
+                expire_dependents = isinstance(preflight_refusal, VaultTradeMinimumCheckResult)
+                if preflight_refusal is None:
+                    # Build the trade's transactions without signing them.
+                    # A vault trade whose verified gas limits the gas wallet
+                    # cannot pay for is refused here, before any transaction
+                    # is signed or any cash is reserved.
+                    preflight_refusal = routing_model.prepare_trade_before_execution(
+                        state,
+                        routing_state,
+                        trade,
+                    )
+                    expire_dependents = True
                 if preflight_refusal is not None:
-                    minimum_refused = isinstance(preflight_refusal, VaultTradeMinimumCheckResult)
-                    if minimum_refused:
+                    if isinstance(preflight_refusal, VaultTradeMinimumCheckResult):
                         preflight_reason = preflight_refusal.message
                         trade.other_data["execution_preflight_reason_code"] = preflight_refusal.reason_code.value
                     else:
                         preflight_reason = preflight_refusal
-                    trade.other_data["execution_preflight_reason"] = preflight_reason
-                    expiry = [trade]
-                    if trade.is_sell() and minimum_refused:
-                        # A refused redemption may have funded an unsent buy
-                        # or bridge in the original plan. Keep the other exits
-                        # and let the next decision size fresh funding.
-                        for dependent in trades[idx:]:
-                            if (
-                                dependent.get_status() == TradeStatus.planned
-                                and not dependent.blockchain_transactions
-                                and (dependent.is_buy() or dependent.pair.is_cctp_bridge())
-                            ):
-                                dependent.other_data["execution_preflight_reason"] = (
-                                    f"Funding may depend on refused vault redemption #{trade.trade_id}"
-                                )
-                                expiry.append(dependent)
-                    _expire_planned_trades(state, expiry)
-                    logger.warning(
-                        "Skipping trade_id=%s before execution: %s",
-                        trade.trade_id,
-                        preflight_reason,
-                    )
+                    _expire_refused_trade(state, trade, trades[idx:], preflight_reason, expire_dependents)
                     self.sync_state_before_broadcast()
                     continue
 
@@ -931,6 +966,41 @@ class EthereumExecution(ExecutionModel):
                     f"remaining_trade_ids={remaining_ids}"
                 )
 
+    def _prepare_batch_before_execution(
+        self,
+        state: State,
+        trades: list[TradeExecution],
+        routing_model: RoutingModel,
+        routing_state: RoutingState,
+    ) -> list[TradeExecution]:
+        """Let routers build and refuse batch trades before any of them starts.
+
+        Batch execution reserves cash for every trade and then signs them all
+        before broadcasting. A refusal raised while signing would leave the
+        whole batch started. Ask each router first, in batch order, so a
+        refused trade and the buys or bridge transfers it may fund expire
+        before anything is reserved or signed. See
+        :py:meth:`tradeexecutor.strategy.routing.RoutingModel.prepare_trade_before_execution`.
+
+        :param state: Authoritative executor state.
+        :param trades: Planned batch, in execution order.
+        :param routing_model: Router for the batch.
+        :param routing_state: Router state for this cycle.
+        :return: Trades that remain to execute, in their original order.
+        """
+        expired_ids: set[int] = set()
+        for idx, trade in enumerate(trades, start=1):
+            if trade.trade_id in expired_ids:
+                continue
+            refusal = routing_model.prepare_trade_before_execution(state, routing_state, trade)
+            if refusal is not None:
+                expired = _expire_refused_trade(state, trade, trades[idx:], refusal, expire_dependents=True)
+                expired_ids.update(t.trade_id for t in expired)
+        if not expired_ids:
+            return trades
+        self.sync_state_before_broadcast()
+        return [trade for trade in trades if trade.trade_id not in expired_ids]
+
     def execute_trades(
         self,
         ts: datetime.datetime,
@@ -973,6 +1043,9 @@ class EthereumExecution(ExecutionModel):
             return
 
         if not rebroadcast:
+            trades = self._prepare_batch_before_execution(state, trades, routing_model, routing_state)
+            if not trades:
+                return
             state.start_execution_all(
                 native_datetime_utc_now(),
                 trades,

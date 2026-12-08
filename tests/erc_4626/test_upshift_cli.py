@@ -9,12 +9,13 @@ from functools import partial
 from pathlib import Path
 
 import pytest
+from eth_account import Account
 from eth_typing import HexAddress
 from eth_defi.erc_4626.classification import create_vault_instance_autodetect
 from eth_defi.erc_4626.vault_protocol.lagoon.vault import LagoonVault
 from eth_defi.erc_4626.vault_protocol.upshift.deposit_redeem import UpshiftMultiAssetDepositManager
 from eth_defi.hotwallet import HotWallet
-from eth_defi.provider.anvil import fund_erc20_on_anvil
+from eth_defi.provider.anvil import fund_erc20_on_anvil, make_anvil_custom_rpc_request, mine, set_balance
 from eth_defi.provider.receipt import wait_for_transaction_receipt_robust
 from eth_defi.testing.anvil_fork_pool import AnvilForkPool
 from eth_defi.testing.evm_snapshot_fixture import evm_snapshot_revert
@@ -29,10 +30,18 @@ from tradeexecutor.cli.main import app
 from tradeexecutor.cli.bootstrap import resolve_deployment_file
 from tradeexecutor.cli.commands import perform_test_trade as perform_test_trade_command
 from tradeexecutor.cli.testtrade import make_test_trade
+from tradeexecutor.ethereum.execution import EthereumExecution
+from tradeexecutor.ethereum.lagoon.tx import LagoonTransactionBuilder
+from tradeexecutor.ethereum.vault.gas_preflight import get_fee_cap, simulate_ordered_calls
+from tradeexecutor.ethereum.vault.vault_routing import VaultRouting
 from tradeexecutor.state.state import State, UncleanState
-from tradeexecutor.state.trade import TradeExecution, TradeStatus
+from tradeexecutor.state.trade import TradeExecution, TradeStatus, TradeType
+from tradeexecutor.strategy.execution_context import unit_test_execution_context
 from tradeexecutor.strategy.execution_model import ExecutionModel
+from tradeexecutor.strategy.pandas_trader.trading_universe_input import CreateTradingUniverseInput
 from tradeexecutor.strategy.pricing_model import PricingModel
+from tradeexecutor.strategy.strategy_module import read_strategy_module
+from tradeexecutor.strategy.universe_model import UniverseOptions
 
 JSON_RPC_ETHEREUM = os.environ.get("JSON_RPC_ETHEREUM")
 DATA_KEYS = {name: os.environ.get(name) for name in ("TRADING_STRATEGY_API_KEY", "VAULT_PRO_API_KEY")}
@@ -40,6 +49,12 @@ STRATEGY_FILE = Path(__file__).resolve().parents[2] / "strategies/test_only/upsh
 SENTORA = "0x74aD2F789Ed583DBd141bbdafC673fE1F033718b"
 NEMO = "0x955256B31097dDf47a9E47A95aDfDFB4460D8522"
 CORE = "0xE9B725010A9E419412ed67d0fA5f3A5f40159D32"
+#: Ethereum base fee in wei at the 5 December 2026 nUSDC redemption attempt, issue #1749.
+INCIDENT_BASE_FEE = 17_960_000_000
+#: Hot wallet balance in wei at the same attempt.
+INCIDENT_SIGNER_BALANCE = 177_085_000_000_000_000
+#: Lagoon module and Safe allowance ECO added to every wrapped call.
+INCIDENT_EXTRA_GNOSIS_GAS = 500_000
 pytestmark = [pytest.mark.skipif(not JSON_RPC_ETHEREUM, reason="JSON_RPC_ETHEREUM required"), pytest.mark.xdist_group("fork:ethereum:midnight")]
 
 
@@ -201,6 +216,104 @@ def test_upshift_pending_resume(environment: dict[str, str], runtime: tuple[dict
     assert len(trades) == 2 and all(t.is_success() for t in trades)
     assert trades[-1].other_data["vault_request_tx_hash"] == request
     assert state.portfolio.get_cash() == pytest.approx(399.999999, rel=0, abs=0.0000001)
+
+
+def test_upshift_redemption_gas_is_sized_by_ordered_simulation(environment: dict[str, str], runtime: tuple[dict[str, str], Web3]) -> None:
+    """Reproduce issue #1749: a fixed gas limit blocked an affordable Safe redemption.
+
+    ECO's Ethereum nUSDC exit signed the Safe's share approval and the dependent
+    ``requestRedeem`` with 15,500,000 gas each. At an 18 gwei base fee the node
+    refused the approval, because 0.177 ETH could not cover that limit times the
+    fee cap, although both calls used about 375,000 gas. Sentora is an Upshift
+    multi-asset vault with the same approval and request calls. A regression
+    would again strand a signed, unbroadcastable approval in trade state.
+
+    1. Deposit into Sentora through the public command, so the real Safe holds shares.
+    2. Raise the base fee to the incident level and build the executor with the vault router.
+    3. Check the request reverts alone but succeeds when simulated after the approval.
+    4. With a balance below the verified budget, execute the redemption and a buy it funds,
+       and verify both expire with nothing reserved, signed or sent.
+    5. With the incident balance, show the old fixed limit is rejected by the node.
+    6. Execute the redemption again and verify it is sent with the verified limits and fee caps.
+    """
+    # 1. Deposit into Sentora through the public command, so the real Safe holds shares.
+    cli = get_command(app)
+    cli.main(args=["perform-test-trade", "--pair", f"(ethereum, {SENTORA})", "--amount", "10", "--no-test-short", "--buy-only"], standalone_mode=False)
+    web3 = runtime[1]
+    state = State.read_json_file(Path(environment["STATE_FILE"]))
+    position = next(iter(state.portfolio.open_positions.values()))
+    reserve_position = state.portfolio.get_default_reserve_position()
+    reserve = reserve_position.asset
+
+    # 2. Raise the base fee to the incident level and build the executor with the vault router.
+    make_anvil_custom_rpc_request(web3, "anvil_setNextBlockBaseFeePerGas", [hex(INCIDENT_BASE_FEE)])
+    mine(web3)
+    hot_wallet = HotWallet(Account.from_key(environment["PRIVATE_KEY"]))
+    hot_wallet.sync_nonce(web3)
+    lagoon = LagoonVault(web3, VaultSpec(1, environment["VAULT_ADDRESS"]), trading_strategy_module_address=environment["VAULT_ADAPTER_ADDRESS"])
+    tx_builder = LagoonTransactionBuilder(lagoon, hot_wallet, extra_gnosis_gas=INCIDENT_EXTRA_GNOSIS_GAS)
+    universe = read_strategy_module(STRATEGY_FILE).create_trading_universe(CreateTradingUniverseInput(
+        client=None, timestamp=None, parameters=None, execution_context=unit_test_execution_context,
+        execution_model=None, universe_options=UniverseOptions(),
+    ))
+    core_pair = next(pair for pair in universe.iterate_pairs() if pair.pool_address.lower() == CORE.lower())
+    execution = EthereumExecution(tx_builder, mainnet_fork=True, confirmation_block_count=0)
+    routing = VaultRouting(reserve.address)
+    routing_state = routing.create_routing_state(universe, execution.get_routing_state_details())
+    ts = datetime.datetime(2026, 12, 5)
+
+    # 3. Check the request reverts alone but succeeds when simulated after the approval.
+    sentora = create_vault_instance_autodetect(web3, SENTORA)
+    request = sentora.get_deposit_manager().create_redemption_request(owner=lagoon.safe_address, shares=position.get_quantity())
+    approval, redeem = request.funcs
+    assert approval.fn_name == "approve" and redeem.fn_name == "requestRedeem"
+    suggestion = tx_builder.fetch_gas_price_suggestion()
+    unlimited = {hot_wallet.address: 10**30}
+    alone = simulate_ordered_calls(web3, [tx_builder.get_simulation_call(redeem)], [15_500_000], suggestion, unlimited)
+    ordered = simulate_ordered_calls(web3, [tx_builder.get_simulation_call(f) for f in (approval, redeem)], [15_500_000] * 2, suggestion, unlimited)
+    assert not alone[0].success
+    assert all(result.success for result in ordered)
+
+    # 4. With a balance below the verified budget, execute the redemption and a buy it funds,
+    #    and verify both expire with nothing reserved, signed or sent.
+    low_balance = Web3.to_wei("0.001", "ether")
+    set_balance(web3, hot_wallet.address, low_balance)
+    nonce = web3.eth.get_transaction_count(hot_wallet.address)
+    cash = reserve_position.quantity
+    _, refused_sell, _ = state.create_trade(ts, position.pair, -position.get_quantity(), None, 1.0, TradeType.rebalance, reserve, 1.0, slippage_tolerance=0.01)
+    _, funded_buy, _ = state.create_trade(ts, core_pair, None, Decimal(5), 1.0, TradeType.rebalance, reserve, 1.0, slippage_tolerance=0.01)
+    execution.execute_trades(ts, state, [refused_sell, funded_buy], routing, routing_state)
+    assert refused_sell.get_status() == funded_buy.get_status() == TradeStatus.expired
+    assert refused_sell.blockchain_transactions == funded_buy.blockchain_transactions == []
+    assert "Nothing was signed" in refused_sell.other_data["execution_preflight_reason"]
+    assert "refused vault redemption" in funded_buy.other_data["execution_preflight_reason"]
+    refused_plan = refused_sell.other_data["vault_gas_preflight"]
+    assert not refused_plan["verified"] and refused_plan["simulated_gas_used"]
+    assert int(refused_plan["required_wei"]) > low_balance
+    assert reserve_position.quantity == cash
+    assert web3.eth.get_transaction_count(hot_wallet.address) == nonce == hot_wallet.current_nonce
+
+    # 5. With the incident balance, show the old fixed limit is rejected by the node.
+    set_balance(web3, hot_wallet.address, INCIDENT_SIGNER_BALANCE)
+    old_limit = routing.vault_interaction_gas_limit + INCIDENT_EXTRA_GNOSIS_GAS
+    assert old_limit * get_fee_cap(suggestion) > INCIDENT_SIGNER_BALANCE
+    old_approval = tx_builder.sign_transaction(sentora.share_token.contract, approval, gas_limit=routing.vault_interaction_gas_limit, gas_price_suggestion=suggestion, asset_deltas=[])
+    with pytest.raises(Exception, match="(?i)insufficient funds"):
+        web3.eth.send_raw_transaction(old_approval.signed_bytes)
+    # The rejected transaction never used its nonce.
+    hot_wallet.current_nonce = nonce
+
+    # 6. Execute the redemption again and verify it is sent with the verified limits and fee caps.
+    _, sell, _ = state.create_trade(ts, position.pair, -position.get_quantity(), None, 1.0, TradeType.rebalance, reserve, 1.0, slippage_tolerance=0.01)
+    execution.execute_trades(ts, state, [sell], routing, routing_state)
+    plan = sell.other_data["vault_gas_preflight"]
+    assert plan["verified"] and int(plan["required_wei"]) <= INCIDENT_SIGNER_BALANCE
+    assert all(limit < 1_000_000 for limit in plan["gas_limits"])
+    assert [tx.details["gas"] for tx in sell.blockchain_transactions] == plan["gas_limits"]
+    assert all(tx.details["maxFeePerGas"] == int(plan["fee_cap_wei"]) for tx in sell.blockchain_transactions)
+    assert all(tx.is_success() for tx in sell.blockchain_transactions)
+    assert sell.get_status() in (TradeStatus.vault_settlement_pending, TradeStatus.success)
+    assert sentora.share_token.fetch_raw_balance_of(lagoon.safe_address) == 0
 
 
 @pytest.mark.skipif(not all(DATA_KEYS.values()), reason="Vault metadata API credentials required")
