@@ -13,8 +13,10 @@ from eth_abi import encode
 from eth_defi.provider.fallback import ExtraValueError
 from web3 import HTTPProvider, Web3
 
+from tradeexecutor.cli.log import setup_custom_log_levels
 from tradeexecutor.ethereum.lagoon.vault import (
     LAGOON_SETTLEMENT_WINDOW_LIMIT_EXCEEDED_SELECTOR,
+    LagoonSettlementPreflight,
     LagoonVaultSyncModel,
 )
 
@@ -156,6 +158,109 @@ def test_guard_limit_after_stale_read_keeps_its_deferral(sleeps: list[float]):
     assert (result.already_used_raw, result.actual_amount_raw, result.max_amount_raw) == (1, 2, 3)
     assert call.call_count == 2
     assert sleeps == BACKOFF_SCHEDULE[:1]
+
+
+@pytest.mark.parametrize(
+    "already_used_raw, actual_amount_raw, max_amount_raw, waits",
+    [
+        # The LIX queue of 6 November 2026: 3,000 USDC above 1,979 left of 5,000.
+        (3_021, 3_000, 5_000, True),
+        # A queue at exactly the cap still settles in one fresh window.
+        (1, 5_000, 5_000, True),
+        # A queue above the cap settles as one flow, so no reset can admit it.
+        (1, 5_001, 5_000, False),
+        # The legacy per-settlement cap reports no used amount.
+        (0, 5_001, 5_000, False),
+    ],
+)
+def test_window_wait_is_separated_from_manual_settlement(
+    already_used_raw: int,
+    actual_amount_raw: int,
+    max_amount_raw: int,
+    waits: bool,
+):
+    """Only a queue above the whole cap needs Safe governance.
+
+    1. Build the preflight result of a GuardV0 limit breach.
+    2. Verify whether it can wait for the window to reset.
+    """
+    # 1. The breach itself is the same for both outcomes.
+    result = LagoonSettlementPreflight(
+        should_settle=False,
+        manual_settlement_required=True,
+        already_used_raw=already_used_raw,
+        actual_amount_raw=actual_amount_raw,
+        max_amount_raw=max_amount_raw,
+    )
+
+    # 2. The cap, not the remaining budget, decides.
+    assert result.waits_for_window_reset is waits
+
+
+def test_window_wait_is_not_reported_for_settleable_queue():
+    """A preflight with no breach carries no Guard amounts to compare.
+
+    1. Build the result of a settlement that passed the simulation.
+    2. Verify the property does not read the absent amounts.
+    """
+    # 1. and 2. Only a breach populates the raw amounts.
+    assert LagoonSettlementPreflight(should_settle=True).waits_for_window_reset is False
+
+
+@pytest.mark.parametrize(
+    "metadata, window_end",
+    [
+        ({"settlement_window_end_timestamp": 1_793_972_435}, "first cycle after 2026-11-06 13:40:35 UTC."),
+        # An unreadable config must not turn a finished NAV post into a failed sync.
+        (None, "first cycle after the window end."),
+        # Nor may an RPC failure while reading it.
+        (TimeoutError("RPC timeout"), "first cycle after the window end."),
+    ],
+)
+def test_window_wait_log_is_one_trade_line(
+    metadata: dict | Exception | None,
+    window_end: str,
+    caplog: pytest.LogCaptureFixture,
+):
+    """The wait reaches Discord as one line, without an alert or Safe instructions.
+
+    The NAV update has already been sent when the line is logged, so reading
+    the window end must not be able to fail the treasury sync.
+
+    1. Log the LIX queue of 6 November 2026.
+    2. Verify it is a single TRADE record with the amounts and the reset time.
+    """
+    # 1. Use the amounts of the real alert, in six-decimal USDC.
+    setup_custom_log_levels()
+    sync_model = SimpleNamespace(
+        vault=SimpleNamespace(
+            underlying_token=SimpleNamespace(
+                symbol="USDC",
+                convert_to_decimals=lambda raw: Decimal(raw) / 10**6,
+            ),
+        ),
+    )
+    result = LagoonSettlementPreflight(
+        should_settle=False,
+        manual_settlement_required=True,
+        already_used_raw=3_021_000_000,
+        actual_amount_raw=3_000_000_000,
+        max_amount_raw=5_000_000_000,
+    )
+    # Mock the Guard config read, so the test needs no chain and can fail the read.
+    with (
+        mock.patch("tradeexecutor.ethereum.lagoon.vault.fetch_lagoon_guard_v0_settlement_metadata", side_effect=[metadata]),
+        caplog.at_level(logging.INFO),
+    ):
+        LagoonVaultSyncModel._log_lagoon_settlement_window_wait(sync_model, result)
+
+    # 2. Only the wait line is emitted, after a warning if the read failed.
+    expected_levels = [logging.WARNING, logging.TRADE] if isinstance(metadata, Exception) else [logging.TRADE]
+    assert [record.levelno for record in caplog.records] == expected_levels
+    assert caplog.messages[-1] == (
+        "Lagoon settlement waiting for the GuardV0 window: 3000 USDC queued, 1979 USDC left of the "
+        f"5000 USDC budget. Settles automatically on the {window_end}"
+    )
 
 
 def test_unrelated_guarded_revert_is_not_retried(sleeps: list[float]):

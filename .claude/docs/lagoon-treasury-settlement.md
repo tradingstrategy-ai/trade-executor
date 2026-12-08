@@ -86,7 +86,8 @@ support from a version string or failed feature probe.
 | No queue, settled NAV zero but calculated NAV positive | Post NAV and settle; there is no positive baseline for a percentage comparison |
 | Guard policy disabled, queue present | Post NAV and automatically settle queued flow |
 | Queue within remaining window budget | Post NAV and automatically settle |
-| Queue over remaining window budget | Post NAV, leave queue pending; wait for the window reset or use Safe governance |
+| Queue over remaining window budget, but within the cap | Post NAV, leave queue pending and retry automatically after the window reset; log a `TRADE` line |
+| Queue over the whole window cap | Post NAV, leave queue pending and emit an error; only Safe governance can settle it |
 | Legacy v0.5 cooldown active | Post NAV, leave queue pending and retry automatically later |
 | Legacy v0.5 gross flow over cap | Post NAV, leave queue pending and emit an error |
 | Guarded simulation reports `NewTotalAssetsMissing()` or `WrongNewTotalAssets()` | Retry the simulation with exponential backoff for 10 minutes, then settle or stop as for any unexpected revert |
@@ -116,11 +117,16 @@ lacks.
 
 ## Manual settlement alert
 
-An `ERROR` that says a queue exceeds the remaining GuardV0 settlement-window
-budget includes the vault, Safe and module addresses, the pending queue sizes,
-exact gross flow, amount already used and configured cap. The NAV update has
-succeeded, but both queues remain pending. Wait for the fixed window to reset
-or submit a deliberate direct Safe settlement.
+A queue that fits the cap, but not what remains of the window, is a normal
+wait rather than an alert. A `TRADE` log line gives the queued amount, remaining
+budget and window end, and the first cycle after the reset settles the queue.
+Owners can still settle it earlier through the Safe, as described below.
+
+An `ERROR` that says a queue exceeds the whole GuardV0 settlement-window budget
+includes the vault, Safe and module addresses, the pending queue sizes, exact
+gross flow, amount already used and configured cap. The NAV update has
+succeeded, but both queues remain pending. A window reset cannot help, because
+a queue settles as one flow, so submit a deliberate direct Safe settlement.
 
 The alert also gives a Gnosis Safe Transaction Builder-ready `settleDeposit`
 ABI, specifies the Safe, vault target, zero value and call operation, and logs
