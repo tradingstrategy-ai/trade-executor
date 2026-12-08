@@ -507,7 +507,8 @@ class PhaseAwareAlphaModel(AlphaModel):
                 ):
                     continue
                 if gas_enabled:
-                    # An intent that would be a close cannot justify a deposit earmark.
+                    # Apply the gas gate's close threshold to budgeted intents.
+                    # A sized close cannot justify a deposit earmark.
                     if self._is_full_close_target(signal):
                         continue
                     pair = signal.synthetic_pair or signal.pair

@@ -50,12 +50,17 @@ Use the current `round_trip_buys_only` policy flag and
 `_apply_vault_gas_budget()` at both call sites. Run the legacy gas
 policy in its original position before the portfolio gate. It can
 reject sells, and suppressed proceeds must stay out of buy funding.
+The branch's existing full-close pricing fix uses the executable
+redemption size for sub-threshold close targets, including when a sized
+adjustment is positive.
 Runs with the gas budget disabled take their existing path.
 
 Deferred windowed deposits continue through
 [`PhaseAwareAlphaModel.apply_phase_aware_intent()`](../../tradeexecutor/strategy/phase_aware.py)
 before the rebalance and are checked before they reserve cash. The
-change is confined to the order of the executable buy checks. Preserve
+existing gas-aware parking path also releases an earmark when a
+promotion fails its gas check. This ordering fix is confined to the
+checks for executable buys. Preserve
 NB24's frozen universe, ranking, historical admission and window assumptions,
 cash rules, settlement and inherited fees. Live coverage, the Ethereum
 signing gas limit, quote pricing and missing-cost fallback are outside scope.
@@ -92,8 +97,9 @@ was recorded.
   $0.60 funded allowance fails. Verify that the funded buy is suppressed
   at `after_cash_cap`.
 - Run the existing legacy sell-gas, mandatory exit, cash-cap and
-  phase-aware regressions. Confirm that there is no change to whether
-  queued proceeds can fund buys or when a park is created or promoted.
+  phase-aware regressions. Confirm that queued proceeds remain unavailable
+  for buys and that gas refusals still prevent parking or release a
+  promotion's earmark.
 
 Update the [AlphaModel guide](../../.claude/docs/alpha-model.md) to record
 the two buy-only checks around cash sizing and their position relative

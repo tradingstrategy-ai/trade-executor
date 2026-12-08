@@ -346,7 +346,7 @@ def build_round_trip_vault_gas_budget(
     *,
     safe_wrapped: bool,
 ) -> VaultGasBudget:
-    """Build the buy-only policy for ECO's live or historical custody route.
+    """Build the buy-only policy for the selected custody route.
 
     Live Lagoon orders require quotes for the Safe wrapper. The catalogue's
     direct investor observations are used only for the historical model.

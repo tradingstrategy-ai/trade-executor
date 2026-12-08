@@ -3443,8 +3443,8 @@ class AlphaModel:
     def get_vault_gas_diagnostics(self, budget: VaultGasBudget) -> list[dict]:
         """Return the assessed signals for the strategy's saved cycle record.
 
-        The ECO and NB24 ``decide_trades`` callbacks save these rows after
-        trade generation so the final gas decisions survive State serialisation.
+        Call after :py:meth:`generate_rebalance_trades_and_triggers` to
+        save the final assessments in the strategy's cycle state.
 
         :param budget: Decision budget with the route per pair and direction.
         :return: JSON-safe rows with route names, USD amounts and skip reasons.
