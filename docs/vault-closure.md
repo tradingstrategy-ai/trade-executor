@@ -94,9 +94,11 @@ It combines three verdicts, read once per manager per pair and amount:
 
 1. The pricing model's existing `check_deposit()`.
 2. The vault's own deposit preflight: the same `create_deposit_request()`
-   execution runs, through `eth_defi.vault.deposit_admission`. This reports a
-   pause, a closure, a depositor allow-list that excludes the Safe, capacity, a
-   pending request and an unsupported deployment.
+   execution runs, through `eth_defi.vault.deposit_admission`. The deposit
+   manager answers with a typed `DepositAcceptance`: accepted, or a pause, a
+   closure, a depositor allow-list that excludes the Safe, capacity, a pending
+   request or an unsupported deployment. The executor branches on its
+   `DepositAcceptanceStatus` and never interprets adapter-specific strings.
 3. For a Lagoon Safe, the module's `validateCall()` for every call execution
    would send, built by the same `assemble_deposit_calls()` the vault router
    signs. The module is resolved by `tradeexecutor.ethereum.lagoon.custody`,
@@ -118,9 +120,9 @@ Callers: AlphaModel's pre-cash-check gate (every live EVM vault buy, with the
 requested amount), `PhaseAwareAlphaModel.apply_phase_aware_intent()` for
 window-gated buys, and strategy entry-eligibility callbacks.
 
-Venue preflight mapping (`evidence_source="adapter_preflight"`; the adapter's
-`preflight_result` is kept in `evidence_reason`, so a pause and a closure stay
-distinguishable):
+Venue preflight mapping (`evidence_source="adapter_preflight"`; the
+`DepositAcceptanceStatus` value is kept in `evidence_reason`, so a pause and a
+closure stay distinguishable):
 
 | Venue refusal | `can_deposit` | `reason_code` | `evidence_status` |
 | --- | --- | --- | --- |
@@ -134,7 +136,8 @@ distinguishable):
 | Untyped refusal with the planned amount, or unreadable state | `False` | `unknown` | `unknown` |
 
 Without a planned amount the check probes with one token. An amount-dependent
-or untyped refusal from a probe is recorded as `unknown` and does not refuse.
+refusal (`DepositAcceptanceStatus.amount_dependent`) or an unexplained
+`unavailable` refusal from a probe is recorded as `unknown` and does not refuse.
 A planned amount above a positive capacity refuses because AlphaModel does not
 resize a buy to `max_deposit`; execution would raise the same refusal.
 
@@ -159,8 +162,10 @@ observations: `vault_selection_guard_mismatch`, `vault_guard_unknown`,
 
 Audit of eth-defi `e2fcd7296` deposit managers on 10 December 2026: what
 `create_deposit_request(owner, amount, check_enough_token=False)` refuses
-before broadcast. "Untyped" raises `VaultFlowUnavailable` without a
-`preflight_result`; it refuses with a planned amount but not from a probe.
+before broadcast. The codes shown are the adapters' legacy strings at that
+revision; eth-defi now states each refusal as a typed `DepositAcceptance` and
+keeps the legacy string only as free-form detail. "Untyped" was a refusal
+without a code; it refuses with a planned amount but not from a probe.
 The existing `check_live_deposit()` read of `can_create_deposit_request()` and
 the closure reader still applies first.
 

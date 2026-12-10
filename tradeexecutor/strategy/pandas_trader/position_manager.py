@@ -14,7 +14,7 @@ import pandas as pd
 
 from eth_defi.compat import native_datetime_utc_now
 from eth_defi.token_analysis.blacklist import is_blacklisted_address
-from eth_defi.vault.deposit_admission import DepositRefusalKind
+from eth_defi.vault.deposit_redeem import DepositAcceptanceStatus
 from tradeexecutor.ethereum.lagoon.hypercore_whitelist import HypercoreVaultWhitelist, load_hypercore_vault_whitelist
 from tradeexecutor.exchange_account.lighter import LIGHTER_MASTER_ACCOUNT_ID, LIGHTER_PROTOCOL, find_lighter_account_pair
 from tradeexecutor.exchange_account.state import create_exchange_account_funding, create_exchange_account_transfer, open_exchange_account_position
@@ -24,6 +24,7 @@ from tradeexecutor.strategy.routing import PositionAvailabilityResponse, Routing
 from tradingstrategy.candle import CandleSampleUnavailable
 from tradingstrategy.pair import DEXPair, HumanReadableTradingPairDescription
 from tradingstrategy.universe import Universe
+from tradingstrategy.vault import VaultDepositPermission, VaultDepositStatus
 
 from tradeexecutor.state.trigger import TriggerType, Trigger, TriggerCondition, PartialTradeLevel
 from tradeexecutor.utils.accuracy import QUANTITY_EPSILON
@@ -561,27 +562,27 @@ class PositionManager:
         metadata = pair.get_vault_metadata()
         if admission is None or metadata is None:
             return
-        refusal = admission.venue.refusal
-        deposit_status = getattr(getattr(metadata, "deposit_status", None), "value", None)
+        status = admission.venue.acceptance.status
+        deposit_status = getattr(metadata, "deposit_status", None)
         observed_at = getattr(metadata, "deposit_status_observed_at", None)
-        live_closed = refusal in (DepositRefusalKind.paused, DepositRefusalKind.closed)
-        if (deposit_status == "open" and live_closed) or (deposit_status == "closed" and refusal is None):
-            live = refusal.value if refusal is not None else "open"
+        live_closed = status in (DepositAcceptanceStatus.paused, DepositAcceptanceStatus.closed)
+        if (deposit_status is VaultDepositStatus.open and live_closed) or (deposit_status is VaultDepositStatus.closed and status is DepositAcceptanceStatus.accepted):
+            live = status.value
             self._report_deposit_diagnostic(
                 pair,
                 "vault_metadata_deposit_status_mismatch",
                 "Vault metadata for %s (%s) on chain %s at strategy cycle %s disagrees with live deposit state: %s",
-                {"metadata": deposit_status, "metadata_observed_at": str(observed_at) if observed_at else None, "live": live},
-                f"metadata says {deposit_status} (observed {observed_at}), live preflight says {live}",
+                {"metadata": deposit_status.value, "metadata_observed_at": str(observed_at) if observed_at else None, "live": live},
+                f"metadata says {deposit_status.value} (observed {observed_at}), live preflight says {live}",
             )
-        permission = getattr(getattr(metadata, "deposit_permission", None), "value", None)
-        if permission == "permissionless" and refusal is DepositRefusalKind.whitelisting_required:
+        permission = getattr(metadata, "deposit_permission", None)
+        if permission is VaultDepositPermission.permissionless and status is DepositAcceptanceStatus.whitelisting_required:
             self._report_deposit_diagnostic(
                 pair,
                 "vault_metadata_permission_mismatch",
                 "Vault metadata for %s (%s) on chain %s at strategy cycle %s disagrees with the live allow-list: %s",
-                {"metadata": permission, "live": refusal.value},
-                f"metadata says {permission}, the vault's allow-list excludes the Safe",
+                {"metadata": permission.value, "live": status.value},
+                f"metadata says {permission.value}, the vault's allow-list excludes the Safe",
             )
 
     def _report_guard_refusal(self, pair: TradingPairIdentifier, guard: DepositCheckResult) -> None:

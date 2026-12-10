@@ -37,10 +37,9 @@ import pandas as pd
 from eth_defi.erc_4626.core import ERC4626Feature
 from eth_defi.hyperliquid.vault import classify_hyperliquid_vault_deposit
 from eth_defi.vault.deposit_admission import (
-    DepositAdmission, DepositRefusalKind, GuardAdmissionOutcome, GuardDepositAdmission, GuardEvidenceScope,
-    VenueDepositPreflight,
+    DepositAdmission, GuardAdmissionOutcome, GuardDepositAdmission, GuardEvidenceScope, VenueDepositPreflight,
 )
-from eth_defi.vault.deposit_redeem import VaultFlowUnavailable
+from eth_defi.vault.deposit_redeem import DepositAcceptanceStatus, VaultFlowUnavailable
 from tradingstrategy.alternative_data.vault import HYPERCORE_DEPOSIT_STATE_CUTOFF
 
 from tradeexecutor.state.identifier import TradingPairIdentifier
@@ -462,7 +461,7 @@ def check_live_deposit(
         result.can_deposit = False
         result.reason_code = DepositBlockReason.deposit_request_unavailable
         result.evidence_status = VaultClosureOutcome.policy_blocked
-        result.evidence_source = "unsupported_protocol"
+        result.evidence_source = UNSUPPORTED_PROTOCOL_SOURCE
         result.message = unsupported_reason
         return result
 
@@ -478,7 +477,7 @@ def check_live_deposit(
             result.can_deposit = False
             result.reason_code = DepositBlockReason.deposit_request_unavailable
             result.evidence_status = VaultClosureOutcome.policy_blocked
-            result.evidence_source = "unsupported_protocol"
+            result.evidence_source = UNSUPPORTED_PROTOCOL_SOURCE
             result.message = str(error)
             return result
         except DEPOSIT_PERMISSION_READ_EXCEPTIONS as error:
@@ -511,7 +510,7 @@ def check_live_deposit(
         result.can_deposit = False
         result.reason_code = DepositBlockReason.deposit_request_unavailable
         result.evidence_status = VaultClosureOutcome.policy_blocked
-        result.evidence_source = "unsupported_protocol"
+        result.evidence_source = UNSUPPORTED_PROTOCOL_SOURCE
         result.message = str(error)
         return result
     except NotImplementedError:
@@ -535,7 +534,7 @@ def check_live_deposit(
         result.can_deposit = False
         result.reason_code = DepositBlockReason.deposit_request_unavailable
         result.evidence_status = VaultClosureOutcome.policy_blocked
-        result.evidence_source = "unsupported_protocol"
+        result.evidence_source = UNSUPPORTED_PROTOCOL_SOURCE
         result.message = str(error)
         return result
     except VaultFlowUnavailable as error:
@@ -557,7 +556,7 @@ def check_live_deposit(
         result.can_deposit = False
         result.reason_code = DepositBlockReason.deposit_request_unavailable
         result.evidence_status = VaultClosureOutcome.policy_blocked
-        result.evidence_source = "unsupported_protocol"
+        result.evidence_source = UNSUPPORTED_PROTOCOL_SOURCE
         result.message = str(error)
         return result
     except VaultFlowUnavailable as error:
@@ -601,17 +600,20 @@ class DepositAdmissionChecks:
 #: ``evidence_source`` for a refusal or pass from the vault's own deposit preflight.
 ADAPTER_PREFLIGHT_SOURCE = "adapter_preflight"
 
+#: ``evidence_source`` for a protocol or deployment the adapter does not support.
+UNSUPPORTED_PROTOCOL_SOURCE = "unsupported_protocol"
+
 #: ``evidence_source`` for the Lagoon Safe's ``TradingStrategyModuleV0`` verdict.
 LAGOON_GUARD_SOURCE = "lagoon_guard"
 
 #: ``evidence_source`` for a HyperCore vault missing from the Lagoon deployment record.
 LAGOON_GUARD_RECORD_SOURCE = "lagoon_guard_record"
 
-#: Venue refusals that refuse the deposit whatever its amount.
-_ACCOUNT_RESTRICTED_REFUSALS = {
-    DepositRefusalKind.whitelisting_required,
-    DepositRefusalKind.admission_rejected,
-    DepositRefusalKind.request_pending,
+#: Deposit manager answers that restrict this account whatever the amount.
+_ACCOUNT_RESTRICTED_STATUSES = {
+    DepositAcceptanceStatus.whitelisting_required,
+    DepositAcceptanceStatus.admission_rejected,
+    DepositAcceptanceStatus.request_pending,
 }
 
 
@@ -627,12 +629,13 @@ def deposit_check_from_venue_preflight(
     """Turn the vault's own deposit preflight into the framework's deposit check.
 
     The preflight is the same ``create_deposit_request()`` execution runs, so a
-    refusal here is one execution would raise. Reason codes reuse existing
-    :py:class:`DepositBlockReason` values; the adapter's own code is kept in
-    ``evidence_reason`` so a pause stays distinguishable from a closure.
+    refusal here is one execution would raise. The decision follows the deposit
+    manager's typed :py:class:`~eth_defi.vault.deposit_redeem.DepositAcceptanceStatus`;
+    its value is kept in ``evidence_reason``, so a pause stays distinguishable
+    from a closure. Adapter-specific strings are never interpreted.
 
     Without a planned amount the caller probed with a placeholder. An
-    amount-dependent refusal or an untyped adapter refusal from a probe is
+    amount-dependent refusal or an unexplained adapter refusal from a probe is
     recorded as unknown evidence and does not refuse, because the adapter may
     have previewed an amount the strategy will never send. Zero capacity
     refuses in both cases. A planned amount above a positive capacity refuses
@@ -656,60 +659,58 @@ def deposit_check_from_venue_preflight(
     :return: Deposit check with ``evidence_source`` set to ``adapter_preflight``
         or ``unsupported_protocol``.
     """
+    status = preflight.acceptance.status
     result = DepositCheckResult(
         timestamp=timestamp,
         stage=stage,
         pair_ticker=pair.get_ticker(),
         vault_address=pair.pool_address,
         evidence_source=ADAPTER_PREFLIGHT_SOURCE,
-        evidence_reason=preflight.preflight_result,
+        evidence_reason=status.value,
         message=preflight.message,
     )
-    kind = preflight.refusal
-    if kind is None:
+    if status is DepositAcceptanceStatus.accepted:
         result.evidence_status = VaultClosureOutcome.open
         return result
-    if kind is DepositRefusalKind.unknown:
+    if status is DepositAcceptanceStatus.unknown:
         result.can_deposit = False
         result.reason_code = DepositBlockReason.unknown
         result.evidence_status = VaultClosureOutcome.unknown
-        result.evidence_reason = preflight.preflight_result or "read_failed"
         return result
     available = preflight.available_raw_amount
-    if kind is DepositRefusalKind.capacity_limited and available is not None and available <= 0:
-        result.can_deposit = False
-        result.reason_code = DepositBlockReason.vault_max_deposit_zero
-        result.evidence_status = VaultClosureOutcome.account_restricted
-        result.max_deposit = 0.0
-        return result
-    if kind is DepositRefusalKind.capacity_limited and available is not None:
+    if status is DepositAcceptanceStatus.capacity_limited and available is not None:
         result.max_deposit = float(Decimal(available) / Decimal(10**denomination_decimals))
-    if not planned_amount and (preflight.amount_dependent or kind is DepositRefusalKind.unavailable):
+        if available <= 0:
+            result.can_deposit = False
+            result.reason_code = DepositBlockReason.vault_max_deposit_zero
+            result.evidence_status = VaultClosureOutcome.account_restricted
+            return result
+    if not planned_amount and (status.amount_dependent or status is DepositAcceptanceStatus.unavailable):
         # A placeholder amount cannot settle an amount-dependent refusal.
         result.evidence_status = VaultClosureOutcome.unknown
         return result
-    if kind in _ACCOUNT_RESTRICTED_REFUSALS:
+    if status in _ACCOUNT_RESTRICTED_STATUSES:
         result.can_deposit = False
         result.reason_code = DepositBlockReason.deposit_request_unavailable
         result.evidence_status = VaultClosureOutcome.account_restricted
-    elif kind in (DepositRefusalKind.paused, DepositRefusalKind.closed):
+    elif status in (DepositAcceptanceStatus.paused, DepositAcceptanceStatus.closed):
         result.can_deposit = False
         result.reason_code = DepositBlockReason.vault_deposits_closed
         result.evidence_status = VaultClosureOutcome.closed
-    elif kind is DepositRefusalKind.capacity_limited:
+    elif status is DepositAcceptanceStatus.capacity_limited:
         # The planned amount exceeds the remaining capacity. AlphaModel does not
         # resize a buy to ``max_deposit``, so passing it would only move the
         # refusal to execution. Report the capacity for the next cycle's sizing.
         result.can_deposit = False
         result.reason_code = DepositBlockReason.deposit_request_unavailable
         result.evidence_status = VaultClosureOutcome.account_restricted
-    elif kind is DepositRefusalKind.below_minimum:
+    elif status is DepositAcceptanceStatus.below_minimum:
         result.evidence_status = VaultClosureOutcome.unknown
-    elif kind is DepositRefusalKind.unsupported:
+    elif status is DepositAcceptanceStatus.unsupported:
         result.can_deposit = False
         result.reason_code = DepositBlockReason.deposit_request_unavailable
         result.evidence_status = VaultClosureOutcome.policy_blocked
-        result.evidence_source = "unsupported_protocol"
+        result.evidence_source = UNSUPPORTED_PROTOCOL_SOURCE
     else:
         result.can_deposit = False
         result.reason_code = DepositBlockReason.unknown

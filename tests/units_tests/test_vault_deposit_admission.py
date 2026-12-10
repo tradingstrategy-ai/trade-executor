@@ -21,13 +21,12 @@ from unittest.mock import MagicMock
 import pytest
 from eth_defi.vault.deposit_admission import (
     DepositAdmission,
-    DepositRefusalKind,
     GuardAdmissionOutcome,
     GuardDepositAdmission,
     GuardEvidenceScope,
     VenueDepositPreflight,
 )
-from eth_defi.vault.deposit_redeem import GuardV0ValidationCall
+from eth_defi.vault.deposit_redeem import DepositAcceptance, DepositAcceptanceStatus, GuardV0ValidationCall
 from hexbytes import HexBytes
 from tradingstrategy.chain import ChainId
 from tradingstrategy.exchange import ExchangeUniverse
@@ -50,6 +49,7 @@ from tradeexecutor.strategy.pandas_trader.position_manager import PositionManage
 from tradeexecutor.strategy.phase_aware import EVENT_PARK, PhaseAwareAlphaModel, QueueVaultEvent, append_queue_event, read_open_park_events
 from tradeexecutor.strategy.redemption import DepositBlockReason, DepositCheckResult, DepositCheckStage, VaultClosureOutcome
 from tradeexecutor.strategy.vault_closure import (
+    LAGOON_GUARD_SOURCE,
     DepositAdmissionChecks,
     can_interact_with_vault,
     deposit_check_from_guard_admission,
@@ -86,13 +86,11 @@ def _metadata(*, status: VaultDepositStatus | None = None, permission: VaultDepo
     )
 
 
-def _preflight(refusal: DepositRefusalKind | None = None, *, amount_dependent: bool = False, code: str | None = None, available: int | None = None) -> VenueDepositPreflight:
-    """eth-defi's venue preflight outcome."""
+def _preflight(status: DepositAcceptanceStatus = DepositAcceptanceStatus.accepted, *, available: int | None = None) -> VenueDepositPreflight:
+    """eth-defi's venue preflight outcome for one deposit manager answer."""
     return VenueDepositPreflight(
-        refusal=refusal,
-        amount_dependent=amount_dependent,
-        preflight_result=code,
-        message=f"adapter says {code}" if code else None,
+        acceptance=DepositAcceptance(status, f"legacy_{status.value}"),
+        message=f"adapter says {status.value}",
         requested_raw_amount=136_456_164,
         available_raw_amount=available,
         minimum_raw_amount=None,
@@ -125,19 +123,19 @@ def _guard(outcome: GuardAdmissionOutcome, scope: GuardEvidenceScope = GuardEvid
     ("preflight", "planned", "can_deposit", "reason_code", "status"),
     [
         (_preflight(), True, True, None, VaultClosureOutcome.open),
-        (_preflight(DepositRefusalKind.whitelisting_required), False, False, DepositBlockReason.deposit_request_unavailable, VaultClosureOutcome.account_restricted),
-        (_preflight(DepositRefusalKind.admission_rejected, code="deposit_admission_rejected"), False, False, DepositBlockReason.deposit_request_unavailable, VaultClosureOutcome.account_restricted),
-        (_preflight(DepositRefusalKind.request_pending, code="request_in_progress"), False, False, DepositBlockReason.deposit_request_unavailable, VaultClosureOutcome.account_restricted),
-        (_preflight(DepositRefusalKind.paused, code="deposit_paused"), False, False, DepositBlockReason.vault_deposits_closed, VaultClosureOutcome.closed),
-        (_preflight(DepositRefusalKind.closed, code="deposit_closed"), False, False, DepositBlockReason.vault_deposits_closed, VaultClosureOutcome.closed),
-        (_preflight(DepositRefusalKind.capacity_limited, amount_dependent=True, code="deposit_closed", available=0), False, False, DepositBlockReason.vault_max_deposit_zero, VaultClosureOutcome.account_restricted),
-        (_preflight(DepositRefusalKind.capacity_limited, amount_dependent=True, code="deposit_capacity_limited", available=50_000_000), True, False, DepositBlockReason.deposit_request_unavailable, VaultClosureOutcome.account_restricted),
-        (_preflight(DepositRefusalKind.capacity_limited, amount_dependent=True, code="deposit_capacity_limited", available=50_000_000), False, True, None, VaultClosureOutcome.unknown),
-        (_preflight(DepositRefusalKind.below_minimum, amount_dependent=True, code="below_minimum"), True, True, None, VaultClosureOutcome.unknown),
-        (_preflight(DepositRefusalKind.unsupported, code="unsupported_implementation"), False, False, DepositBlockReason.deposit_request_unavailable, VaultClosureOutcome.policy_blocked),
-        (_preflight(DepositRefusalKind.unavailable, code="deposit_unavailable"), True, False, DepositBlockReason.unknown, VaultClosureOutcome.unknown),
-        (_preflight(DepositRefusalKind.unavailable, code="deposit_unavailable"), False, True, None, VaultClosureOutcome.unknown),
-        (_preflight(DepositRefusalKind.unknown), False, False, DepositBlockReason.unknown, VaultClosureOutcome.unknown),
+        (_preflight(DepositAcceptanceStatus.whitelisting_required), False, False, DepositBlockReason.deposit_request_unavailable, VaultClosureOutcome.account_restricted),
+        (_preflight(DepositAcceptanceStatus.admission_rejected), False, False, DepositBlockReason.deposit_request_unavailable, VaultClosureOutcome.account_restricted),
+        (_preflight(DepositAcceptanceStatus.request_pending), False, False, DepositBlockReason.deposit_request_unavailable, VaultClosureOutcome.account_restricted),
+        (_preflight(DepositAcceptanceStatus.paused), False, False, DepositBlockReason.vault_deposits_closed, VaultClosureOutcome.closed),
+        (_preflight(DepositAcceptanceStatus.closed), False, False, DepositBlockReason.vault_deposits_closed, VaultClosureOutcome.closed),
+        (_preflight(DepositAcceptanceStatus.capacity_limited, available=0), False, False, DepositBlockReason.vault_max_deposit_zero, VaultClosureOutcome.account_restricted),
+        (_preflight(DepositAcceptanceStatus.capacity_limited, available=50_000_000), True, False, DepositBlockReason.deposit_request_unavailable, VaultClosureOutcome.account_restricted),
+        (_preflight(DepositAcceptanceStatus.capacity_limited, available=50_000_000), False, True, None, VaultClosureOutcome.unknown),
+        (_preflight(DepositAcceptanceStatus.below_minimum), True, True, None, VaultClosureOutcome.unknown),
+        (_preflight(DepositAcceptanceStatus.unsupported), False, False, DepositBlockReason.deposit_request_unavailable, VaultClosureOutcome.policy_blocked),
+        (_preflight(DepositAcceptanceStatus.unavailable), True, False, DepositBlockReason.unknown, VaultClosureOutcome.unknown),
+        (_preflight(DepositAcceptanceStatus.unavailable), False, True, None, VaultClosureOutcome.unknown),
+        (_preflight(DepositAcceptanceStatus.unknown), False, False, DepositBlockReason.unknown, VaultClosureOutcome.unknown),
     ],
     ids=[
         "built", "allow_list", "admission", "pending", "paused", "closed", "zero_capacity",
@@ -149,7 +147,7 @@ def test_venue_preflight_mapping(preflight: VenueDepositPreflight, planned: bool
     """Each adapter outcome maps to the documented decision and evidence.
 
     1. Map one eth-defi venue preflight outcome, with or without a planned amount.
-    2. Check the decision, reason code, evidence status and the adapter code
+    2. Check the decision, reason code, evidence status and the typed status
        kept in ``evidence_reason``, which separates a pause from a closure.
     3. Check capacity is reported in USD and the shared closure rule agrees.
     """
@@ -159,7 +157,7 @@ def test_venue_preflight_mapping(preflight: VenueDepositPreflight, planned: bool
 
     # 2. Check the decision and its evidence.
     assert (result.can_deposit, result.reason_code, result.evidence_status) == (can_deposit, reason_code, status)
-    assert result.evidence_reason == (preflight.preflight_result or ("read_failed" if preflight.refusal is DepositRefusalKind.unknown else None))
+    assert (result.evidence_reason, result.message) == (preflight.acceptance.status.value, preflight.message)
 
     # 3. Check capacity units and agreement with the shared closure rule.
     if preflight.available_raw_amount:
@@ -187,7 +185,7 @@ def test_guard_admission_mapping(guard: GuardDepositAdmission, can_deposit: bool
     result = deposit_check_from_guard_admission(guard, pair=_vault_pair(1, PPLUS), timestamp=TIMESTAMP, stage=DepositCheckStage.buy_rebalance)
 
     # 2. Check the decision and evidence.
-    assert (result.can_deposit, result.reason_code, result.evidence_status, result.evidence_source) == (can_deposit, reason_code, status, "lagoon_guard")
+    assert (result.can_deposit, result.reason_code, result.evidence_status, result.evidence_source) == (can_deposit, reason_code, status, LAGOON_GUARD_SOURCE)
     if guard.outcome is GuardAdmissionOutcome.denied:
         assert "Approve address not allowed" in result.message
         assert USDC in result.message and "0x095ea7b3" in result.message
@@ -333,7 +331,7 @@ def test_guard_refusal_decides_for_open_and_window_closed_vaults(caplog: pytest.
         first = manager.check_vault_deposit(pair, amount=Decimal("136.456164"))
         second = manager.check_vault_deposit(pair, amount=Decimal("136.456164"))
     assert first is second
-    assert (first.can_deposit, first.evidence_source, first.evidence_reason) == (False, "lagoon_guard", "Approve address not allowed")
+    assert (first.can_deposit, first.evidence_source, first.evidence_reason) == (False, LAGOON_GUARD_SOURCE, "Approve address not allowed")
     assert not manager.is_whitelisted_vault(pair)
 
     # 2. Check one read set, one warning and one observation.
@@ -344,9 +342,9 @@ def test_guard_refusal_decides_for_open_and_window_closed_vaults(caplog: pytest.
 
     # 3. A window closure does not hide a guard refusal.
     window = DepositCheckResult(timestamp=TIMESTAMP, can_deposit=False, reason_code=DepositBlockReason.deposit_window_closed)
-    denied = DepositAdmission(venue=_preflight(DepositRefusalKind.closed, code="deposit_closed"), guard=_guard(GuardAdmissionOutcome.denied, GuardEvidenceScope.partial, "Approve address not allowed"))
-    assert _manager(_AdmissionPricing(base={1: window}, admission={1: denied})).check_vault_deposit(pair).evidence_source == "lagoon_guard"
-    allowed = DepositAdmission(venue=_preflight(DepositRefusalKind.closed, code="deposit_closed"), guard=_guard(GuardAdmissionOutcome.allowed, GuardEvidenceScope.partial))
+    denied = DepositAdmission(venue=_preflight(DepositAcceptanceStatus.closed), guard=_guard(GuardAdmissionOutcome.denied, GuardEvidenceScope.partial, "Approve address not allowed"))
+    assert _manager(_AdmissionPricing(base={1: window}, admission={1: denied})).check_vault_deposit(pair).evidence_source == LAGOON_GUARD_SOURCE
+    allowed = DepositAdmission(venue=_preflight(DepositAcceptanceStatus.closed), guard=_guard(GuardAdmissionOutcome.allowed, GuardEvidenceScope.partial))
     assert _manager(_AdmissionPricing(base={1: window}, admission={1: allowed})).check_vault_deposit(pair) is window
 
 
@@ -362,13 +360,13 @@ def test_venue_refusals_decide_and_metadata_only_warns(caplog: pytest.LogCapture
     """
     # 1. A pause execution would hit is refused now.
     paused = _vault_pair(1, PPLUS, metadata=_metadata(status=VaultDepositStatus.open, permission=VaultDepositPermission.permissionless))
-    pricing = _AdmissionPricing(admission={1: DepositAdmission(venue=_preflight(DepositRefusalKind.paused, code="deposit_paused"), guard=_guard(GuardAdmissionOutcome.allowed))})
+    pricing = _AdmissionPricing(admission={1: DepositAdmission(venue=_preflight(DepositAcceptanceStatus.paused), guard=_guard(GuardAdmissionOutcome.allowed))})
     recorder = MagicMock()
     manager = _manager(pricing, recorder=recorder)
     with caplog.at_level(logging.WARNING):
         result = manager.check_vault_deposit(paused, amount=Decimal(100))
         manager.check_vault_deposit(paused, amount=Decimal(100))
-    assert (result.can_deposit, result.reason_code, result.evidence_reason) == (False, DepositBlockReason.vault_deposits_closed, "deposit_paused")
+    assert (result.can_deposit, result.reason_code, result.evidence_reason) == (False, DepositBlockReason.vault_deposits_closed, DepositAcceptanceStatus.paused.value)
     assert caplog.text.count("disagrees with live deposit state") == 1
     assert "2026-12-09 23:00:00" in caplog.text
     assert [call.args[1] for call in recorder.record.call_args_list] == ["vault_metadata_deposit_status_mismatch"]
@@ -376,7 +374,7 @@ def test_venue_refusals_decide_and_metadata_only_warns(caplog: pytest.LogCapture
     # 2. The vault's own allow-list refuses; metadata disagreed.
     allow_listed = _vault_pair(2, "0x0000000000000000000000000000000000000002", metadata=_metadata(permission=VaultDepositPermission.permissionless))
     recorder = MagicMock()
-    pricing = _AdmissionPricing(admission={2: DepositAdmission(venue=_preflight(DepositRefusalKind.whitelisting_required), guard=None)})
+    pricing = _AdmissionPricing(admission={2: DepositAdmission(venue=_preflight(DepositAcceptanceStatus.whitelisting_required), guard=None)})
     assert _manager(pricing, recorder=recorder).check_vault_deposit(allow_listed).reason_code is DepositBlockReason.deposit_request_unavailable
     assert [call.args[1] for call in recorder.record.call_args_list] == ["vault_metadata_permission_mismatch"]
 
@@ -418,7 +416,7 @@ def test_unguarded_and_non_live_managers() -> None:
     paused = _vault_pair(1, PPLUS)
     open_vault = _vault_pair(2, "0x0000000000000000000000000000000000000002")
     manager = _manager(_AdmissionPricing(admission={
-        1: DepositAdmission(venue=_preflight(DepositRefusalKind.paused, code="deposit_paused"), guard=None),
+        1: DepositAdmission(venue=_preflight(DepositAcceptanceStatus.paused), guard=None),
         2: DepositAdmission(venue=_preflight(), guard=None),
     }))
     assert not manager.check_vault_deposit(paused).can_deposit
@@ -483,7 +481,7 @@ def test_alpha_model_gate_refuses_before_cash_checks() -> None:
     assert denied.position_adjust_usd == 0
     assert TradingPairSignalFlags.cannot_deposit in denied.flags
     assert denied.other_data["missed_deposit_usd"] == pytest.approx(136.456164)
-    assert denied.other_data["deposit_check"]["evidence_source"] == "lagoon_guard"
+    assert denied.other_data["deposit_check"]["evidence_source"] == LAGOON_GUARD_SOURCE
     assert allowed.position_adjust_usd == pytest.approx(1000.0)
     assert allowed.get_deposit_check_result(DepositCheckStage.buy_rebalance).can_deposit
     assert pricing.admission_calls == [(1, Decimal(136.456164)), (2, Decimal(1000.0))]

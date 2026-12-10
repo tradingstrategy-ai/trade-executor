@@ -25,9 +25,11 @@ from eth_defi.token import BRIDGED_USDC_TOKEN, USDC_NATIVE_TOKEN, USDT_NATIVE_TO
 from eth_defi.vault.exception import UnsupportedVaultProtocol
 from eth_defi.vault.base import VaultSpec
 from eth_defi.vault.deposit_redeem import (
+    DepositAcceptanceStatus,
     UnsupportedVaultSimulation,
     VaultFlowUnavailable,
     WhitelistingRequired,
+    classify_deposit_refusal,
     validate_closed_deposit_request_with_guard,
 )
 from tradingstrategy.chain import ChainId
@@ -676,7 +678,7 @@ def validate_simulated_closed_deposit(
                 return None
         if error.direction != "deposit":
             raise
-        if error.preflight_result not in {"deposit_closed", "deposit_paused"}:
+        if classify_deposit_refusal(error).status not in (DepositAcceptanceStatus.closed, DepositAcceptanceStatus.paused):
             # This helper runs before the automatic simulation funds its Safe.
             # Typed availability outcomes such as ``below_minimum`` therefore
             # belong to the normal funded lifecycle, not this closure probe.

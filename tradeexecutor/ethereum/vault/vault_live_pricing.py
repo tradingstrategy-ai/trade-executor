@@ -9,7 +9,7 @@ from eth_defi.compat import native_datetime_utc_now
 from eth_defi.erc_4626.vault import ERC4626Vault
 from eth_defi.provider.fallback import ExtraValueError
 from eth_defi.vault.deposit_admission import fetch_deposit_admission
-from eth_defi.vault.deposit_redeem import VaultFlowUnavailable
+from eth_defi.vault.deposit_redeem import DepositAcceptanceStatus, VaultFlowUnavailable
 from requests.exceptions import RequestException
 from web3 import Web3
 from web3.exceptions import Web3Exception
@@ -19,6 +19,7 @@ from tradeexecutor.ethereum.vault.vault_routing import get_vault_for_pair
 from tradeexecutor.state.identifier import TradingPairIdentifier
 from tradeexecutor.state.types import USDollarAmount
 from tradeexecutor.strategy.vault_closure import (
+    ADAPTER_PREFLIGHT_SOURCE,
     DepositAdmissionChecks,
     check_live_deposit,
     deposit_check_from_guard_admission,
@@ -397,7 +398,7 @@ class VaultPricing(PricingModel):
             message = f"Deposit admission read failed: {type(error).__name__}"
             failed = unresolved_guard_deposit_check(message, pair=pair, timestamp=ts, stage=stage)
             return DepositAdmissionChecks(
-                venue=replace(failed, evidence_source="adapter_preflight", evidence_reason="read_failed"),
+                venue=replace(failed, evidence_source=ADAPTER_PREFLIGHT_SOURCE, evidence_reason=DepositAcceptanceStatus.unknown.value),
                 guard=failed if (guard_context is not None or unresolved) else None,
                 admission=None,
                 planned_amount=planned,
