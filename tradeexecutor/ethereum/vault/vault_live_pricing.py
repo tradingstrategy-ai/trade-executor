@@ -397,6 +397,10 @@ class VaultPricing(PricingModel):
             logger.exception("Deposit admission check failed for %s", pair.get_ticker())
             message = f"Deposit admission read failed: {type(error).__name__}"
             # A failed read is not an unresolved custody route; label it as unknown.
+            # Known limitations: both results are patched from one helper, so a
+            # venue or get_vault() failure is also reported as an unknown guard;
+            # and this branch, the unresolved-custody branch and the probe path
+            # have no test on the real method. To be tackled in the future if necessary.
             failed = replace(unresolved_guard_deposit_check(message, pair=pair, timestamp=ts, stage=stage), evidence_reason=DepositAcceptanceStatus.unknown.value)
             return DepositAdmissionChecks(
                 venue=replace(failed, evidence_source=ADAPTER_PREFLIGHT_SOURCE),

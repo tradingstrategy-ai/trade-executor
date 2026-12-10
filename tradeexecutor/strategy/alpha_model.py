@@ -555,6 +555,9 @@ def uses_live_deposit_admission(position_manager: "PositionManager", pair: Tradi
     :param pair: Pair whose buy is being checked.
     :return: Whether to call ``check_vault_deposit()`` for the pair.
     """
+    # Known limitation: this wrapper exists only to tolerate test doubles; the
+    # doubles could implement the method and the wrapper be removed.
+    # To be tackled in the future if necessary.
     check = getattr(position_manager, "uses_live_deposit_admission", None)
     return check is not None and check(pair) is True
 
@@ -2553,6 +2556,9 @@ class AlphaModel:
             if signal.pair in frozen_pairs or position_manager.is_problematic_pair(signal.pair):
                 continue
             if live_evm_vault:
+                # Known limitation: this runs before the cash caps, which can
+                # shrink the buy, so a capacity refusal can reject an amount that
+                # would have fitted after capping. To be tackled in the future if necessary.
                 deposit_check = position_manager.check_vault_deposit(
                     pair,
                     # adjust_position() puts Decimal(dollar_delta) in the trade.

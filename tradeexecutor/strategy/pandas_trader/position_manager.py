@@ -518,10 +518,11 @@ class PositionManager:
         :param pair:
             Vault pair receiving the deposit.
         :param amount:
-            Planned deposit in denomination-token units. Pass the same value
-            :py:meth:`adjust_position` puts in the trade, ``Decimal(dollar_delta)``,
-            so the check and execution see one amount. Without it a one-token
-            probe is used and capacity or minimum refusals are not final.
+            Planned deposit in denomination-token units, in the form
+            :py:meth:`adjust_position` puts in the trade, ``Decimal(dollar_delta)``.
+            A later cash cap can shrink the trade below this amount. Without it
+            a one-token probe is used and capacity or minimum refusals are not
+            final.
         :param stage:
             Decision stage recorded with the result.
         :return:
@@ -552,6 +553,9 @@ class PositionManager:
         stage: DepositCheckStage,
     ) -> DepositAdmissionChecks | None:
         """Read live venue and guard admission once per pair and amount for this manager."""
+        # Known limitation: the key omits the stage, so a cached result keeps the
+        # first caller's stage, and pairs without an internal id would collide.
+        # To be tackled in the future if necessary.
         key = (pair.internal_id, amount)
         if key not in self._deposit_admission_cache:
             self._deposit_admission_cache[key] = self.pricing_model.check_deposit_admission(
@@ -612,6 +616,9 @@ class PositionManager:
             self._report_deposit_diagnostic(
                 pair,
                 "vault_guard_unknown",
+                # Known limitation: the phase-aware parking gate also reaches this
+                # message when an unreadable guard leaves parking to the window
+                # rules, where nothing is refused. To be tackled in the future if necessary.
                 "Cannot verify guard permission for vault %s (%s) on chain %s at strategy cycle %s; refusing new allocation: %s",
                 {"reason": guard.evidence_reason, "message": guard.message},
                 guard.message,

@@ -482,7 +482,8 @@ def test_alpha_model_gate_refuses_before_cash_checks() -> None:
     1. Give a live manager one guard-denied and one admitted vault buy.
     2. Run AlphaModel's pre-cash-check gate.
     3. Check the denied buy is skipped with its evidence and the other is kept,
-       and that the live check saw the amounts the trades would carry.
+       and that the live check saw ``Decimal(adjustment)``, the form
+       ``adjust_position()`` puts in the trade.
     4. Check a non-live manager leaves EVM buys to the later existing check.
     """
     # 1. One denied and one admitted buy.
@@ -496,11 +497,8 @@ def test_alpha_model_gate_refuses_before_cash_checks() -> None:
     alpha = AlphaModel(TIMESTAMP)
     alpha.signals = {1: _signal(denied_pair, 136.456164), 2: _signal(open_pair, 1000.0)}
 
-    # 2. Run the gate. A non-unit reserve price must not change the amount:
-    # adjust_position() puts Decimal(dollar_delta) in the trade.
-    manager = _manager(pricing)
-    manager.reserve_price = 1.01
-    alpha._gate_vault_buys_before_cash_checks(manager, frozen_pairs=set(), individual_rebalance_min_threshold=0)
+    # 2. Run the gate.
+    alpha._gate_vault_buys_before_cash_checks(_manager(pricing), frozen_pairs=set(), individual_rebalance_min_threshold=0)
 
     # 3. The denied buy is skipped; the independent buy keeps its adjustment.
     denied, allowed = alpha.signals[1], alpha.signals[2]

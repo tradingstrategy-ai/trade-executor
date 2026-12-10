@@ -100,7 +100,7 @@ It combines three verdicts, read once per manager per pair and amount:
    request or an unsupported deployment. The executor branches on its
    `DepositAcceptanceStatus` and never interprets adapter-specific strings.
 3. For a Lagoon Safe, the module's `validateCall()` for every call execution
-   would send, built by the same `assemble_deposit_calls()` the vault router
+   would send, using the same `create_deposit_input_approval()` rule the vault router
    signs. The module is resolved by `tradeexecutor.ethereum.lagoon.custody`,
    the same chain-to-Safe rule `GenericRouting` uses.
 
