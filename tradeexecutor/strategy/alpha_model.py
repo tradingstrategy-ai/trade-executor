@@ -544,17 +544,6 @@ class TradingPairSignal:
         return 0
 
 
-def _usd_to_reserve_amount(usd: USDollarAmount, position_manager: "PositionManager") -> Decimal:
-    """Convert a buy's USD adjustment to the reserve-token amount it deposits.
-
-    Vault buys deposit the reserve stablecoin, so the planned denomination
-    amount is the USD value at the reserve price, as trade creation sizes it.
-    Used for the planned amount in live deposit admission checks.
-    """
-    reserve_price = getattr(position_manager, "reserve_price", None) or 1.0
-    return Decimal(str(usd / reserve_price))
-
-
 @dataclass_json
 @dataclass(slots=True)
 class AlphaModel:
@@ -2546,7 +2535,8 @@ class AlphaModel:
             if live_evm_vault:
                 deposit_check = position_manager.check_vault_deposit(
                     pair,
-                    amount=_usd_to_reserve_amount(signal.position_adjust_usd, position_manager),
+                    # adjust_position() puts Decimal(dollar_delta) in the trade.
+                    amount=Decimal(signal.position_adjust_usd),
                     stage=DepositCheckStage.buy_rebalance,
                 )
             else:
@@ -2580,7 +2570,7 @@ class AlphaModel:
         if pair.is_vault() and getattr(position_manager, "live_deposit_admission", False) is True:
             return position_manager.check_vault_deposit(
                 pair,
-                amount=_usd_to_reserve_amount(signal.position_adjust_usd, position_manager),
+                amount=Decimal(signal.position_adjust_usd),
                 stage=DepositCheckStage.buy_rebalance,
             )
         return position_manager.pricing_model.check_deposit(self.timestamp, pair, stage=DepositCheckStage.buy_rebalance)

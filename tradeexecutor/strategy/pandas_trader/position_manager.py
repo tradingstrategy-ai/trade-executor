@@ -474,10 +474,10 @@ class PositionManager:
         :param pair:
             Vault pair receiving the deposit.
         :param amount:
-            Planned deposit in denomination-token units. These vaults are
-            denominated in the reserve stablecoin, so a USD adjustment converts
-            at the reserve price. Without it a one-token probe is used and
-            capacity or minimum refusals are not final.
+            Planned deposit in denomination-token units. Pass the same value
+            :py:meth:`adjust_position` puts in the trade, ``Decimal(dollar_delta)``,
+            so the check and execution see one amount. Without it a one-token
+            probe is used and capacity or minimum refusals are not final.
         :param stage:
             Decision stage recorded with the result.
         :return:

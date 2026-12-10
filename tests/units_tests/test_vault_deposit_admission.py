@@ -36,7 +36,10 @@ from tradingstrategy.universe import Universe
 from tradingstrategy.vault import VaultDepositPermission, VaultDepositStatus, VaultMetadata
 
 from tradeexecutor.ethereum.lagoon.custody import UnresolvedLagoonCustody, resolve_lagoon_custody, resolve_lagoon_guard_context
+from tradeexecutor.ethereum.ethereum_protocol_adapters import _make_guard_resolver
 from tradeexecutor.ethereum.lagoon.tx import LagoonTransactionBuilder
+from tradeexecutor.ethereum.vault import vault_live_pricing
+from tradeexecutor.ethereum.vault.vault_live_pricing import VaultPricing
 from tradeexecutor.state.identifier import AssetIdentifier, TradingPairIdentifier, TradingPairKind
 from tradeexecutor.state.other_data import OtherData
 from tradeexecutor.state.state import State
@@ -230,6 +233,39 @@ def test_custody_resolution_matches_execution_routing() -> None:
     assert (context.guard, context.owner, context.sender, context.chain_id) == ("ethereum-module", SAFE, "0x0000000000000000000000000000000000000abc", 1)
 
 
+def test_guarded_route_uses_the_satellite_safe_from_the_effective_mapping(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The venue preflight and the guard must see the Safe execution signs for.
+
+    1. Build the vault adapter's guard resolver from a configurator mapping
+       that the execution model does not hold, with a distinct satellite Safe.
+    2. Run the live admission check with an owner resolver that would return
+       the primary Safe.
+    3. Check eth-defi was asked about the satellite Safe and its module.
+    """
+    # 1. The satellite exists only in the configurator's effective mapping.
+    satellite_safe = "0x0000000000000000000000000000000000005a7e"
+    primary = SimpleNamespace(safe_address=SAFE, trading_strategy_module_address="0x1", trading_strategy_module="primary-module")
+    satellite = SimpleNamespace(safe_address=satellite_safe, trading_strategy_module_address=GUARD, trading_strategy_module="ethereum-module")
+    execution_model = SimpleNamespace(tx_builder=_lagoon_builder(ChainId.arbitrum.value, primary), satellite_vaults={})
+    guard_resolver = _make_guard_resolver(execution_model, {ChainId.ethereum.value: satellite})
+
+    # 2. Capture what eth-defi is asked; no RPC is made.
+    asked = {}
+
+    def fetch_deposit_admission(vault, owner, amount, guard=None, sender=None):
+        asked.update(owner=owner, guard=guard, sender=sender, amount=amount)
+        return DepositAdmission(venue=_preflight(), guard=_guard(GuardAdmissionOutcome.allowed))
+
+    monkeypatch.setattr(vault_live_pricing, "fetch_deposit_admission", fetch_deposit_admission)
+    pricing = VaultPricing(web3=None, owner_address_resolver=lambda pair: SAFE, guard_resolver=guard_resolver)
+    monkeypatch.setattr(pricing, "get_vault", lambda pair: SimpleNamespace(denomination_token=SimpleNamespace(decimals=6)))
+    checks = pricing.check_deposit_admission(TIMESTAMP, _vault_pair(1, PPLUS), amount=Decimal(100))
+
+    # 3. Both checks used the satellite Safe and its module.
+    assert asked == {"owner": satellite_safe, "guard": "ethereum-module", "sender": "0x0000000000000000000000000000000000000abc", "amount": Decimal(100)}
+    assert checks.guard.can_deposit and checks.venue.can_deposit
+
+
 # PositionManager decisions
 
 
@@ -409,7 +445,7 @@ def test_alpha_model_gate_refuses_before_cash_checks() -> None:
     1. Give a live manager one guard-denied and one admitted vault buy.
     2. Run AlphaModel's pre-cash-check gate.
     3. Check the denied buy is skipped with its evidence and the other is kept,
-       and that the planned amounts reached the live check.
+       and that the live check saw the amounts the trades would carry.
     4. Check a non-live manager leaves EVM buys to the later existing check.
     """
     # 1. One denied and one admitted buy.
@@ -423,8 +459,11 @@ def test_alpha_model_gate_refuses_before_cash_checks() -> None:
     alpha = AlphaModel(TIMESTAMP)
     alpha.signals = {1: _signal(denied_pair, 136.456164), 2: _signal(open_pair, 1000.0)}
 
-    # 2. Run the gate.
-    alpha._gate_hypercore_buys_before_cash_checks(_manager(pricing), frozen_pairs=set(), individual_rebalance_min_threshold=0)
+    # 2. Run the gate. A non-unit reserve price must not change the amount:
+    # adjust_position() puts Decimal(dollar_delta) in the trade.
+    manager = _manager(pricing)
+    manager.reserve_price = 1.01
+    alpha._gate_hypercore_buys_before_cash_checks(manager, frozen_pairs=set(), individual_rebalance_min_threshold=0)
 
     # 3. The denied buy is skipped; the independent buy keeps its adjustment.
     denied, allowed = alpha.signals[1], alpha.signals[2]
@@ -434,7 +473,7 @@ def test_alpha_model_gate_refuses_before_cash_checks() -> None:
     assert denied.other_data["deposit_check"]["evidence_source"] == "lagoon_guard"
     assert allowed.position_adjust_usd == pytest.approx(1000.0)
     assert allowed.get_deposit_check_result(DepositCheckStage.buy_rebalance).can_deposit
-    assert pricing.admission_calls == [(1, Decimal("136.456164")), (2, Decimal("1000.0"))]
+    assert pricing.admission_calls == [(1, Decimal(136.456164)), (2, Decimal(1000.0))]
 
     # 4. A non-live manager does not run the live check.
     non_live_pricing = _AdmissionPricing(admission=admission)

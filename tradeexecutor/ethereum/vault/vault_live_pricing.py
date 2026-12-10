@@ -366,13 +366,8 @@ class VaultPricing(PricingModel):
         :param stage: Decision stage recorded with the results.
         :return: Venue and guard results, or ``None`` when no custody owner is
             configured; :py:func:`check_live_deposit` already reports that case.
+            A guarded route uses the Safe resolved with its module as the owner.
         """
-        owner = self.get_owner_address(pair)
-        if owner is None:
-            return None
-        planned = amount is not None
-        probe_amount = amount if planned else Decimal(1)
-
         guard_context = None
         unresolved = None
         if self.guard_resolver is not None:
@@ -380,6 +375,13 @@ class VaultPricing(PricingModel):
                 guard_context = self.guard_resolver(pair)
             except UnresolvedLagoonCustody as error:
                 unresolved = str(error)
+        # A guarded route's Safe comes from the same custody rule as its module,
+        # so the venue preflight and the guard see the account execution uses.
+        owner = guard_context.owner if guard_context is not None else self.get_owner_address(pair)
+        if owner is None:
+            return None
+        planned = amount is not None
+        probe_amount = amount if planned else Decimal(1)
 
         try:
             vault = self.get_vault(pair)

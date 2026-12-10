@@ -25,7 +25,7 @@ from tradeexecutor.state.other_data import OtherData
 from tradeexecutor.state.portfolio import Portfolio
 from tradeexecutor.state.position import TradingPosition
 from tradeexecutor.state.types import USDollarAmount
-from tradeexecutor.strategy.alpha_model import AlphaModel, TradingPairSignal, TradingPairSignalFlags, _usd_to_reserve_amount
+from tradeexecutor.strategy.alpha_model import AlphaModel, TradingPairSignal, TradingPairSignalFlags
 from tradeexecutor.strategy.vault_gas import VaultGasBudget, VaultGasQuoteSnapshot
 from tradeexecutor.strategy.pandas_trader.position_manager import PositionManager
 from tradeexecutor.strategy.redemption import DepositBlockReason, DepositCheckStage, VaultTradeMinimumReason
@@ -454,7 +454,7 @@ class PhaseAwareAlphaModel(AlphaModel):
             return False
         check = position_manager.check_vault_deposit(
             pair,
-            amount=_usd_to_reserve_amount(signal.position_adjust_usd, position_manager),
+            amount=Decimal(signal.position_adjust_usd),
             stage=DepositCheckStage.buy_rebalance,
         )
         signal.set_deposit_check_result(check)
