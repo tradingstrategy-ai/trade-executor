@@ -544,6 +544,17 @@ class TradingPairSignal:
         return 0
 
 
+def _usd_to_reserve_amount(usd: USDollarAmount, position_manager: "PositionManager") -> Decimal:
+    """Convert a buy's USD adjustment to the reserve-token amount it deposits.
+
+    Vault buys deposit the reserve stablecoin, so the planned denomination
+    amount is the USD value at the reserve price, as trade creation sizes it.
+    Used for the planned amount in live deposit admission checks.
+    """
+    reserve_price = getattr(position_manager, "reserve_price", None) or 1.0
+    return Decimal(str(usd / reserve_price))
+
+
 @dataclass_json
 @dataclass(slots=True)
 class AlphaModel:
@@ -1303,9 +1314,7 @@ class AlphaModel:
         # A second API read here could exclude a still-planned buy from its budget.
         deposit_check = signal.get_deposit_check_result(DepositCheckStage.buy_rebalance)
         if deposit_check is None and cache_deposit_check:
-            deposit_check = position_manager.pricing_model.check_deposit(
-                self.timestamp, signal.pair, stage=DepositCheckStage.buy_rebalance,
-            )
+            deposit_check = self._check_buy_deposit(signal, position_manager)
             signal.set_deposit_check_result(deposit_check)
         if deposit_check is not None:
             if not can_interact_with_vault(signal.pair, deposit_check=deposit_check):
@@ -2452,11 +2461,7 @@ class AlphaModel:
         if signal.position_adjust_usd > 0 and not signal.pair.is_hyperliquid_vault():
             deposit_check = signal.get_deposit_check_result(DepositCheckStage.buy_rebalance)
             if deposit_check is None:
-                deposit_check = position_manager.pricing_model.check_deposit(
-                    self.timestamp,
-                    signal.pair,
-                    stage=DepositCheckStage.buy_rebalance,
-                )
+                deposit_check = self._check_buy_deposit(signal, position_manager)
             if not can_interact_with_vault(signal.pair, deposit_check=deposit_check):
                 return self._on_deposit_window_closed(signal, position_manager, deposit_check)
 
@@ -2502,7 +2507,7 @@ class AlphaModel:
         frozen_pairs: set[TradingPairIdentifier],
         individual_rebalance_min_threshold: USDollarAmount,
     ) -> None:
-        """Exclude blocked HyperCore buys from rebalance and cash calculations.
+        """Exclude blocked vault buys from rebalance and cash calculations.
 
         ``generate_rebalance_trades_and_triggers()`` calls this after preparing
         position adjustments. It checks buys large enough to trade, saves the
@@ -2511,6 +2516,14 @@ class AlphaModel:
         the cash allocated to other buys. Cash sizing reuses this result;
         the per-signal pass checks only the remaining vault protocols.
 
+        HyperCore buys always use the pricing model's check. In live trading,
+        when the position manager reads live admission, other vault buys use
+        :py:meth:`~tradeexecutor.strategy.pandas_trader.position_manager.PositionManager.check_vault_deposit`
+        with the requested amount, so a paused or closed vault, an allow-list
+        that excludes the Safe, or a guard that never registered the vault is
+        refused here rather than after funding. Lighter pools keep their
+        existing later check.
+
         :param position_manager:
             Supplies the live or historical pricing model for the decision.
         :param frozen_pairs:
@@ -2518,22 +2531,59 @@ class AlphaModel:
         :param individual_rebalance_min_threshold:
             Buys smaller than this cannot become trades and need no API read.
         """
+        live_admission = getattr(position_manager, "live_deposit_admission", False) is True
         for signal in self.iterate_signals():
-            if signal.position_adjust_usd <= 0 or not signal.pair.is_hyperliquid_vault():
+            if signal.position_adjust_usd <= 0:
+                continue
+            pair = signal.pair
+            live_evm_vault = live_admission and pair.is_vault() and not pair.is_hyperliquid_vault() and not pair.is_lighter_pool()
+            if not (pair.is_hyperliquid_vault() or live_evm_vault):
                 continue
             if individual_rebalance_min_threshold and signal.position_adjust_usd < individual_rebalance_min_threshold:
                 continue
             if signal.pair in frozen_pairs or position_manager.is_problematic_pair(signal.pair):
                 continue
-            deposit_check = position_manager.pricing_model.check_deposit(
-                self.timestamp,
-                signal.pair,
-                stage=DepositCheckStage.buy_rebalance,
-            )
+            if live_evm_vault:
+                deposit_check = position_manager.check_vault_deposit(
+                    pair,
+                    amount=_usd_to_reserve_amount(signal.position_adjust_usd, position_manager),
+                    stage=DepositCheckStage.buy_rebalance,
+                )
+            else:
+                deposit_check = position_manager.pricing_model.check_deposit(
+                    self.timestamp,
+                    signal.pair,
+                    stage=DepositCheckStage.buy_rebalance,
+                )
             signal.set_deposit_check_result(deposit_check)
             if not can_interact_with_vault(signal.pair, deposit_check=deposit_check) and self._on_deposit_window_closed(signal, position_manager, deposit_check):
                 signal.position_adjust_usd = 0.0
                 signal.position_adjust_quantity = 0.0
+
+    def _check_buy_deposit(
+        self,
+        signal: TradingPairSignal,
+        position_manager: PositionManager,
+    ) -> DepositCheckResult:
+        """Check a buy's deposit admission when no earlier stage captured it.
+
+        Vault pairs go through
+        :py:meth:`~tradeexecutor.strategy.pandas_trader.position_manager.PositionManager.check_vault_deposit`,
+        which returns the pricing model's check unchanged outside live
+        trading. Spot pairs keep the pricing model's check.
+
+        :param signal: Buy signal with a positive adjustment.
+        :param position_manager: Current decision context.
+        :return: Deposit check for the buy-rebalance stage.
+        """
+        pair = signal.pair
+        if pair.is_vault() and getattr(position_manager, "live_deposit_admission", False) is True:
+            return position_manager.check_vault_deposit(
+                pair,
+                amount=_usd_to_reserve_amount(signal.position_adjust_usd, position_manager),
+                stage=DepositCheckStage.buy_rebalance,
+            )
+        return position_manager.pricing_model.check_deposit(self.timestamp, pair, stage=DepositCheckStage.buy_rebalance)
 
     def _on_deposit_window_closed(
         self,

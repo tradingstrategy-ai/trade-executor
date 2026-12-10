@@ -36,6 +36,10 @@ from typing import Literal
 import pandas as pd
 from eth_defi.erc_4626.core import ERC4626Feature
 from eth_defi.hyperliquid.vault import classify_hyperliquid_vault_deposit
+from eth_defi.vault.deposit_admission import (
+    DepositAdmission, DepositRefusalKind, GuardAdmissionOutcome, GuardDepositAdmission, GuardEvidenceScope,
+    VenueDepositPreflight,
+)
 from eth_defi.vault.deposit_redeem import VaultFlowUnavailable
 from tradingstrategy.alternative_data.vault import HYPERCORE_DEPOSIT_STATE_CUTOFF
 
@@ -569,3 +573,230 @@ def check_live_deposit(
         result.reason_code = DepositBlockReason.vault_max_deposit_zero
         result.message = "Vault reports zero maxDeposit capacity for this owner"
     return result
+
+
+@dataclass(frozen=True, slots=True)
+class DepositAdmissionChecks:
+    """Live venue and guard verdicts for one candidate deposit.
+
+    Returned by
+    :py:meth:`tradeexecutor.ethereum.vault.vault_live_pricing.VaultPricing.check_deposit_admission`
+    and combined by
+    :py:meth:`tradeexecutor.strategy.pandas_trader.position_manager.PositionManager.check_vault_deposit`.
+    """
+
+    #: The vault's own deposit preflight, mapped to the framework result.
+    venue: DepositCheckResult
+
+    #: The guard's verdict; ``None`` when custody has no guard, e.g. a hot wallet.
+    guard: DepositCheckResult | None
+
+    #: Raw eth-defi evidence for diagnostics; ``None`` when the read itself failed.
+    admission: DepositAdmission | None
+
+    #: Whether the checks used the strategy's planned amount rather than a probe.
+    planned_amount: bool
+
+
+#: ``evidence_source`` for a refusal or pass from the vault's own deposit preflight.
+ADAPTER_PREFLIGHT_SOURCE = "adapter_preflight"
+
+#: ``evidence_source`` for the Lagoon Safe's ``TradingStrategyModuleV0`` verdict.
+LAGOON_GUARD_SOURCE = "lagoon_guard"
+
+#: ``evidence_source`` for a HyperCore vault missing from the Lagoon deployment record.
+LAGOON_GUARD_RECORD_SOURCE = "lagoon_guard_record"
+
+#: Venue refusals that refuse the deposit whatever its amount.
+_ACCOUNT_RESTRICTED_REFUSALS = {
+    DepositRefusalKind.whitelisting_required,
+    DepositRefusalKind.admission_rejected,
+    DepositRefusalKind.request_pending,
+}
+
+
+def deposit_check_from_venue_preflight(
+    preflight: VenueDepositPreflight,
+    *,
+    pair: TradingPairIdentifier,
+    timestamp: datetime.datetime | None,
+    stage: DepositCheckStage,
+    planned_amount: bool,
+    denomination_decimals: int,
+) -> DepositCheckResult:
+    """Turn the vault's own deposit preflight into the framework's deposit check.
+
+    The preflight is the same ``create_deposit_request()`` execution runs, so a
+    refusal here is one execution would raise. Reason codes reuse existing
+    :py:class:`DepositBlockReason` values; the adapter's own code is kept in
+    ``evidence_reason`` so a pause stays distinguishable from a closure.
+
+    Without a planned amount the caller probed with a placeholder. An
+    amount-dependent refusal or an untyped adapter refusal from a probe is
+    recorded as unknown evidence and does not refuse, because the adapter may
+    have previewed an amount the strategy will never send. Zero capacity
+    refuses in both cases. A planned amount above a positive capacity refuses
+    and reports the capacity in ``max_deposit``: nothing downstream resizes
+    the buy, so execution would raise the same refusal.
+
+    ``below_minimum`` never refuses here:
+    :py:meth:`tradeexecutor.ethereum.vault.vault_live_pricing.VaultPricing.check_vault_trade_minimum`
+    owns minimums after sizing.
+
+    Called by
+    :py:meth:`tradeexecutor.ethereum.vault.vault_live_pricing.VaultPricing.check_deposit_admission`.
+
+    :param preflight: eth-defi preflight outcome.
+    :param pair: Vault pair checked.
+    :param timestamp: Logical decision timestamp.
+    :param stage: Decision stage recorded with the result.
+    :param planned_amount: Whether the preflight used the strategy's planned amount.
+    :param denomination_decimals: Denomination-token decimals, used to report
+        capacity in USD for these stablecoin-denominated vaults.
+    :return: Deposit check with ``evidence_source`` set to ``adapter_preflight``
+        or ``unsupported_protocol``.
+    """
+    result = DepositCheckResult(
+        timestamp=timestamp,
+        stage=stage,
+        pair_ticker=pair.get_ticker(),
+        vault_address=pair.pool_address,
+        evidence_source=ADAPTER_PREFLIGHT_SOURCE,
+        evidence_reason=preflight.preflight_result,
+        message=preflight.message,
+    )
+    kind = preflight.refusal
+    if kind is None:
+        result.evidence_status = VaultClosureOutcome.open
+        return result
+    if kind is DepositRefusalKind.unknown:
+        result.can_deposit = False
+        result.reason_code = DepositBlockReason.unknown
+        result.evidence_status = VaultClosureOutcome.unknown
+        result.evidence_reason = preflight.preflight_result or "read_failed"
+        return result
+    available = preflight.available_raw_amount
+    if kind is DepositRefusalKind.capacity_limited and available is not None and available <= 0:
+        result.can_deposit = False
+        result.reason_code = DepositBlockReason.vault_max_deposit_zero
+        result.evidence_status = VaultClosureOutcome.account_restricted
+        result.max_deposit = 0.0
+        return result
+    if kind is DepositRefusalKind.capacity_limited and available is not None:
+        result.max_deposit = float(Decimal(available) / Decimal(10**denomination_decimals))
+    if not planned_amount and (preflight.amount_dependent or kind is DepositRefusalKind.unavailable):
+        # A placeholder amount cannot settle an amount-dependent refusal.
+        result.evidence_status = VaultClosureOutcome.unknown
+        return result
+    if kind in _ACCOUNT_RESTRICTED_REFUSALS:
+        result.can_deposit = False
+        result.reason_code = DepositBlockReason.deposit_request_unavailable
+        result.evidence_status = VaultClosureOutcome.account_restricted
+    elif kind in (DepositRefusalKind.paused, DepositRefusalKind.closed):
+        result.can_deposit = False
+        result.reason_code = DepositBlockReason.vault_deposits_closed
+        result.evidence_status = VaultClosureOutcome.closed
+    elif kind is DepositRefusalKind.capacity_limited:
+        # The planned amount exceeds the remaining capacity. AlphaModel does not
+        # resize a buy to ``max_deposit``, so passing it would only move the
+        # refusal to execution. Report the capacity for the next cycle's sizing.
+        result.can_deposit = False
+        result.reason_code = DepositBlockReason.deposit_request_unavailable
+        result.evidence_status = VaultClosureOutcome.account_restricted
+    elif kind is DepositRefusalKind.below_minimum:
+        result.evidence_status = VaultClosureOutcome.unknown
+    elif kind is DepositRefusalKind.unsupported:
+        result.can_deposit = False
+        result.reason_code = DepositBlockReason.deposit_request_unavailable
+        result.evidence_status = VaultClosureOutcome.policy_blocked
+        result.evidence_source = "unsupported_protocol"
+    else:
+        result.can_deposit = False
+        result.reason_code = DepositBlockReason.unknown
+        result.evidence_status = VaultClosureOutcome.unknown
+    return result
+
+
+def deposit_check_from_guard_admission(
+    guard: GuardDepositAdmission,
+    *,
+    pair: TradingPairIdentifier,
+    timestamp: datetime.datetime | None,
+    stage: DepositCheckStage,
+) -> DepositCheckResult:
+    """Turn the guard's ``validateCall()`` verdict into the framework's deposit check.
+
+    A denial is an account restriction: the vault may accept deposits, but this
+    Safe's module will not send them. Partial evidence, where only the
+    approval could be validated, passes with unknown status rather than
+    claiming an open route. An unreadable guard refuses.
+
+    Called by
+    :py:meth:`tradeexecutor.ethereum.vault.vault_live_pricing.VaultPricing.check_deposit_admission`.
+
+    :param guard: eth-defi guard verdict.
+    :param pair: Vault pair checked.
+    :param timestamp: Logical decision timestamp.
+    :param stage: Decision stage recorded with the result.
+    :return: Deposit check with ``evidence_source`` set to ``lagoon_guard``.
+    """
+    result = DepositCheckResult(
+        timestamp=timestamp,
+        stage=stage,
+        pair_ticker=pair.get_ticker(),
+        vault_address=pair.pool_address,
+        evidence_source=LAGOON_GUARD_SOURCE,
+        evidence_reason=guard.reason,
+    )
+    if guard.outcome is GuardAdmissionOutcome.denied:
+        call = guard.denied_call
+        result.can_deposit = False
+        result.reason_code = DepositBlockReason.deposit_request_unavailable
+        result.evidence_status = VaultClosureOutcome.account_restricted
+        result.message = (
+            f"Guard {guard.guard_address} refused {guard.reason!r} for call to {call.target} "
+            f"selector 0x{bytes(call.selector).hex()}; whitelist the vault on the guard or remove it from selection"
+        )
+    elif guard.outcome is GuardAdmissionOutcome.unknown:
+        result.can_deposit = False
+        result.reason_code = DepositBlockReason.unknown
+        result.evidence_status = VaultClosureOutcome.unknown
+        result.message = f"Guard {guard.guard_address} verdict unknown: {guard.reason}"
+    elif guard.scope is GuardEvidenceScope.partial:
+        result.evidence_status = VaultClosureOutcome.unknown
+        result.message = f"Guard {guard.guard_address} accepts the approval; the deposit request was not built"
+    else:
+        result.evidence_status = VaultClosureOutcome.open
+    return result
+
+
+def unresolved_guard_deposit_check(
+    message: str,
+    *,
+    pair: TradingPairIdentifier,
+    timestamp: datetime.datetime | None,
+    stage: DepositCheckStage,
+) -> DepositCheckResult:
+    """Refuse a deposit whose Lagoon custody or guard could not be determined.
+
+    A Lagoon route without a resolvable guard is a configuration fault, not an
+    unguarded account, so it must not pass as one.
+
+    :param message: Why custody or the guard could not be resolved or read.
+    :param pair: Vault pair checked.
+    :param timestamp: Logical decision timestamp.
+    :param stage: Decision stage recorded with the result.
+    :return: Refusal with unknown evidence from ``lagoon_guard``.
+    """
+    return DepositCheckResult(
+        timestamp=timestamp,
+        stage=stage,
+        can_deposit=False,
+        reason_code=DepositBlockReason.unknown,
+        message=message,
+        pair_ticker=pair.get_ticker(),
+        vault_address=pair.pool_address,
+        evidence_status=VaultClosureOutcome.unknown,
+        evidence_source=LAGOON_GUARD_SOURCE,
+        evidence_reason="unresolved_custody",
+    )

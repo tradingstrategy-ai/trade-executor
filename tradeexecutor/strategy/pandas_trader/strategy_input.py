@@ -993,8 +993,9 @@ class StrategyInput:
         """Create the decision's position manager, optionally with Lagoon guard checks.
 
         HyperCore strategies pass their Lagoon deployment record so candidate
-        rejections can be logged and attached to this cycle's recorder. Other
-        strategies keep the ordinary unrestricted position manager.
+        rejections can be logged and attached to this cycle's recorder. In live
+        trading the manager also reads live venue and guard deposit admission
+        in :py:meth:`PositionManager.check_vault_deposit`.
 
         :param vault_record_file: Lagoon deployment JSON for HyperCore vaults.
         :param expected_vault_guard_module_address: Deployed guard module address.
@@ -1011,6 +1012,7 @@ class StrategyInput:
             vault_record_file=vault_record_file,
             expected_vault_guard_module_address=expected_vault_guard_module_address,
             recorder=self.recorder,
+            live_deposit_admission=self.execution_context.mode.is_live_trading(),
         )
 
     def get_default_pair(self) -> TradingPairIdentifier:

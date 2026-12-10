@@ -21,7 +21,7 @@ from tradeexecutor.strategy.redemption import (
     RedemptionCheckStage,
     VaultTradeMinimumCheckResult,
 )
-from tradeexecutor.strategy.vault_closure import get_vault_closure
+from tradeexecutor.strategy.vault_closure import DepositAdmissionChecks, get_vault_closure
 from tradeexecutor.strategy.trade_pricing import TradePricing
 
 
@@ -208,6 +208,21 @@ class GenericPricing(PricingModel):
         :return: Adapter policy result, or unknown for unsupported routes.
         """
         return self.route(pair).check_permissionless_deposit(ts, pair, stage=stage)
+
+    def check_deposit_admission(
+        self,
+        ts: datetime.datetime | None,
+        pair: TradingPairIdentifier,
+        *,
+        amount: Decimal | None = None,
+        stage: DepositCheckStage = DepositCheckStage.unknown,
+    ) -> DepositAdmissionChecks | None:
+        """Route the live venue and guard deposit check to the pair's pricing model.
+
+        :return: The route's result, or ``None`` when it has no live admission adapter.
+        """
+        route = self.route(pair)
+        return route.check_deposit_admission(ts, pair, amount=amount, stage=stage)
 
     def check_deposit(
         self,
