@@ -34,14 +34,16 @@ from tradingstrategy.exchange import ExchangeUniverse
 from tradingstrategy.timebucket import TimeBucket
 from tradingstrategy.universe import Universe
 from tradingstrategy.vault import VaultDepositPermission, VaultDepositStatus, VaultMetadata
+from web3 import Web3
 
 from tradeexecutor.ethereum.lagoon.custody import UnresolvedLagoonCustody, resolve_lagoon_custody, resolve_lagoon_guard_context
-from tradeexecutor.ethereum.ethereum_protocol_adapters import _make_guard_resolver
+from tradeexecutor.ethereum.ethereum_protocol_adapters import create_vault_adapter
 from tradeexecutor.ethereum.lagoon.tx import LagoonTransactionBuilder
 from tradeexecutor.ethereum.vault import vault_live_pricing
-from tradeexecutor.ethereum.vault.vault_live_pricing import VaultPricing
 from tradeexecutor.state.identifier import AssetIdentifier, TradingPairIdentifier, TradingPairKind
 from tradeexecutor.state.other_data import OtherData
+from tradeexecutor.strategy.generic.pair_configurator import ProtocolRoutingId
+from tradeexecutor.testing.vault_protocol_universe import create_vault_protocol_universe
 from tradeexecutor.state.state import State
 from tradeexecutor.strategy.alpha_model import AlphaModel, TradingPairSignal, TradingPairSignalFlags
 from tradeexecutor.strategy.pandas_trader.position_manager import PositionManager
@@ -234,22 +236,36 @@ def test_custody_resolution_matches_execution_routing() -> None:
 
 
 def test_guarded_route_uses_the_satellite_safe_from_the_effective_mapping(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The venue preflight and the guard must see the Safe execution signs for.
+    """The existing check, the venue preflight and the guard must see the Safe execution signs for.
 
-    1. Build the vault adapter's guard resolver from a configurator mapping
-       that the execution model does not hold, with a distinct satellite Safe.
-    2. Run the live admission check with an owner resolver that would return
-       the primary Safe.
-    3. Check eth-defi was asked about the satellite Safe and its module.
+    1. Build the vault adapter from a configurator mapping that the execution
+       model does not hold, with a distinct satellite Safe.
+    2. Check the pricing model's owner, used by the existing ``check_deposit()``,
+       is the satellite Safe.
+    3. Run the live admission check and check eth-defi was asked about the
+       satellite Safe and its module.
     """
     # 1. The satellite exists only in the configurator's effective mapping.
     satellite_safe = "0x0000000000000000000000000000000000005a7e"
     primary = SimpleNamespace(safe_address=SAFE, trading_strategy_module_address="0x1", trading_strategy_module="primary-module")
     satellite = SimpleNamespace(safe_address=satellite_safe, trading_strategy_module_address=GUARD, trading_strategy_module="ethereum-module")
-    execution_model = SimpleNamespace(tx_builder=_lagoon_builder(ChainId.arbitrum.value, primary), satellite_vaults={})
-    guard_resolver = _make_guard_resolver(execution_model, {ChainId.ethereum.value: satellite})
+    builder = _lagoon_builder(ChainId.arbitrum.value, primary)
+    builder.get_token_delivery_address = lambda: SAFE
+    execution_model = SimpleNamespace(tx_builder=builder, satellite_vaults={})
+    config = create_vault_adapter(
+        Web3(),
+        create_vault_protocol_universe(),
+        ProtocolRoutingId(router_name="vault", exchange_slug=None),
+        execution_model=execution_model,
+        satellite_vaults={ChainId.ethereum.value: satellite},
+    )
+    pricing = config.pricing_model
+    pair = _vault_pair(1, PPLUS)
 
-    # 2. Capture what eth-defi is asked; no RPC is made.
+    # 2. The existing deposit check's owner follows the same mapping.
+    assert pricing.get_owner_address(pair) == satellite_safe
+
+    # 3. Capture what eth-defi is asked; no RPC is made.
     asked = {}
 
     def fetch_deposit_admission(vault, owner, amount, guard=None, sender=None):
@@ -257,11 +273,8 @@ def test_guarded_route_uses_the_satellite_safe_from_the_effective_mapping(monkey
         return DepositAdmission(venue=_preflight(), guard=_guard(GuardAdmissionOutcome.allowed))
 
     monkeypatch.setattr(vault_live_pricing, "fetch_deposit_admission", fetch_deposit_admission)
-    pricing = VaultPricing(web3=None, owner_address_resolver=lambda pair: SAFE, guard_resolver=guard_resolver)
     monkeypatch.setattr(pricing, "get_vault", lambda pair: SimpleNamespace(denomination_token=SimpleNamespace(decimals=6)))
-    checks = pricing.check_deposit_admission(TIMESTAMP, _vault_pair(1, PPLUS), amount=Decimal(100))
-
-    # 3. Both checks used the satellite Safe and its module.
+    checks = pricing.check_deposit_admission(TIMESTAMP, pair, amount=Decimal(100))
     assert asked == {"owner": satellite_safe, "guard": "ethereum-module", "sender": "0x0000000000000000000000000000000000000abc", "amount": Decimal(100)}
     assert checks.guard.can_deposit and checks.venue.can_deposit
 

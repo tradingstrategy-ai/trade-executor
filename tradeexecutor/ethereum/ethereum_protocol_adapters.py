@@ -112,16 +112,29 @@ def _make_cctp_custody_resolver(
     return resolver
 
 
-def _make_token_delivery_address_resolver(execution_model) -> Callable[[TradingPairIdentifier], str] | None:
+def _make_token_delivery_address_resolver(
+    execution_model,
+    satellite_vaults: dict | None = None,
+) -> Callable[[TradingPairIdentifier], str] | None:
     """Resolve the correct token delivery address for a pair.
 
     For multichain execution, satellite vaults can use chain-specific Safe
     addresses instead of the primary execution vault.
+
+    :param execution_model:
+        Live execution model, or ``None`` in tests and backtests.
+    :param satellite_vaults:
+        Effective chain id to satellite Safe mapping held by the pair
+        configurator. :py:func:`create_vault_adapter` passes it so the owner
+        matches the Safe the router signs through and the guard checked by
+        :py:func:`_make_guard_resolver`. Falls back to the execution model's.
+    :return:
+        Resolver, or ``None`` without an execution model.
     """
     if execution_model is None:
         return None
 
-    satellite_vaults = getattr(execution_model, "satellite_vaults", {}) or {}
+    satellite_vaults = satellite_vaults or getattr(execution_model, "satellite_vaults", {}) or {}
 
     def resolver(pair: TradingPairIdentifier) -> str:
         satellite_vault = satellite_vaults.get(pair.chain_id)
@@ -481,7 +494,7 @@ def create_vault_adapter(
     reserve = strategy_universe.get_reserve_asset()
     assert reserve.token_symbol in ("USDC", "USDT",)
 
-    owner_address_resolver = _make_token_delivery_address_resolver(execution_model)
+    owner_address_resolver = _make_token_delivery_address_resolver(execution_model, satellite_vaults)
 
     routing_model = VaultRouting(
         reserve.address,
