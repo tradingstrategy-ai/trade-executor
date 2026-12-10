@@ -80,6 +80,118 @@ from the API. It neither removes the vault's data nor blocks supported redemptio
 
 A captured `deposit_check` accepts policy controls only, not a replacement timestamp, position or historical interpretation. Directly passing a `VaultClosure` to either boolean helper accepts no query kwargs. Historical `apply_hypercore_cutoff=False` exists for legacy field-classification wrappers; normal strategy decisions retain the cutoff.
 
+## Live deposit admission: venue preflight and custody guard
+
+`PositionManager.check_vault_deposit(pair, amount=…)` decides whether a live
+strategy may add new capital to a vault now. It exists because execution
+enforced checks the decision never ran. On 10 December 2026 ECO selected
+Bitwise Premium+ after a metadata refresh, but its Ethereum
+`TradingStrategyModuleV0` had never registered the vault; the approval and
+deposit reverted onchain and the rebalance halted
+([issue #1758](https://github.com/tradingstrategy-ai/trade-executor/issues/1758)).
+
+It combines three verdicts, read once per manager per pair and amount:
+
+1. The pricing model's existing `check_deposit()`.
+2. The vault's own deposit preflight: the same `create_deposit_request()`
+   execution runs, through `eth_defi.vault.deposit_admission`. This reports a
+   pause, a closure, a depositor allow-list that excludes the Safe, capacity, a
+   pending request and an unsupported deployment.
+3. For a Lagoon Safe, the module's `validateCall()` for every call execution
+   would send, built by the same `assemble_deposit_calls()` the vault router
+   signs. The module is resolved by `tradeexecutor.ethereum.lagoon.custody`,
+   the same chain-to-Safe rule `GenericRouting` uses.
+
+Precedence: a guard refusal, an unreadable guard, the existing refusal, then
+the venue refusal. A window-closed or window-gated vault still has its guard
+checked, so cash is never parked for a vault the Safe cannot enter. Live
+`VaultPricing` does not currently report `deposit_window_closed`; this keeps
+the override correct if a live adapter starts to.
+
+The check is live only. `StrategyInput.get_position_manager()` sets
+`live_deposit_admission` from the execution mode; backtests, tests and
+directly constructed managers return `check_deposit()` unchanged, so historical
+admission is not affected. HyperCore vaults keep their pricing check and the
+optional Lagoon deployment record; Lighter pools keep their own route checks.
+
+Callers: AlphaModel's pre-cash-check gate (every live EVM vault buy, with the
+requested amount), `PhaseAwareAlphaModel.apply_phase_aware_intent()` for
+window-gated buys, and strategy entry-eligibility callbacks.
+
+Venue preflight mapping (`evidence_source="adapter_preflight"`; the adapter's
+`preflight_result` is kept in `evidence_reason`, so a pause and a closure stay
+distinguishable):
+
+| Venue refusal | `can_deposit` | `reason_code` | `evidence_status` |
+| --- | --- | --- | --- |
+| Request built | `True` | — | `open` |
+| Allow-list excludes the Safe, admission rejected, pending request | `False` | `deposit_request_unavailable` | `account_restricted` |
+| Paused or closed | `False` | `vault_deposits_closed` | `closed` |
+| Zero capacity | `False` | `vault_max_deposit_zero` | `account_restricted` |
+| Planned amount above a positive capacity | `False`, capacity in `max_deposit` | `deposit_request_unavailable` | `account_restricted` |
+| Below minimum | `True` | — | `unknown`; minimums stay with `check_vault_trade_minimum()` |
+| Unsupported deployment | `False` | `deposit_request_unavailable` | `policy_blocked` (`unsupported_protocol`) |
+| Untyped refusal with the planned amount, or unreadable state | `False` | `unknown` | `unknown` |
+
+Without a planned amount the check probes with one token. An amount-dependent
+or untyped refusal from a probe is recorded as `unknown` and does not refuse.
+A planned amount above a positive capacity refuses because AlphaModel does not
+resize a buy to `max_deposit`; execution would raise the same refusal.
+
+Guard mapping (`evidence_source="lagoon_guard"`, revert reason in
+`evidence_reason`):
+
+| Guard verdict | `can_deposit` | `reason_code` | `evidence_status` |
+| --- | --- | --- | --- |
+| Denied, e.g. `Approve address not allowed` | `False` | `deposit_request_unavailable` | `account_restricted` |
+| Every planned call accepted | `True` | — | `open` |
+| Only the approval validated (no request was built) | `True` | — | `unknown` |
+| Unreadable guard or unresolved Lagoon custody | `False` | `unknown` | `unknown` |
+
+Producer metadata never refuses a deposit here; selection policies such as
+`mark_whitelisted_vaults_ignored()` own metadata exclusions. Disagreements are
+logged at `WARNING` once per manager per vault and recorded as admission
+observations: `vault_selection_guard_mismatch`, `vault_guard_unknown`,
+`vault_metadata_deposit_status_mismatch` and
+`vault_metadata_permission_mismatch`.
+
+### Adapter preflight coverage
+
+Audit of eth-defi `e2fcd7296` deposit managers on 10 December 2026: what
+`create_deposit_request(owner, amount, check_enough_token=False)` refuses
+before broadcast. "Untyped" raises `VaultFlowUnavailable` without a
+`preflight_result`; it refuses with a planned amount but not from a probe.
+The existing `check_live_deposit()` read of `can_create_deposit_request()` and
+the closure reader still applies first.
+
+| Manager | Pause | Closure | Allow-list | Capacity | Minimum | Pending request |
+| --- | --- | --- | --- | --- | --- | --- |
+| Generic ERC-4626 (Fluid, Auto Finance, Euler, Morpho V1) | only through `maxDeposit(0) == 0` | `deposit_closed` | `WhitelistingRequired` where the vault implements it | `deposit_capacity_limited` | no | n/a |
+| Plutus | generic | own closure reader | public | generic | no | n/a |
+| Lagoon | untyped | `deposit_closed` | `WhitelistingRequired`; unknown policy untyped | `deposit_capacity_limited` | no | no |
+| IPOR Fusion | AccessManager closure untyped | `deposit_closed` | denial untyped | generic | no | n/a |
+| Ember | no; caught by `can_create_deposit_request()` | no | `WhitelistingRequired` | untyped from `deposit_4626()` | no | n/a |
+| Gains gToken / Ostium V1 | generic | `deposit_closed` | public | generic | no | n/a |
+| Ostium V1.5 | no | no | no | no | no | no |
+| Yearn V3 | `deposit_closed` (shutdown) | `deposit_closed` | vault flag only; per-account membership not implemented | owner `maxDeposit` | no | n/a |
+| Upshift multi-asset | untyped | untyped | `WhitelistingRequired`; quota as a raw contract error | untyped | no | n/a |
+| Morpho V2 | no | no | `WhitelistingRequired` from gates | no; zero cap as `deposit_unavailable` | no | n/a |
+| Atoma | only as `deposit_capacity` | no | public | `deposit_capacity` | `below_minimum` | n/a |
+| T3tris | `deposit_paused` | `deposit_closed` | `WhitelistingRequired` | no | no | `request_in_progress` |
+| D2 | no | `deposit_closed` | `WhitelistingRequired` | generic | eligibility balance as `below_minimum` | n/a |
+
+Gaps to fix in eth-defi separately: typed codes for Lagoon, IPOR and Upshift
+refusals; pause and closure reads in Ember's request path; any preflight for
+Ostium V1.5; capacity and closure for Morpho V2; per-account allow-list
+membership for Yearn; a minimum check beyond Atoma; and pending-request checks
+for Lagoon and Ostium V1.5.
+
+Limits: the check detects only what each adapter's preflight and the guard's
+pre-call policy detect. It does not cover a pause the adapter does not read, a
+pause or blocklist on the denomination token, a disabled Safe module, the
+module's post-call checks, gas, or state changes between the decision and
+execution.
+
 ## Opt-in complete-route permission inspection
 
 `PricingModel.check_permissionless_deposit()` checks policy before ordinary live
