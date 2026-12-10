@@ -26,7 +26,7 @@ from eth_defi.erc_4626.vault import ERC4626Vault
 from eth_defi.provider.anvil import is_anvil
 from eth_defi.token import fetch_erc20_details, TokenDiskCache
 from eth_defi.trade import TradeSuccess
-from eth_defi.vault.deposit_admission import assemble_deposit_calls
+from eth_defi.vault.deposit_admission import create_deposit_input_approval
 from eth_defi.vault.deposit_redeem import (
     DepositRedeemEventAnalysis,
     DepositRedeemEventFailure,
@@ -653,39 +653,32 @@ class VaultRouting(RoutingModel):
 
         calls: list[PlannedVaultCall] = []
 
-        if direction == "redeem":
-            trade.other_data["vault_redemption_preflight"].update(request.get_preflight_data())
-
         if trade.is_buy():
             # eth-defi owns the approval-insertion rule so that the decision-time
             # guard check (fetch_deposit_admission) validates exactly these calls.
-            # A manager-supplied approval keeps its request ordinal.
-            for deposit_call in assemble_deposit_calls(target_vault, deposit_manager, request, swap_amount):
-                if deposit_call.is_input_approval:
-                    calls.append(PlannedVaultCall(
-                        contract=target_vault.denomination_token.contract,
-                        function=deposit_call.function,
-                        role="vault_approval",
-                        request_ordinal=None,
-                        fallback_gas_limit=500_000,
-                    ))
-                else:
-                    calls.append(PlannedVaultCall(
-                        contract=_get_contract_for_vault_function(target_vault, deposit_call.function),
-                        function=deposit_call.function,
-                        role="vault_request",
-                        request_ordinal=deposit_call.request_ordinal,
-                        fallback_gas_limit=self.vault_interaction_gas_limit,
-                    ))
-        else:
-            for ordinal, function in enumerate(request.funcs):
+            # A manager-supplied approval stays in the request sequence, keeping
+            # persisted ordinals compatible.
+            approval = create_deposit_input_approval(target_vault, deposit_manager, request, swap_amount)
+            if approval is not None:
                 calls.append(PlannedVaultCall(
-                    contract=_get_contract_for_vault_function(target_vault, function),
-                    function=function,
-                    role="vault_request",
-                    request_ordinal=ordinal,
-                    fallback_gas_limit=self.vault_interaction_gas_limit,
+                    contract=target_vault.denomination_token.contract,
+                    function=approval,
+                    role="vault_approval",
+                    request_ordinal=None,
+                    fallback_gas_limit=500_000,
                 ))
+
+        if direction == "redeem":
+            trade.other_data["vault_redemption_preflight"].update(request.get_preflight_data())
+
+        for ordinal, function in enumerate(request.funcs):
+            calls.append(PlannedVaultCall(
+                contract=_get_contract_for_vault_function(target_vault, function),
+                function=function,
+                role="vault_request",
+                request_ordinal=ordinal,
+                fallback_gas_limit=self.vault_interaction_gas_limit,
+            ))
 
         # Size every call by simulating them in order, because a request can
         # depend on the approval before it, and refuse before signing if the

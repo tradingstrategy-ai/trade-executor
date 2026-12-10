@@ -38,9 +38,6 @@ class UnresolvedLagoonCustody(Exception):
 class LagoonGuardContext:
     """Guard and accounts that validate a guarded deposit on one chain."""
 
-    #: EVM chain holding the custody account.
-    chain_id: int
-
     #: ``TradingStrategyModuleV0`` of that chain's Safe; it exposes ``validateCall()``.
     guard: Contract
 
@@ -108,7 +105,6 @@ def resolve_lagoon_guard_context(
     if not safe.trading_strategy_module_address:
         raise UnresolvedLagoonCustody(f"Safe {safe.safe_address} on chain {normalise_custody_chain_id(chain_id)} has no TradingStrategyModuleV0 configured")
     return LagoonGuardContext(
-        chain_id=normalise_custody_chain_id(chain_id),
         guard=safe.trading_strategy_module,
         sender=tx_builder.hot_wallet.address,
         owner=safe.safe_address,

@@ -25,10 +25,10 @@ from tradeexecutor.state.other_data import OtherData
 from tradeexecutor.state.portfolio import Portfolio
 from tradeexecutor.state.position import TradingPosition
 from tradeexecutor.state.types import USDollarAmount
-from tradeexecutor.strategy.alpha_model import AlphaModel, TradingPairSignal, TradingPairSignalFlags
+from tradeexecutor.strategy.alpha_model import AlphaModel, TradingPairSignal, TradingPairSignalFlags, uses_live_deposit_admission
 from tradeexecutor.strategy.vault_gas import VaultGasBudget, VaultGasQuoteSnapshot
 from tradeexecutor.strategy.pandas_trader.position_manager import PositionManager
-from tradeexecutor.strategy.redemption import DepositBlockReason, DepositCheckStage, VaultTradeMinimumReason
+from tradeexecutor.strategy.redemption import DepositCheckStage, VaultClosureOutcome, VaultTradeMinimumReason
 
 
 #: ``state.other_data`` key under which the park/promote event log is stored.
@@ -430,37 +430,27 @@ class PhaseAwareAlphaModel(AlphaModel):
         signal: TradingPairSignal,
         position_manager: PositionManager,
     ) -> bool:
-        """Skip a window-gated buy that no window opening could admit.
+        """Skip a window-gated buy whose vault the custody guard does not permit.
 
         :py:meth:`apply_phase_aware_intent` calls this before its window logic.
-        In live trading it asks
-        :py:meth:`~tradeexecutor.strategy.pandas_trader.position_manager.PositionManager.check_vault_deposit`,
-        which adds the vault's deposit preflight and the custody guard's
-        verdict. A guard that never registered the vault, an allow-list that
-        excludes the Safe or a pause would otherwise leave cash parked for a
+        Waiting for a window cannot help when the Safe's guard never
+        registered the vault, so parking would leave cash earmarked for a
         deposit that can never execute. The buy follows AlphaModel's ordinary
         skipped-buy path and its adjustment is cleared before stale-event
-        reconciliation, so an earlier earmark is released. A window closure
-        itself is left to the existing rules.
+        reconciliation, so an earlier earmark is released. Only a confirmed
+        guard denial does this; every other case, including an unreadable
+        guard, is left to the existing window rules.
 
         :param signal: Positive window-gated buy.
         :param position_manager: Current decision context.
         :return: Whether the buy was refused and cleared.
         """
-        if getattr(position_manager, "live_deposit_admission", False) is not True:
+        if not uses_live_deposit_admission(position_manager, signal.pair):
             return False
-        pair = signal.pair
-        if not pair.is_vault() or pair.is_hyperliquid_vault() or pair.is_lighter_pool():
+        guard = position_manager.check_vault_guard(signal.pair, stage=DepositCheckStage.buy_rebalance)
+        if guard is None or guard.evidence_status is not VaultClosureOutcome.account_restricted:
             return False
-        check = position_manager.check_vault_deposit(
-            pair,
-            amount=Decimal(signal.position_adjust_usd),
-            stage=DepositCheckStage.buy_rebalance,
-        )
-        signal.set_deposit_check_result(check)
-        if can_interact_with_vault(pair, deposit_check=check) or check.reason_code is DepositBlockReason.deposit_window_closed:
-            return False
-        self._on_deposit_window_closed(signal, position_manager, check)
+        self._on_deposit_window_closed(signal, position_manager, guard)
         signal.position_adjust_usd = 0
         signal.position_adjust_quantity = 0
         return True

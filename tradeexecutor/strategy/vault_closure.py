@@ -593,9 +593,6 @@ class DepositAdmissionChecks:
     #: Raw eth-defi evidence for diagnostics; ``None`` when the read itself failed.
     admission: DepositAdmission | None
 
-    #: Whether the checks used the strategy's planned amount rather than a probe.
-    planned_amount: bool
-
 
 #: ``evidence_source`` for a refusal or pass from the vault's own deposit preflight.
 ADAPTER_PREFLIGHT_SOURCE = "adapter_preflight"

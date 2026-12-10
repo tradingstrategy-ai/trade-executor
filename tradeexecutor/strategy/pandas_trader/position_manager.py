@@ -353,8 +353,8 @@ class PositionManager:
         self.recorder = recorder
         self._reported_unwhitelisted_vaults: set[str] = set()
         self.live_deposit_admission = live_deposit_admission
-        #: Live admission reads keyed by pair and planned amount, shared by
-        #: :py:meth:`is_whitelisted_vault` and :py:meth:`check_vault_deposit`.
+        #: Live admission reads keyed by pair and planned amount, so the guard
+        #: and venue parts of one :py:meth:`check_vault_deposit` share a read.
         self._deposit_admission_cache: dict[tuple[int, Decimal | None], DepositAdmissionChecks | None] = {}
         #: Diagnostics already reported by this manager, as (vault address, observation name).
         self._reported_deposit_diagnostics: set[tuple[str, str]] = set()
@@ -370,41 +370,86 @@ class PositionManager:
                 },
             )
 
+    def uses_live_deposit_admission(self, pair: TradingPairIdentifier) -> bool:
+        """Whether live venue and guard deposit checks apply to a pair.
+
+        They apply to EVM vaults in live trading. HyperCore vaults and Lighter
+        pools have their own venue checks; backtests and directly constructed
+        managers keep the pricing model's admission.
+
+        :param pair: Pair under consideration.
+        :return: Whether :py:meth:`check_vault_deposit` adds live checks for it.
+        """
+        return self.live_deposit_admission and pair.is_vault() and not pair.is_hyperliquid_vault() and not pair.is_lighter_pool()
+
+    def check_vault_guard(
+        self,
+        pair: TradingPairIdentifier,
+        *,
+        amount: Decimal | None = None,
+        stage: DepositCheckStage = DepositCheckStage.unknown,
+    ) -> DepositCheckResult | None:
+        """Ask the custody account's guard whether it permits a deposit into a vault.
+
+        - HyperCore vaults use the Lagoon deployment record given at
+          construction; without a record every vault is permitted.
+        - EVM vaults ask the live ``TradingStrategyModuleV0`` through
+          ``validateCall()`` when :py:meth:`uses_live_deposit_admission` holds.
+
+        A refusal is warned and recorded once per manager; in a decorated
+        strategy decision that observation is linked to the cycle and decision
+        timestamp.
+
+        Callers: :py:meth:`is_whitelisted_vault`, :py:meth:`check_vault_deposit`,
+        and :py:meth:`tradeexecutor.strategy.phase_aware.PhaseAwareAlphaModel.apply_phase_aware_intent`,
+        which must not park cash for a vault the Safe cannot enter.
+
+        :param pair: Vault pair under consideration.
+        :param amount: Planned deposit in denomination-token units, when known.
+        :param stage: Decision stage recorded with the result.
+        :return: The guard's verdict, or ``None`` when no guard applies.
+        :raises ValueError: If the pair is not a vault.
+        """
+        if not pair.is_vault():
+            raise ValueError(f"A guard check requires a vault pair: {pair}")
+        if pair.is_hyperliquid_vault():
+            if self._is_hypercore_vault_in_guard_record(pair):
+                return None
+            return DepositCheckResult(
+                timestamp=self.timestamp,
+                stage=stage,
+                can_deposit=False,
+                reason_code=DepositBlockReason.deposit_request_unavailable,
+                message=f"Vault is not in Lagoon guard record {self.vault_record_file}",
+                pair_ticker=pair.get_ticker(),
+                vault_address=pair.pool_address,
+                evidence_status=VaultClosureOutcome.account_restricted,
+                evidence_source=LAGOON_GUARD_RECORD_SOURCE,
+                evidence_reason="not_in_guard_record",
+            )
+        if not self.uses_live_deposit_admission(pair):
+            return None
+        checks = self._get_deposit_admission(pair, amount, stage)
+        if checks is None or checks.guard is None:
+            return None
+        self._report_guard_refusal(pair, checks.guard)
+        return checks.guard
+
     def is_whitelisted_vault(self, pair: TradingPairIdentifier) -> bool:
         """Check whether the custody account's guard permits a new allocation to a vault.
 
         Strategies call this before selecting a new entrant or topping up a
-        held position, and :py:meth:`check_vault_deposit` calls it for every
-        live deposit. A rejected vault is warned and recorded once per
-        manager; in a decorated strategy decision that observation is linked
-        to the cycle and decision timestamp. The method does not remove held
-        vaults from the data universe used for valuation and exits.
-
-        - HyperCore vaults use the Lagoon deployment record given at
-          construction; without a record every vault is permitted.
-        - Lighter pools return ``True``; their dedicated Ethereum route is
-          checked by its own router.
-        - Other vaults ask the live ``TradingStrategyModuleV0`` through
-          ``validateCall()`` when ``live_deposit_admission`` is set; unguarded
-          custody and backtests return ``True``. An unreadable guard returns
-          ``False``.
+        held position. It is :py:meth:`check_vault_guard` as a boolean: an
+        unreadable guard returns ``False``, and a vault with no guard to ask
+        returns ``True``. It does not remove held vaults from the data
+        universe used for valuation and exits.
 
         :param pair: Vault pair under consideration.
         :return: Whether the guard permits a deposit into the vault.
         :raises ValueError: If the pair is not a vault.
         """
-        if not pair.is_vault():
-            raise ValueError(f"is_whitelisted_vault() requires a vault pair: {pair}")
-        if pair.is_hyperliquid_vault():
-            return self._is_hypercore_vault_in_guard_record(pair)
-        if pair.is_lighter_pool() or not self.live_deposit_admission:
-            return True
-
-        checks = self._get_deposit_admission(pair, None, DepositCheckStage.unknown)
-        if checks is None or checks.guard is None:
-            return True
-        self._report_guard_refusal(pair, checks.guard)
-        return checks.guard.can_deposit
+        guard = self.check_vault_guard(pair)
+        return guard is None or guard.can_deposit
 
     def _is_hypercore_vault_in_guard_record(self, pair: TradingPairIdentifier) -> bool:
         """Apply the opt-in Lagoon deployment record to a HyperCore vault.
@@ -451,26 +496,24 @@ class PositionManager:
 
         Combines the pricing model's existing admission with the live checks
         execution would otherwise discover only after funding the trade: the
+        custody guard's verdict from :py:meth:`check_vault_guard`, and the
         vault's own deposit preflight (pause, closure, depositor allow-list,
-        capacity, a pending request, unsupported deployment) and the custody
-        guard's ``validateCall()`` verdict. Callers use the refusal to skip the
-        deposit before cash budgeting, parking and bridging. Reductions, exits
-        and valuation are not affected.
+        capacity, a pending request, unsupported deployment). Callers use the
+        refusal to skip the deposit before cash budgeting and bridging.
+        Reductions, exits and valuation are not affected.
 
         Callers:
 
         - :py:meth:`tradeexecutor.strategy.alpha_model.AlphaModel.generate_rebalance_trades_and_triggers`
           gates every live vault buy before cash checks.
-        - :py:meth:`tradeexecutor.strategy.phase_aware.PhaseAwareAlphaModel.apply_phase_aware_intent`
-          stops parking cash for a vault the Safe cannot enter.
         - Strategy entry-eligibility callbacks, such as ECO's, before ranking.
 
         Outside live trading this returns :py:meth:`PricingModel.check_deposit`
-        unchanged, so historical admission never changes. In live trading the
-        precedence is: a guard refusal, an unreadable guard, the existing
-        admission refusal, then the venue preflight refusal. Producer metadata
-        never refuses a deposit; disagreements with live state are warned once
-        per manager per vault and recorded.
+        unchanged, so historical admission never changes. In live trading an
+        existing refusal stands; otherwise a guard refusal or unreadable guard
+        decides, then the venue preflight. Producer metadata never refuses a
+        deposit; disagreements with live state are warned once per manager per
+        vault and recorded.
 
         :param pair:
             Vault pair receiving the deposit.
@@ -489,46 +532,18 @@ class PositionManager:
         if not pair.is_vault():
             raise ValueError(f"check_vault_deposit() requires a vault pair: {pair}")
         base = self.pricing_model.check_deposit(self.timestamp, pair, stage=stage)
-        if not self.live_deposit_admission:
+        if not self.live_deposit_admission or not base.can_deposit:
             return base
 
-        if pair.is_hyperliquid_vault():
-            if base.can_deposit and not self._is_hypercore_vault_in_guard_record(pair):
-                return DepositCheckResult(
-                    timestamp=self.timestamp,
-                    stage=stage,
-                    can_deposit=False,
-                    reason_code=DepositBlockReason.deposit_request_unavailable,
-                    message=f"Vault is not in Lagoon guard record {self.vault_record_file}",
-                    pair_ticker=pair.get_ticker(),
-                    vault_address=pair.pool_address,
-                    evidence_status=VaultClosureOutcome.account_restricted,
-                    evidence_source=LAGOON_GUARD_RECORD_SOURCE,
-                    evidence_reason="not_in_guard_record",
-                )
-            return base
-        if pair.is_lighter_pool():
-            return base
+        guard = self.check_vault_guard(pair, amount=amount, stage=stage)
+        if guard is not None and not guard.can_deposit:
+            return guard
 
-        # A window-closed vault can attract parked cash, so its guard is still
-        # checked. Other existing refusals already skip the deposit.
-        rules = pair.get_vault_protocol_rules()
-        window = base.reason_code is DepositBlockReason.deposit_window_closed or (rules is not None and rules.deposit_windowed)
-        if not base.can_deposit and not window:
-            return base
-
-        checks = self._get_deposit_admission(pair, amount, stage)
+        checks = self._get_deposit_admission(pair, amount, stage) if self.uses_live_deposit_admission(pair) else None
         if checks is None:
             return base
-        self._report_deposit_mismatches(pair, checks)
-
-        if checks.guard is not None and not checks.guard.can_deposit:
-            return checks.guard
-        if not base.can_deposit:
-            return base
-        if not checks.venue.can_deposit:
-            return checks.venue
-        return base
+        self._report_metadata_mismatches(pair, checks)
+        return base if checks.venue.can_deposit else checks.venue
 
     def _get_deposit_admission(
         self,
@@ -544,27 +559,24 @@ class PositionManager:
             )
         return self._deposit_admission_cache[key]
 
-    def _report_deposit_mismatches(
+    def _report_metadata_mismatches(
         self,
         pair: TradingPairIdentifier,
         checks: DepositAdmissionChecks,
     ) -> None:
-        """Warn when what selected a vault disagrees with live onchain state.
+        """Warn when producer metadata disagrees with the vault's live deposit state.
 
         Diagnostics only; :py:meth:`check_vault_deposit` decides from live
         evidence. Each observation is logged and recorded once per manager per
         vault.
         """
-        if checks.guard is not None:
-            self._report_guard_refusal(pair, checks.guard)
-
         admission = checks.admission
         metadata = pair.get_vault_metadata()
         if admission is None or metadata is None:
             return
         status = admission.venue.acceptance.status
-        deposit_status = getattr(metadata, "deposit_status", None)
-        observed_at = getattr(metadata, "deposit_status_observed_at", None)
+        deposit_status = metadata.deposit_status
+        observed_at = metadata.deposit_status_observed_at
         live_closed = status in (DepositAcceptanceStatus.paused, DepositAcceptanceStatus.closed)
         if (deposit_status is VaultDepositStatus.open and live_closed) or (deposit_status is VaultDepositStatus.closed and status is DepositAcceptanceStatus.accepted):
             live = status.value
@@ -575,7 +587,7 @@ class PositionManager:
                 {"metadata": deposit_status.value, "metadata_observed_at": str(observed_at) if observed_at else None, "live": live},
                 f"metadata says {deposit_status.value} (observed {observed_at}), live preflight says {live}",
             )
-        permission = getattr(metadata, "deposit_permission", None)
+        permission = metadata.deposit_permission
         if permission is VaultDepositPermission.permissionless and status is DepositAcceptanceStatus.whitelisting_required:
             self._report_deposit_diagnostic(
                 pair,

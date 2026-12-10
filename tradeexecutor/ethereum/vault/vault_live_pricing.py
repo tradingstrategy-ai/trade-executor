@@ -396,12 +396,12 @@ class VaultPricing(PricingModel):
         except Exception as error:  # noqa: BLE001 - fail closed for this vault, keep the cycle running
             logger.exception("Deposit admission check failed for %s", pair.get_ticker())
             message = f"Deposit admission read failed: {type(error).__name__}"
-            failed = unresolved_guard_deposit_check(message, pair=pair, timestamp=ts, stage=stage)
+            # A failed read is not an unresolved custody route; label it as unknown.
+            failed = replace(unresolved_guard_deposit_check(message, pair=pair, timestamp=ts, stage=stage), evidence_reason=DepositAcceptanceStatus.unknown.value)
             return DepositAdmissionChecks(
-                venue=replace(failed, evidence_source=ADAPTER_PREFLIGHT_SOURCE, evidence_reason=DepositAcceptanceStatus.unknown.value),
+                venue=replace(failed, evidence_source=ADAPTER_PREFLIGHT_SOURCE),
                 guard=failed if (guard_context is not None or unresolved) else None,
                 admission=None,
-                planned_amount=planned,
             )
 
         venue = deposit_check_from_venue_preflight(
@@ -418,7 +418,7 @@ class VaultPricing(PricingModel):
             guard = deposit_check_from_guard_admission(admission.guard, pair=pair, timestamp=ts, stage=stage)
         else:
             guard = None
-        return DepositAdmissionChecks(venue=venue, guard=guard, admission=admission, planned_amount=planned)
+        return DepositAdmissionChecks(venue=venue, guard=guard, admission=admission)
 
     def check_vault_trade_minimum(
         self,

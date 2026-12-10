@@ -87,7 +87,7 @@ def test_eco_module_refuses_pplus_before_any_transaction(web3: Web3) -> None:
     """
     # 1. Build live vault pricing that resolves ECO's Safe and module.
     module = get_deployed_contract(web3, "safe-integration/TradingStrategyModuleV0.json", ECO_MODULE)
-    context = LagoonGuardContext(chain_id=1, guard=module, sender=ECO_ASSET_MANAGER, owner=ECO_SAFE)
+    context = LagoonGuardContext(guard=module, sender=ECO_ASSET_MANAGER, owner=ECO_SAFE)
     pricing = VaultPricing(web3, owner_address_resolver=lambda pair: ECO_SAFE, guard_resolver=lambda pair: context)
     pplus = _vault_pair(1, PPLUS)
     allowed = _vault_pair(2, ALLOWED_VAULT)
