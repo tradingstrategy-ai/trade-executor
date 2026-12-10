@@ -12,6 +12,7 @@ from tradingstrategy.chain import ChainId
 from web3 import Web3
 
 from tradeexecutor.state.identifier import TradingPairIdentifier, normalise_custody_chain_id
+from tradeexecutor.ethereum.lagoon.custody import UnresolvedLagoonCustody, resolve_lagoon_custody
 from tradeexecutor.state.state import State
 from tradeexecutor.state.trade import TradeExecution
 from tradeexecutor.strategy.generic.pair_configurator import PairConfigurator
@@ -210,7 +211,6 @@ class GenericRouting(RoutingModel):
                 if isinstance(original_tx_builder, LagoonTransactionBuilder):
                     # Share the chain-to-Safe rule with the decision-time guard
                     # check, so both use the same TradingStrategyModuleV0.
-                    from tradeexecutor.ethereum.lagoon.custody import UnresolvedLagoonCustody, resolve_lagoon_custody
                     satellite_vaults = getattr(self.pair_configurator, 'satellite_vaults', None) or {}
                     try:
                         satellite_vault = resolve_lagoon_custody(original_tx_builder, satellite_vaults, trade_chain_id)

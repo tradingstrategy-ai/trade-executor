@@ -50,7 +50,8 @@ from tradingstrategy.pair import PandasPairUniverse
 if TYPE_CHECKING:
     from tradingstrategy.candle import GroupedCandleUniverse
     from tradeexecutor.testing.hypercore_replay import HypercoreVaultMarketDataSource
-    from tradeexecutor.ethereum.lagoon.custody import LagoonGuardContext
+
+from tradeexecutor.ethereum.lagoon.custody import LagoonGuardContext, resolve_lagoon_guard_context
 
 logger = logging.getLogger(__name__)
 
@@ -131,7 +132,7 @@ def _make_token_delivery_address_resolver(execution_model) -> Callable[[TradingP
     return resolver
 
 
-def _make_guard_resolver(execution_model, satellite_vaults: dict | None) -> Callable[[TradingPairIdentifier], "LagoonGuardContext | None"] | None:
+def _make_guard_resolver(execution_model, satellite_vaults: dict | None) -> Callable[[TradingPairIdentifier], LagoonGuardContext | None] | None:
     """Resolve the Lagoon guard module that validates a pair's deposit calls.
 
     Uses :py:func:`tradeexecutor.ethereum.lagoon.custody.resolve_lagoon_guard_context`,
@@ -147,12 +148,10 @@ def _make_guard_resolver(execution_model, satellite_vaults: dict | None) -> Call
     """
     if execution_model is None:
         return None
-    from tradeexecutor.ethereum.lagoon.custody import resolve_lagoon_guard_context
-
     tx_builder = getattr(execution_model, "tx_builder", None)
     mapping = satellite_vaults or getattr(execution_model, "satellite_vaults", None) or {}
 
-    def resolver(pair: TradingPairIdentifier) -> "LagoonGuardContext | None":
+    def resolver(pair: TradingPairIdentifier) -> LagoonGuardContext | None:
         return resolve_lagoon_guard_context(tx_builder, mapping, pair.chain_id)
 
     return resolver

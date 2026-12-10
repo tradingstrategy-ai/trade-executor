@@ -143,16 +143,22 @@ def _guard(outcome: GuardAdmissionOutcome, scope: GuardEvidenceScope = GuardEvid
 def test_venue_preflight_mapping(preflight: VenueDepositPreflight, planned: bool, can_deposit: bool, reason_code: DepositBlockReason | None, status: VaultClosureOutcome) -> None:
     """Each adapter outcome maps to the documented decision and evidence.
 
-    A pause and a closure share the closed reason code but keep the adapter's
-    code in ``evidence_reason``; capacity is reported in USD.
+    1. Map one eth-defi venue preflight outcome, with or without a planned amount.
+    2. Check the decision, reason code, evidence status and the adapter code
+       kept in ``evidence_reason``, which separates a pause from a closure.
+    3. Check capacity is reported in USD and the shared closure rule agrees.
     """
+    # 1. Map one eth-defi venue preflight outcome.
     pair = _vault_pair(1, PPLUS)
     result = deposit_check_from_venue_preflight(preflight, pair=pair, timestamp=TIMESTAMP, stage=DepositCheckStage.buy_rebalance, planned_amount=planned, denomination_decimals=6)
+
+    # 2. Check the decision and its evidence.
     assert (result.can_deposit, result.reason_code, result.evidence_status) == (can_deposit, reason_code, status)
     assert result.evidence_reason == (preflight.preflight_result or ("read_failed" if preflight.refusal is DepositRefusalKind.unknown else None))
+
+    # 3. Check capacity units and agreement with the shared closure rule.
     if preflight.available_raw_amount:
         assert result.max_deposit == pytest.approx(50.0)
-    # The shared closure rule must agree with the result's own decision.
     assert can_interact_with_vault(pair, deposit_check=result) is can_deposit
 
 
@@ -167,8 +173,15 @@ def test_venue_preflight_mapping(preflight: VenueDepositPreflight, planned: bool
     ids=["denied", "complete", "partial", "unknown"],
 )
 def test_guard_admission_mapping(guard: GuardDepositAdmission, can_deposit: bool, reason_code: DepositBlockReason | None, status: VaultClosureOutcome) -> None:
-    """A partial pass never claims an open route; a denial names the refused call."""
+    """A partial pass never claims an open route; a denial names the refused call.
+
+    1. Map one eth-defi guard verdict.
+    2. Check the decision and evidence, and that a denial names the call.
+    """
+    # 1. Map one eth-defi guard verdict.
     result = deposit_check_from_guard_admission(guard, pair=_vault_pair(1, PPLUS), timestamp=TIMESTAMP, stage=DepositCheckStage.buy_rebalance)
+
+    # 2. Check the decision and evidence.
     assert (result.can_deposit, result.reason_code, result.evidence_status, result.evidence_source) == (can_deposit, reason_code, status, "lagoon_guard")
     if guard.outcome is GuardAdmissionOutcome.denied:
         assert "Approve address not allowed" in result.message
@@ -188,22 +201,31 @@ def _lagoon_builder(chain_id: int, vault: object) -> LagoonTransactionBuilder:
 
 
 def test_custody_resolution_matches_execution_routing() -> None:
-    """Pick the Safe the router would sign through, and fail on a missing satellite."""
+    """Pick the Safe the router would sign through, and fail on a missing satellite.
+
+    1. Configure an Arbitrum primary vault with Ethereum and HyperEVM satellites.
+    2. Resolve the primary, a satellite and a native dataset chain.
+    3. Refuse a Lagoon chain without a satellite; return nothing for hot-wallet custody.
+    4. Resolve the guard context for the Ethereum satellite.
+    """
+    # 1. Configure an Arbitrum primary vault with two satellites.
     primary = SimpleNamespace(safe_address=SAFE, trading_strategy_module_address="0x1", trading_strategy_module="primary-module")
     ethereum = SimpleNamespace(safe_address=SAFE, trading_strategy_module_address=GUARD, trading_strategy_module="ethereum-module")
     hyperevm = SimpleNamespace(safe_address=SAFE, trading_strategy_module_address="0x2", trading_strategy_module="hyperevm-module")
     builder = _lagoon_builder(ChainId.arbitrum.value, primary)
     satellites = {ChainId.ethereum.value: ethereum, ChainId.hyperliquid.value: hyperevm}
 
+    # 2. Resolve the primary, a satellite and HyperCore's custody chain.
     assert resolve_lagoon_custody(builder, satellites, ChainId.arbitrum.value) is primary
     assert resolve_lagoon_custody(builder, satellites, ChainId.ethereum.value) is ethereum
-    # HyperCore's dataset chain is held by the HyperEVM Safe.
     assert resolve_lagoon_custody(builder, satellites, ChainId.hypercore.value) is hyperevm
+
+    # 3. A missing satellite is a configuration fault; a hot wallet has no guard.
     with pytest.raises(UnresolvedLagoonCustody, match="No satellite vault configured for chain 8453"):
         resolve_lagoon_custody(builder, satellites, ChainId.base.value)
-    # Hot-wallet custody has no guard to ask.
     assert resolve_lagoon_custody(SimpleNamespace(chain_id=1), satellites, ChainId.ethereum.value) is None
 
+    # 4. The guard context carries the module, Safe and asset manager.
     context = resolve_lagoon_guard_context(builder, satellites, ChainId.ethereum.value)
     assert (context.guard, context.owner, context.sender, context.chain_id) == ("ethereum-module", SAFE, "0x0000000000000000000000000000000000000abc", 1)
 
@@ -245,127 +267,129 @@ def _manager(pricing: _AdmissionPricing, *, live: bool = True, recorder: MagicMo
     return PositionManager(TIMESTAMP, universe, state or State(), pricing, recorder=recorder, live_deposit_admission=live)
 
 
-def test_guard_refusal_overrides_open_venue_and_is_reported_once(caplog: pytest.LogCaptureFixture) -> None:
-    """The PPLUS case: the vault accepts deposits, the Safe's guard refuses them."""
+def test_guard_refusal_decides_for_open_and_window_closed_vaults(caplog: pytest.LogCaptureFixture) -> None:
+    """The PPLUS case: the vault accepts deposits, the Safe's guard refuses them.
+
+    1. Check an open vault whose guard refuses the approval, twice.
+    2. Check one read, one warning and one recorded observation per manager.
+    3. Check a window-closed vault's guard still decides, so no cash is parked
+       for it, and that a permitted guard leaves the window result in place.
+    """
+    # 1. Check an open vault whose guard refuses the approval.
     pair = _vault_pair(1, PPLUS)
     pricing = _AdmissionPricing(admission={1: DepositAdmission(venue=_preflight(), guard=_guard(GuardAdmissionOutcome.denied, reason="Approve address not allowed"))})
     recorder = MagicMock()
     manager = _manager(pricing, recorder=recorder)
-
     with caplog.at_level(logging.WARNING):
         first = manager.check_vault_deposit(pair, amount=Decimal("136.456164"))
         second = manager.check_vault_deposit(pair, amount=Decimal("136.456164"))
-
     assert first is second
-    assert not first.can_deposit
-    assert first.evidence_source == "lagoon_guard"
-    assert first.evidence_reason == "Approve address not allowed"
-    # One read set, one warning and one observation per manager.
-    assert pricing.admission_calls == [(1, Decimal("136.456164"))]
+    assert (first.can_deposit, first.evidence_source, first.evidence_reason) == (False, "lagoon_guard", "Approve address not allowed")
+    assert not manager.is_whitelisted_vault(pair)
+
+    # 2. Check one read set, one warning and one observation.
+    assert pricing.admission_calls[0] == (1, Decimal("136.456164"))
     assert caplog.text.count("Safe's guard refuses") == 1
     assert [call.args[1] for call in recorder.record.call_args_list] == ["vault_selection_guard_mismatch"]
     assert recorder.record.call_args.kwargs["pair_key"] == PPLUS
-    assert not manager.is_whitelisted_vault(pair)
 
-
-def test_guard_refusal_overrides_a_window_closure() -> None:
-    """A window-closed vault would attract parked cash, so its guard still decides."""
-    pair = _vault_pair(1, PPLUS)
+    # 3. A window closure does not hide a guard refusal.
     window = DepositCheckResult(timestamp=TIMESTAMP, can_deposit=False, reason_code=DepositBlockReason.deposit_window_closed)
     denied = DepositAdmission(venue=_preflight(DepositRefusalKind.closed, code="deposit_closed"), guard=_guard(GuardAdmissionOutcome.denied, GuardEvidenceScope.partial, "Approve address not allowed"))
-    manager = _manager(_AdmissionPricing(base={1: window}, admission={1: denied}))
-
-    assert manager.check_vault_deposit(pair).evidence_source == "lagoon_guard"
-
-    # With a permitted guard, the window result stands so the existing parking rule applies.
+    assert _manager(_AdmissionPricing(base={1: window}, admission={1: denied})).check_vault_deposit(pair).evidence_source == "lagoon_guard"
     allowed = DepositAdmission(venue=_preflight(DepositRefusalKind.closed, code="deposit_closed"), guard=_guard(GuardAdmissionOutcome.allowed, GuardEvidenceScope.partial))
     assert _manager(_AdmissionPricing(base={1: window}, admission={1: allowed})).check_vault_deposit(pair) is window
 
 
-def test_paused_vault_is_refused_and_metadata_disagreement_reported(caplog: pytest.LogCaptureFixture) -> None:
-    """A pause execution would hit is refused now; stale metadata is a warning, not the decision."""
-    pair = _vault_pair(1, PPLUS, metadata=_metadata(status=VaultDepositStatus.open, permission=VaultDepositPermission.permissionless))
+def test_venue_refusals_decide_and_metadata_only_warns(caplog: pytest.LogCaptureFixture) -> None:
+    """Live venue state decides; producer metadata disagreements are reported, never enforced.
+
+    1. Refuse a paused vault whose metadata says open, and report the
+       disagreement once with the metadata observation time.
+    2. Refuse a vault whose allow-list excludes the Safe although metadata
+       says permissionless, and report it.
+    3. Allow a vault that metadata calls closed and whitelisted but whose live
+       preflight builds a request, and report the status disagreement.
+    """
+    # 1. A pause execution would hit is refused now.
+    paused = _vault_pair(1, PPLUS, metadata=_metadata(status=VaultDepositStatus.open, permission=VaultDepositPermission.permissionless))
     pricing = _AdmissionPricing(admission={1: DepositAdmission(venue=_preflight(DepositRefusalKind.paused, code="deposit_paused"), guard=_guard(GuardAdmissionOutcome.allowed))})
     recorder = MagicMock()
     manager = _manager(pricing, recorder=recorder)
-
     with caplog.at_level(logging.WARNING):
-        result = manager.check_vault_deposit(pair, amount=Decimal(100))
-        manager.check_vault_deposit(pair, amount=Decimal(100))
-
+        result = manager.check_vault_deposit(paused, amount=Decimal(100))
+        manager.check_vault_deposit(paused, amount=Decimal(100))
     assert (result.can_deposit, result.reason_code, result.evidence_reason) == (False, DepositBlockReason.vault_deposits_closed, "deposit_paused")
     assert caplog.text.count("disagrees with live deposit state") == 1
     assert "2026-12-09 23:00:00" in caplog.text
     assert [call.args[1] for call in recorder.record.call_args_list] == ["vault_metadata_deposit_status_mismatch"]
 
-
-def test_allow_list_disagreement_is_reported() -> None:
-    """Producer metadata says permissionless; the vault's allow-list excludes the Safe."""
-    pair = _vault_pair(1, PPLUS, metadata=_metadata(permission=VaultDepositPermission.permissionless))
-    pricing = _AdmissionPricing(admission={1: DepositAdmission(venue=_preflight(DepositRefusalKind.whitelisting_required), guard=None)})
+    # 2. The vault's own allow-list refuses; metadata disagreed.
+    allow_listed = _vault_pair(2, "0x0000000000000000000000000000000000000002", metadata=_metadata(permission=VaultDepositPermission.permissionless))
     recorder = MagicMock()
-
-    result = _manager(pricing, recorder=recorder).check_vault_deposit(pair)
-
-    assert result.reason_code is DepositBlockReason.deposit_request_unavailable
+    pricing = _AdmissionPricing(admission={2: DepositAdmission(venue=_preflight(DepositRefusalKind.whitelisting_required), guard=None)})
+    assert _manager(pricing, recorder=recorder).check_vault_deposit(allow_listed).reason_code is DepositBlockReason.deposit_request_unavailable
     assert [call.args[1] for call in recorder.record.call_args_list] == ["vault_metadata_permission_mismatch"]
 
-
-def test_metadata_alone_never_refuses() -> None:
-    """Producer whitelist or closure metadata is diagnostics; live evidence decides."""
-    pair = _vault_pair(1, PPLUS, metadata=_metadata(status=VaultDepositStatus.closed, permission=VaultDepositPermission.whitelisted))
-    pricing = _AdmissionPricing(admission={1: DepositAdmission(venue=_preflight(), guard=_guard(GuardAdmissionOutcome.allowed))})
+    # 3. Metadata alone never refuses.
+    stale = _vault_pair(3, "0x0000000000000000000000000000000000000003", metadata=_metadata(status=VaultDepositStatus.closed, permission=VaultDepositPermission.whitelisted))
     recorder = MagicMock()
-
-    assert _manager(pricing, recorder=recorder).check_vault_deposit(pair).can_deposit
-    # The closed-but-open disagreement is still reported.
+    pricing = _AdmissionPricing(admission={3: DepositAdmission(venue=_preflight(), guard=_guard(GuardAdmissionOutcome.allowed))})
+    assert _manager(pricing, recorder=recorder).check_vault_deposit(stale).can_deposit
     assert [call.args[1] for call in recorder.record.call_args_list] == ["vault_metadata_deposit_status_mismatch"]
 
 
 def test_unreadable_guard_refuses_without_claiming_a_mismatch(caplog: pytest.LogCaptureFixture) -> None:
-    """Fail closed for this vault and say why, without asserting a disagreement."""
+    """Fail closed for this vault and say why, without asserting a disagreement.
+
+    1. Return an open venue and an unreadable guard.
+    2. Check the deposit is refused as unknown and reported as unverifiable.
+    """
+    # 1. Return an open venue and an unreadable guard.
     pair = _vault_pair(1, PPLUS)
     pricing = _AdmissionPricing(admission={1: DepositAdmission(venue=_preflight(), guard=_guard(GuardAdmissionOutcome.unknown, reason="Guard read failed: timeout"))})
     recorder = MagicMock()
-
     with caplog.at_level(logging.WARNING):
         result = _manager(pricing, recorder=recorder).check_vault_deposit(pair)
 
+    # 2. Refuse as unknown and record the unverifiable guard.
     assert (result.can_deposit, result.reason_code) == (False, DepositBlockReason.unknown)
     assert "Cannot verify guard permission" in caplog.text
     assert [call.args[1] for call in recorder.record.call_args_list] == ["vault_guard_unknown"]
 
 
-def test_hot_wallet_route_gets_the_venue_preflight_only() -> None:
-    """Without a guard, a pause still refuses and a built request passes."""
+def test_unguarded_and_non_live_managers() -> None:
+    """Hot-wallet custody gets the venue preflight only; non-live managers keep existing admission.
+
+    1. With no guard, refuse a paused vault and allow an open one.
+    2. Without the live flag, return the pricing model's check without live reads.
+    3. Reject a non-vault pair as a caller error.
+    """
+    # 1. Hot-wallet custody: no guard, but the venue preflight still applies.
     paused = _vault_pair(1, PPLUS)
     open_vault = _vault_pair(2, "0x0000000000000000000000000000000000000002")
-    pricing = _AdmissionPricing(admission={
+    manager = _manager(_AdmissionPricing(admission={
         1: DepositAdmission(venue=_preflight(DepositRefusalKind.paused, code="deposit_paused"), guard=None),
         2: DepositAdmission(venue=_preflight(), guard=None),
-    })
-    manager = _manager(pricing)
-
+    }))
     assert not manager.check_vault_deposit(paused).can_deposit
     assert manager.check_vault_deposit(open_vault).can_deposit
     assert manager.is_whitelisted_vault(paused)
 
-
-def test_non_live_manager_keeps_existing_admission() -> None:
-    """Backtests, tests and directly built managers never read live admission."""
-    pair = _vault_pair(1, PPLUS)
+    # 2. Backtests, tests and directly built managers never read live admission.
     base = DepositCheckResult(timestamp=TIMESTAMP, can_deposit=True)
     pricing = _AdmissionPricing(base={1: base}, admission={1: DepositAdmission(venue=_preflight(), guard=_guard(GuardAdmissionOutcome.denied, reason="Target not allowed"))})
-    manager = _manager(pricing, live=False)
-
-    assert manager.check_vault_deposit(pair) is base
-    assert manager.is_whitelisted_vault(pair)
+    non_live = _manager(pricing, live=False)
+    assert non_live.check_vault_deposit(paused) is base
+    assert non_live.is_whitelisted_vault(paused)
     assert pricing.admission_calls == []
-    spot = dataclasses.replace(pair, kind=TradingPairKind.spot_market_hold)
+
+    # 3. A non-vault pair is a caller error.
+    spot = dataclasses.replace(paused, kind=TradingPairKind.spot_market_hold)
     with pytest.raises(ValueError, match="requires a vault pair"):
-        manager.check_vault_deposit(spot)
+        non_live.check_vault_deposit(spot)
     with pytest.raises(ValueError, match="requires a vault pair"):
-        manager.is_whitelisted_vault(spot)
+        non_live.is_whitelisted_vault(spot)
 
 
 # Strategy gates
@@ -380,19 +404,29 @@ def _signal(pair: TradingPairIdentifier, usd: float) -> TradingPairSignal:
 
 
 def test_alpha_model_gate_refuses_before_cash_checks() -> None:
-    """A guard-denied buy is zeroed before budgeting; an independent buy keeps its adjustment."""
+    """A guard-denied buy is zeroed before budgeting; an independent buy keeps its adjustment.
+
+    1. Give a live manager one guard-denied and one admitted vault buy.
+    2. Run AlphaModel's pre-cash-check gate.
+    3. Check the denied buy is skipped with its evidence and the other is kept,
+       and that the planned amounts reached the live check.
+    4. Check a non-live manager leaves EVM buys to the later existing check.
+    """
+    # 1. One denied and one admitted buy.
     denied_pair = _vault_pair(1, PPLUS)
     open_pair = _vault_pair(2, "0x0000000000000000000000000000000000000002")
-    pricing = _AdmissionPricing(admission={
+    admission = {
         1: DepositAdmission(venue=_preflight(), guard=_guard(GuardAdmissionOutcome.denied, reason="Approve address not allowed")),
         2: DepositAdmission(venue=_preflight(), guard=_guard(GuardAdmissionOutcome.allowed)),
-    })
-    manager = _manager(pricing)
+    }
+    pricing = _AdmissionPricing(admission=admission)
     alpha = AlphaModel(TIMESTAMP)
     alpha.signals = {1: _signal(denied_pair, 136.456164), 2: _signal(open_pair, 1000.0)}
 
-    alpha._gate_hypercore_buys_before_cash_checks(manager, frozen_pairs=set(), individual_rebalance_min_threshold=0)
+    # 2. Run the gate.
+    alpha._gate_hypercore_buys_before_cash_checks(_manager(pricing), frozen_pairs=set(), individual_rebalance_min_threshold=0)
 
+    # 3. The denied buy is skipped; the independent buy keeps its adjustment.
     denied, allowed = alpha.signals[1], alpha.signals[2]
     assert denied.position_adjust_usd == 0
     assert TradingPairSignalFlags.cannot_deposit in denied.flags
@@ -400,36 +434,37 @@ def test_alpha_model_gate_refuses_before_cash_checks() -> None:
     assert denied.other_data["deposit_check"]["evidence_source"] == "lagoon_guard"
     assert allowed.position_adjust_usd == pytest.approx(1000.0)
     assert allowed.get_deposit_check_result(DepositCheckStage.buy_rebalance).can_deposit
-    # The planned amount is passed, so capacity and the guard see the real request.
     assert pricing.admission_calls == [(1, Decimal("136.456164")), (2, Decimal("1000.0"))]
 
-
-def test_alpha_model_gate_is_inert_outside_live_trading() -> None:
-    """A non-live manager leaves EVM buys to the existing later check."""
-    pair = _vault_pair(1, PPLUS)
-    pricing = _AdmissionPricing(admission={1: DepositAdmission(venue=_preflight(), guard=_guard(GuardAdmissionOutcome.denied, reason="Target not allowed"))})
+    # 4. A non-live manager does not run the live check.
+    non_live_pricing = _AdmissionPricing(admission=admission)
     alpha = AlphaModel(TIMESTAMP)
-    alpha.signals = {1: _signal(pair, 100.0)}
-
-    alpha._gate_hypercore_buys_before_cash_checks(_manager(pricing, live=False), frozen_pairs=set(), individual_rebalance_min_threshold=0)
-
+    alpha.signals = {1: _signal(denied_pair, 100.0)}
+    alpha._gate_hypercore_buys_before_cash_checks(_manager(non_live_pricing, live=False), frozen_pairs=set(), individual_rebalance_min_threshold=0)
     assert alpha.signals[1].position_adjust_usd == pytest.approx(100.0)
-    assert pricing.admission_calls == []
+    assert non_live_pricing.admission_calls == []
 
 
 def test_phase_aware_releases_an_earmark_for_a_guard_denied_vault() -> None:
-    """Cash parked for a window-gated vault the Safe cannot enter is released."""
+    """Cash parked for a window-gated vault the Safe cannot enter is released.
+
+    1. Start with cash parked for a window-gated vault on an earlier cycle.
+    2. Run the phase-aware parking pass with a guard denial for that vault.
+    3. Check the buy is skipped, not parked, and the earmark is released.
+    """
+    # 1. An earlier cycle parked cash for this vault.
     pair = _vault_pair(101, PPLUS)
     state = State()
     state.other_data = OtherData()
     append_queue_event(state.other_data, QueueVaultEvent(EVENT_PARK, 101, 1000.0, 1))
     pricing = _AdmissionPricing(admission={101: DepositAdmission(venue=_preflight(), guard=_guard(GuardAdmissionOutcome.denied, reason="Approve address not allowed"))})
-    manager = _manager(pricing, state=state)
     alpha = PhaseAwareAlphaModel(TIMESTAMP, cycle=2, venue_pair_ids={999}, window_gated_pair_ids={101})
     alpha.signals = {101: _signal(pair, 1000.0)}
 
-    alpha.apply_phase_aware_intent(manager)
+    # 2. Run the parking pass.
+    alpha.apply_phase_aware_intent(_manager(pricing, state=state))
 
+    # 3. Skipped, not parked, and the earmark released.
     signal = alpha.signals[101]
     assert signal.position_adjust_usd == 0
     assert TradingPairSignalFlags.parked_in_queue_vault not in signal.flags

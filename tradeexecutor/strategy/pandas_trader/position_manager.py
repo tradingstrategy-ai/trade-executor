@@ -402,14 +402,7 @@ class PositionManager:
         checks = self._get_deposit_admission(pair, None, DepositCheckStage.unknown)
         if checks is None or checks.guard is None:
             return True
-        if not checks.guard.can_deposit:
-            self._report_deposit_diagnostic(
-                pair,
-                "guard_whitelist_skip",
-                "Skipping new allocation to vault %s (%s) on chain %s at strategy cycle %s: %s",
-                {"allowed": False, "reason": checks.guard.evidence_reason, "message": checks.guard.message},
-                checks.guard.message,
-            )
+        self._report_guard_refusal(pair, checks.guard)
         return checks.guard.can_deposit
 
     def _is_hypercore_vault_in_guard_record(self, pair: TradingPairIdentifier) -> bool:
@@ -526,7 +519,7 @@ class PositionManager:
         checks = self._get_deposit_admission(pair, amount, stage)
         if checks is None:
             return base
-        self._report_deposit_mismatches(pair, base, checks)
+        self._report_deposit_mismatches(pair, checks)
 
         if checks.guard is not None and not checks.guard.can_deposit:
             return checks.guard
@@ -553,7 +546,6 @@ class PositionManager:
     def _report_deposit_mismatches(
         self,
         pair: TradingPairIdentifier,
-        base: DepositCheckResult,
         checks: DepositAdmissionChecks,
     ) -> None:
         """Warn when what selected a vault disagrees with live onchain state.
@@ -562,24 +554,8 @@ class PositionManager:
         evidence. Each observation is logged and recorded once per manager per
         vault.
         """
-        guard = checks.guard
-        if guard is not None and not guard.can_deposit:
-            if guard.evidence_status is VaultClosureOutcome.unknown:
-                self._report_deposit_diagnostic(
-                    pair,
-                    "vault_guard_unknown",
-                    "Cannot verify guard permission for vault %s (%s) on chain %s at strategy cycle %s; refusing new allocation: %s",
-                    {"reason": guard.evidence_reason, "message": guard.message},
-                    guard.message,
-                )
-            else:
-                self._report_deposit_diagnostic(
-                    pair,
-                    "vault_selection_guard_mismatch",
-                    "Strategy selected vault %s (%s) on chain %s at strategy cycle %s and the vault accepts deposits, but the Safe's guard refuses: %s",
-                    {"reason": guard.evidence_reason, "message": guard.message, "existing_admission_allows": base.can_deposit},
-                    guard.message,
-                )
+        if checks.guard is not None:
+            self._report_guard_refusal(pair, checks.guard)
 
         admission = checks.admission
         metadata = pair.get_vault_metadata()
@@ -606,6 +582,34 @@ class PositionManager:
                 "Vault metadata for %s (%s) on chain %s at strategy cycle %s disagrees with the live allow-list: %s",
                 {"metadata": permission, "live": refusal.value},
                 f"metadata says {permission}, the vault's allow-list excludes the Safe",
+            )
+
+    def _report_guard_refusal(self, pair: TradingPairIdentifier, guard: DepositCheckResult) -> None:
+        """Report a guard refusal once, whichever check found it first.
+
+        :py:meth:`is_whitelisted_vault` and :py:meth:`check_vault_deposit`
+        share this so one refusal produces one warning and one observation per
+        manager. A selected vault the guard refuses is the incident shape: the
+        strategy's selection and the deployed guard disagree. An unreadable
+        guard is reported separately, because no disagreement is established.
+        """
+        if guard.can_deposit:
+            return
+        if guard.evidence_status is VaultClosureOutcome.unknown:
+            self._report_deposit_diagnostic(
+                pair,
+                "vault_guard_unknown",
+                "Cannot verify guard permission for vault %s (%s) on chain %s at strategy cycle %s; refusing new allocation: %s",
+                {"reason": guard.evidence_reason, "message": guard.message},
+                guard.message,
+            )
+        else:
+            self._report_deposit_diagnostic(
+                pair,
+                "vault_selection_guard_mismatch",
+                "Strategy selected vault %s (%s) on chain %s at strategy cycle %s, but the Safe's guard refuses new deposits: %s",
+                {"reason": guard.evidence_reason, "message": guard.message},
+                guard.message,
             )
 
     def _report_deposit_diagnostic(
