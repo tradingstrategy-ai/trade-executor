@@ -2,7 +2,7 @@ import abc
 import datetime
 import logging
 from decimal import Decimal, ROUND_DOWN
-from typing import Callable, Literal, Optional, Protocol
+from typing import TYPE_CHECKING, Callable, Literal, Optional, Protocol
 
 from tradeexecutor.state.identifier import TradingPairIdentifier
 from tradeexecutor.state.position import TradingPosition
@@ -20,6 +20,9 @@ from tradeexecutor.strategy.redemption import (
 from tradeexecutor.strategy.routing import RoutingModel
 from tradeexecutor.strategy.universe_model import StrategyExecutionUniverse
 from tradeexecutor.strategy.trade_pricing import TradePricing
+
+if TYPE_CHECKING:
+    from tradeexecutor.strategy.vault_closure import DepositAdmissionChecks
 
 
 logger = logging.getLogger(__name__)
@@ -271,6 +274,25 @@ class PricingModel(abc.ABC):
                                   pair_ticker=pair.get_ticker(), vault_address=pair.pool_address,
                                   reason_code=DepositBlockReason.unknown,
                                   message="Complete-route permission inspection is unsupported")
+
+    def check_deposit_admission(
+        self,
+        ts: datetime.datetime | None,
+        pair: TradingPairIdentifier,
+        *,
+        amount: Decimal | None = None,
+        stage: DepositCheckStage = DepositCheckStage.unknown,
+    ) -> "DepositAdmissionChecks | None":
+        """Return live venue and guard deposit verdicts, when this model can read them.
+
+        Only live EVM vault pricing reads them. Backtest, HyperCore, Lighter
+        and other models return ``None``, so
+        :py:meth:`tradeexecutor.strategy.pandas_trader.position_manager.PositionManager.check_vault_deposit`
+        keeps their existing :py:meth:`check_deposit` result.
+
+        :return: ``None`` in this base implementation.
+        """
+        return None
 
     def check_deposit(
         self,

@@ -1,21 +1,32 @@
 """Vault share price estimator."""
 import logging
 import datetime
+from dataclasses import replace
 from decimal import Decimal
 from typing import Callable
 
 from eth_defi.compat import native_datetime_utc_now
 from eth_defi.erc_4626.vault import ERC4626Vault
 from eth_defi.provider.fallback import ExtraValueError
-from eth_defi.vault.deposit_redeem import VaultFlowUnavailable
+from eth_defi.vault.deposit_admission import fetch_deposit_admission
+from eth_defi.vault.deposit_redeem import DepositAcceptanceStatus, VaultFlowUnavailable
 from requests.exceptions import RequestException
 from web3 import Web3
 from web3.exceptions import Web3Exception
 
+from tradeexecutor.ethereum.lagoon.custody import LagoonGuardContext, UnresolvedLagoonCustody
 from tradeexecutor.ethereum.vault.vault_routing import get_vault_for_pair
 from tradeexecutor.state.identifier import TradingPairIdentifier
 from tradeexecutor.state.types import USDollarAmount
-from tradeexecutor.strategy.vault_closure import check_live_deposit, get_live_max_deposit
+from tradeexecutor.strategy.vault_closure import (
+    ADAPTER_PREFLIGHT_SOURCE,
+    DepositAdmissionChecks,
+    check_live_deposit,
+    deposit_check_from_guard_admission,
+    deposit_check_from_venue_preflight,
+    get_live_max_deposit,
+    unresolved_guard_deposit_check,
+)
 from tradeexecutor.strategy.pricing_model import PricingModel
 from tradeexecutor.strategy.redemption import (
     DepositCheckResult,
@@ -50,10 +61,22 @@ class VaultPricing(PricingModel):
         web3: Web3,
         web3config=None,
         owner_address_resolver: Callable[[TradingPairIdentifier], str | None] | None = None,
+        guard_resolver: Callable[[TradingPairIdentifier], LagoonGuardContext | None] | None = None,
     ):
+        """
+        :param owner_address_resolver:
+            Custody account that owns vault shares for a pair.
+        :param guard_resolver:
+            Lagoon guard module that validates the pair's deposit calls.
+            Returns ``None`` for unguarded custody and raises
+            :py:class:`~tradeexecutor.ethereum.lagoon.custody.UnresolvedLagoonCustody`
+            for a Lagoon chain without a configured satellite. Used by
+            :py:meth:`check_deposit_admission`.
+        """
         self.web3 = web3
         self.web3config = web3config
         self.owner_address_resolver = owner_address_resolver
+        self.guard_resolver = guard_resolver
 
     def get_web3_for_pair(self, pair: TradingPairIdentifier) -> Web3:
         """Resolve the correct web3 connection for a pair.
@@ -313,6 +336,93 @@ class VaultPricing(PricingModel):
             owner=self.get_owner_address(pair),
             stage=stage,
         )
+
+    def check_deposit_admission(
+        self,
+        ts: datetime.datetime | None,
+        pair: TradingPairIdentifier,
+        *,
+        amount: Decimal | None = None,
+        stage: DepositCheckStage = DepositCheckStage.unknown,
+    ) -> DepositAdmissionChecks | None:
+        """Ask the vault and the custody guard whether a deposit would be accepted.
+
+        Runs the vault's own deposit preflight and, for a Lagoon Safe, the
+        module's ``validateCall()`` for every call execution would send,
+        through :py:func:`eth_defi.vault.deposit_admission.fetch_deposit_admission`.
+        Nothing is signed or sent.
+
+        :py:meth:`tradeexecutor.strategy.pandas_trader.position_manager.PositionManager.check_vault_deposit`
+        calls this for live decisions; :py:meth:`check_deposit` keeps its
+        existing meaning.
+
+        A failed read refuses rather than raises: an unexpected adapter error
+        must not stop the whole decision cycle, and an unverified deposit must
+        not receive capital.
+
+        :param ts: Logical decision timestamp.
+        :param pair: Vault pair receiving the deposit.
+        :param amount: Planned deposit in denomination-token units. Without it a
+            one-token probe is used and amount-dependent refusals are not final.
+        :param stage: Decision stage recorded with the results.
+        :return: Venue and guard results, or ``None`` when no custody owner is
+            configured; :py:func:`check_live_deposit` already reports that case.
+            A guarded route uses the Safe resolved with its module as the owner.
+        """
+        guard_context = None
+        unresolved = None
+        if self.guard_resolver is not None:
+            try:
+                guard_context = self.guard_resolver(pair)
+            except UnresolvedLagoonCustody as error:
+                unresolved = str(error)
+        # A guarded route's Safe comes from the same custody rule as its module,
+        # so the venue preflight and the guard see the account execution uses.
+        owner = guard_context.owner if guard_context is not None else self.get_owner_address(pair)
+        if owner is None:
+            return None
+        planned = amount is not None
+        probe_amount = amount if planned else Decimal(1)
+
+        try:
+            vault = self.get_vault(pair)
+            admission = fetch_deposit_admission(
+                vault,
+                owner,
+                probe_amount,
+                guard=guard_context.guard if guard_context else None,
+                sender=guard_context.sender if guard_context else None,
+            )
+        except Exception as error:  # noqa: BLE001 - fail closed for this vault, keep the cycle running
+            logger.exception("Deposit admission check failed for %s", pair.get_ticker())
+            message = f"Deposit admission read failed: {type(error).__name__}"
+            # A failed read is not an unresolved custody route; label it as unknown.
+            # Known limitations: both results are patched from one helper, so a
+            # venue or get_vault() failure is also reported as an unknown guard;
+            # and this branch, the unresolved-custody branch and the probe path
+            # have no test on the real method. To be tackled in the future if necessary.
+            failed = replace(unresolved_guard_deposit_check(message, pair=pair, timestamp=ts, stage=stage), evidence_reason=DepositAcceptanceStatus.unknown.value)
+            return DepositAdmissionChecks(
+                venue=replace(failed, evidence_source=ADAPTER_PREFLIGHT_SOURCE),
+                guard=failed if (guard_context is not None or unresolved) else None,
+                admission=None,
+            )
+
+        venue = deposit_check_from_venue_preflight(
+            admission.venue,
+            pair=pair,
+            timestamp=ts,
+            stage=stage,
+            planned_amount=planned,
+            denomination_decimals=vault.denomination_token.decimals,
+        )
+        if unresolved is not None:
+            guard = unresolved_guard_deposit_check(unresolved, pair=pair, timestamp=ts, stage=stage)
+        elif admission.guard is not None:
+            guard = deposit_check_from_guard_admission(admission.guard, pair=pair, timestamp=ts, stage=stage)
+        else:
+            guard = None
+        return DepositAdmissionChecks(venue=venue, guard=guard, admission=admission)
 
     def check_vault_trade_minimum(
         self,

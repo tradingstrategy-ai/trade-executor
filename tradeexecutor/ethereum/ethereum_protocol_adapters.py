@@ -51,6 +51,8 @@ if TYPE_CHECKING:
     from tradingstrategy.candle import GroupedCandleUniverse
     from tradeexecutor.testing.hypercore_replay import HypercoreVaultMarketDataSource
 
+from tradeexecutor.ethereum.lagoon.custody import LagoonGuardContext, resolve_lagoon_guard_context
+
 logger = logging.getLogger(__name__)
 
 
@@ -110,22 +112,60 @@ def _make_cctp_custody_resolver(
     return resolver
 
 
-def _make_token_delivery_address_resolver(execution_model) -> Callable[[TradingPairIdentifier], str] | None:
+def _make_token_delivery_address_resolver(
+    execution_model,
+    satellite_vaults: dict | None = None,
+) -> Callable[[TradingPairIdentifier], str] | None:
     """Resolve the correct token delivery address for a pair.
 
     For multichain execution, satellite vaults can use chain-specific Safe
     addresses instead of the primary execution vault.
+
+    :param execution_model:
+        Live execution model, or ``None`` in tests and backtests.
+    :param satellite_vaults:
+        Effective chain id to satellite Safe mapping held by the pair
+        configurator. :py:func:`create_vault_adapter` passes it so the owner
+        matches the Safe the router signs through and the guard checked by
+        :py:func:`_make_guard_resolver`. Falls back to the execution model's.
+    :return:
+        Resolver, or ``None`` without an execution model.
     """
     if execution_model is None:
         return None
 
-    satellite_vaults = getattr(execution_model, "satellite_vaults", {}) or {}
+    satellite_vaults = satellite_vaults or getattr(execution_model, "satellite_vaults", {}) or {}
 
     def resolver(pair: TradingPairIdentifier) -> str:
         satellite_vault = satellite_vaults.get(pair.chain_id)
         if satellite_vault is not None:
             return satellite_vault.safe_address
         return execution_model.tx_builder.get_token_delivery_address()
+
+    return resolver
+
+
+def _make_guard_resolver(execution_model, satellite_vaults: dict | None) -> Callable[[TradingPairIdentifier], LagoonGuardContext | None] | None:
+    """Resolve the Lagoon guard module that validates a pair's deposit calls.
+
+    Uses :py:func:`tradeexecutor.ethereum.lagoon.custody.resolve_lagoon_guard_context`,
+    the same chain-to-Safe rule the generic router uses when it signs, so the
+    decision-time check and execution ask the same module.
+
+    :param execution_model:
+        Live execution model, or ``None`` in tests and backtests.
+    :param satellite_vaults:
+        Effective satellite mapping, or ``None`` to use the execution model's.
+    :return:
+        Resolver, or ``None`` without an execution model.
+    """
+    if execution_model is None:
+        return None
+    tx_builder = getattr(execution_model, "tx_builder", None)
+    mapping = satellite_vaults or getattr(execution_model, "satellite_vaults", None) or {}
+
+    def resolver(pair: TradingPairIdentifier) -> LagoonGuardContext | None:
+        return resolve_lagoon_guard_context(tx_builder, mapping, pair.chain_id)
 
     return resolver
 
@@ -431,7 +471,15 @@ def create_vault_adapter(
     web3config=None,
     execution_model=None,
     simulate_redemption_with_liquidity: bool = False,
+    satellite_vaults: dict | None = None,
 ) -> ProtocolRoutingConfig:
+    """Create the ERC-4626 vault router, pricing and valuation for one routing id.
+
+    :param satellite_vaults:
+        Effective chain id to satellite Safe mapping held by the pair
+        configurator. Used to give the pricing model the same guard module the
+        router signs through; falls back to ``execution_model.satellite_vaults``.
+    """
 
     # TODO: Avoid circular imports for now
     from tradeexecutor.ethereum.vault.vault_live_pricing import VaultPricing
@@ -446,7 +494,7 @@ def create_vault_adapter(
     reserve = strategy_universe.get_reserve_asset()
     assert reserve.token_symbol in ("USDC", "USDT",)
 
-    owner_address_resolver = _make_token_delivery_address_resolver(execution_model)
+    owner_address_resolver = _make_token_delivery_address_resolver(execution_model, satellite_vaults)
 
     routing_model = VaultRouting(
         reserve.address,
@@ -456,6 +504,7 @@ def create_vault_adapter(
         web3,
         web3config=web3config,
         owner_address_resolver=owner_address_resolver,
+        guard_resolver=_make_guard_resolver(execution_model, satellite_vaults),
     )
     valuation_model = VaultValuator(pricing_model)
 
@@ -1195,6 +1244,7 @@ class EthereumPairConfigurator(PairConfigurator):
                 web3config=self.web3config,
                 execution_model=self.execution_model,
                 simulate_redemption_with_liquidity=self.vault_simulate_redemption_with_liquidity,
+                satellite_vaults=self.satellite_vaults,
             )
         elif routing_id.router_name == "freqtrade":
             return create_freqtrade_adapter(self.web3, self.strategy_universe, routing_id)

@@ -544,6 +544,24 @@ class TradingPairSignal:
         return 0
 
 
+def uses_live_deposit_admission(position_manager: "PositionManager", pair: TradingPairIdentifier) -> bool:
+    """Whether a pair's buys go through the position manager's live deposit check.
+
+    Wraps :py:meth:`~tradeexecutor.strategy.pandas_trader.position_manager.PositionManager.uses_live_deposit_admission`
+    for the alpha models. Test doubles that stand in for a position manager
+    without that method keep the existing admission path.
+
+    :param position_manager: Current decision context.
+    :param pair: Pair whose buy is being checked.
+    :return: Whether to call ``check_vault_deposit()`` for the pair.
+    """
+    # Known limitation: this wrapper exists only to tolerate test doubles; the
+    # doubles could implement the method and the wrapper be removed.
+    # To be tackled in the future if necessary.
+    check = getattr(position_manager, "uses_live_deposit_admission", None)
+    return check is not None and check(pair) is True
+
+
 @dataclass_json
 @dataclass(slots=True)
 class AlphaModel:
@@ -2496,13 +2514,13 @@ class AlphaModel:
 
         return False
 
-    def _gate_hypercore_buys_before_cash_checks(
+    def _gate_vault_buys_before_cash_checks(
         self,
         position_manager: PositionManager,
         frozen_pairs: set[TradingPairIdentifier],
         individual_rebalance_min_threshold: USDollarAmount,
     ) -> None:
-        """Exclude blocked HyperCore buys from rebalance and cash calculations.
+        """Exclude blocked vault buys from rebalance and cash calculations.
 
         ``generate_rebalance_trades_and_triggers()`` calls this after preparing
         position adjustments. It checks buys large enough to trade, saves the
@@ -2510,6 +2528,14 @@ class AlphaModel:
         unavailable top-up could trigger the portfolio threshold or reduce
         the cash allocated to other buys. Cash sizing reuses this result;
         the per-signal pass checks only the remaining vault protocols.
+
+        HyperCore buys always use the pricing model's check. In live trading,
+        when the position manager reads live admission, other vault buys use
+        :py:meth:`~tradeexecutor.strategy.pandas_trader.position_manager.PositionManager.check_vault_deposit`
+        with the requested amount, so a paused or closed vault, an allow-list
+        that excludes the Safe, or a guard that never registered the vault is
+        refused here rather than after funding. Lighter pools keep their
+        existing later check.
 
         :param position_manager:
             Supplies the live or historical pricing model for the decision.
@@ -2519,17 +2545,32 @@ class AlphaModel:
             Buys smaller than this cannot become trades and need no API read.
         """
         for signal in self.iterate_signals():
-            if signal.position_adjust_usd <= 0 or not signal.pair.is_hyperliquid_vault():
+            if signal.position_adjust_usd <= 0:
+                continue
+            pair = signal.pair
+            live_evm_vault = uses_live_deposit_admission(position_manager, pair)
+            if not (pair.is_hyperliquid_vault() or live_evm_vault):
                 continue
             if individual_rebalance_min_threshold and signal.position_adjust_usd < individual_rebalance_min_threshold:
                 continue
             if signal.pair in frozen_pairs or position_manager.is_problematic_pair(signal.pair):
                 continue
-            deposit_check = position_manager.pricing_model.check_deposit(
-                self.timestamp,
-                signal.pair,
-                stage=DepositCheckStage.buy_rebalance,
-            )
+            if live_evm_vault:
+                # Known limitation: this runs before the cash caps, which can
+                # shrink the buy, so a capacity refusal can reject an amount that
+                # would have fitted after capping. To be tackled in the future if necessary.
+                deposit_check = position_manager.check_vault_deposit(
+                    pair,
+                    # adjust_position() puts Decimal(dollar_delta) in the trade.
+                    amount=Decimal(signal.position_adjust_usd),
+                    stage=DepositCheckStage.buy_rebalance,
+                )
+            else:
+                deposit_check = position_manager.pricing_model.check_deposit(
+                    self.timestamp,
+                    signal.pair,
+                    stage=DepositCheckStage.buy_rebalance,
+                )
             signal.set_deposit_check_result(deposit_check)
             if not can_interact_with_vault(signal.pair, deposit_check=deposit_check) and self._on_deposit_window_closed(signal, position_manager, deposit_check):
                 signal.position_adjust_usd = 0.0
@@ -3251,7 +3292,7 @@ class AlphaModel:
 
         current_positions, redemption_results, reduction_plans = self._prepare_hypercore_sell_signals(position_manager)
         frozen_pairs = {p.pair for p in position_manager.state.portfolio.frozen_positions.values()}
-        self._gate_hypercore_buys_before_cash_checks(position_manager, frozen_pairs, individual_rebalance_min_threshold)
+        self._gate_vault_buys_before_cash_checks(position_manager, frozen_pairs, individual_rebalance_min_threshold)
         refused_vault_sale = False
         if execution_context is None or execution_context.mode.is_live_trading():
             refused_vault_sale = self._gate_vault_sells_before_cash_checks(

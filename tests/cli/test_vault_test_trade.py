@@ -16,6 +16,8 @@ from eth_defi.testing.fork_blocks import MIDNIGHT_BLOCKS
 from eth_defi.token import USDC_NATIVE_TOKEN
 from eth_defi.vault.base import VaultSpec
 from eth_defi.vault.deposit_redeem import (
+    DepositAcceptance,
+    DepositAcceptanceStatus,
     UnsupportedVaultSimulation,
     VaultDepositManagerCapability,
     VaultFlowUnavailable,
@@ -1971,7 +1973,7 @@ def test_simulated_closed_deposit_records_guard_validation_evidence() -> None:
         caller=owner,
         direction="deposit",
         phase="preflight",
-        preflight_result="deposit_closed",
+        deposit_acceptance=DepositAcceptance(DepositAcceptanceStatus.closed, "deposit_closed"),
         requested_raw_amount=1_000_000,
         available_raw_amount=0,
     )

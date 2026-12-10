@@ -25,10 +25,10 @@ from tradeexecutor.state.other_data import OtherData
 from tradeexecutor.state.portfolio import Portfolio
 from tradeexecutor.state.position import TradingPosition
 from tradeexecutor.state.types import USDollarAmount
-from tradeexecutor.strategy.alpha_model import AlphaModel, TradingPairSignal, TradingPairSignalFlags
+from tradeexecutor.strategy.alpha_model import AlphaModel, TradingPairSignal, TradingPairSignalFlags, uses_live_deposit_admission
 from tradeexecutor.strategy.vault_gas import VaultGasBudget, VaultGasQuoteSnapshot
 from tradeexecutor.strategy.pandas_trader.position_manager import PositionManager
-from tradeexecutor.strategy.redemption import VaultTradeMinimumReason
+from tradeexecutor.strategy.redemption import DepositCheckStage, VaultClosureOutcome, VaultTradeMinimumReason
 
 
 #: ``state.other_data`` key under which the park/promote event log is stored.
@@ -425,6 +425,36 @@ class PhaseAwareAlphaModel(AlphaModel):
         return super()._should_carry_forward_position(position)
 
     # -- Phase 1 (park): defer closed-window deposits BEFORE trade generation --
+    def _refuse_unparkable_live_deposit(
+        self,
+        signal: TradingPairSignal,
+        position_manager: PositionManager,
+    ) -> bool:
+        """Skip a window-gated buy whose vault the custody guard does not permit.
+
+        :py:meth:`apply_phase_aware_intent` calls this before its window logic.
+        Waiting for a window cannot help when the Safe's guard never
+        registered the vault, so parking would leave cash earmarked for a
+        deposit that can never execute. The buy follows AlphaModel's ordinary
+        skipped-buy path and its adjustment is cleared before stale-event
+        reconciliation, so an earlier earmark is released. Only a confirmed
+        guard denial does this; every other case, including an unreadable
+        guard, is left to the existing window rules.
+
+        :param signal: Positive window-gated buy.
+        :param position_manager: Current decision context.
+        :return: Whether the buy was refused and cleared.
+        """
+        if not uses_live_deposit_admission(position_manager, signal.pair):
+            return False
+        guard = position_manager.check_vault_guard(signal.pair, stage=DepositCheckStage.buy_rebalance)
+        if guard is None or guard.evidence_status is not VaultClosureOutcome.account_restricted:
+            return False
+        self._on_deposit_window_closed(signal, position_manager, guard)
+        signal.position_adjust_usd = 0
+        signal.position_adjust_quantity = 0
+        return True
+
     def apply_phase_aware_intent(
         self,
         position_manager: PositionManager,
@@ -489,6 +519,8 @@ class PhaseAwareAlphaModel(AlphaModel):
                 signal.position_adjust_usd = 0
                 signal.position_adjust_quantity = 0
                 signal.position_adjust_ignored = True
+                continue
+            if self._refuse_unparkable_live_deposit(signal, position_manager):
                 continue
             if can_interact_with_vault(signal.pair, timestamp=self.timestamp, pricing_model=pricing_model):
                 if vault_id in open_events:
