@@ -208,12 +208,14 @@ class GenericRouting(RoutingModel):
                 # the satellite's TradingStrategyModuleV0 guard
                 from tradeexecutor.ethereum.lagoon.tx import LagoonTransactionBuilder
                 if isinstance(original_tx_builder, LagoonTransactionBuilder):
+                    # Share the chain-to-Safe rule with the decision-time guard
+                    # check, so both use the same TradingStrategyModuleV0.
+                    from tradeexecutor.ethereum.lagoon.custody import UnresolvedLagoonCustody, resolve_lagoon_custody
                     satellite_vaults = getattr(self.pair_configurator, 'satellite_vaults', None) or {}
-                    satellite_vault = satellite_vaults.get(trade_chain_id)
-                    assert satellite_vault, (
-                        f"No satellite vault configured for chain {trade_chain_id}. "
-                        f"Available satellite chains: {list(satellite_vaults.keys())}"
-                    )
+                    try:
+                        satellite_vault = resolve_lagoon_custody(original_tx_builder, satellite_vaults, trade_chain_id)
+                    except UnresolvedLagoonCustody as error:
+                        raise AssertionError(str(error)) from error
                     router_state.tx_builder = LagoonTransactionBuilder(
                         satellite_vault, satellite_wallet, original_tx_builder.extra_gnosis_gas,
                     )
