@@ -77,7 +77,7 @@ jobs:
         # We don't install -E qstrader and run legacy tests on CI as they
         # download too much data
         run: |
-          poetry install -E execution -E web-server -E qstrader -E demeter
+          poetry install -E execution -E web-server -E qstrader
 
       # Prepare .sol files for deploy_contract_with_forge() tests.
       # Legacy in-house ABIs are already shipped by eth-defi. Its in-house

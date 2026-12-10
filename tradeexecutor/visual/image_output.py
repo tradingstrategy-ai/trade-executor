@@ -46,7 +46,7 @@ def render_plotly_figure_as_image_file(
 
     logger.info(f"render_plotly_figure_as_image_file(): {type(figure)} {width}x{height}")
 
-    # Kaleido uses orjson internally and rejects pandas Timestamp values.
+    # Normalise pandas Timestamp values before passing the figure to Kaleido.
     serialisable_figure = pio.from_json(pio.to_json(figure, validate=False, remove_uids=False))
     data = serialisable_figure.to_image(format, width, height)
     assert len(data) > 0, "Rendered image data is empty"
