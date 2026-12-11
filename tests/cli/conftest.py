@@ -25,7 +25,7 @@ from eth_defi.provider.anvil import AnvilLaunch, launch_anvil
 from eth_defi.deploy import deploy_contract
 from eth_defi.trace import assert_transaction_success_with_explanation
 
-from eth_defi.token import create_token, fetch_erc20_details
+from eth_defi.token import create_token, fetch_erc20_details, reset_default_token_cache
 from eth_defi.uniswap_v2.deployment import deploy_uniswap_v2_like, UniswapV2Deployment, deploy_trading_pair
 from eth_defi.provider.multi_provider import create_multi_provider_web3
 
@@ -49,13 +49,11 @@ def anvil() -> AnvilLaunch:
 
 @pytest.fixture()
 def web3(anvil: AnvilLaunch) -> Web3:
-    """Set up the Anvil Web3 connection.
-
-    Also perform the Anvil state reset for each test.
-    """
-    web3 = create_multi_provider_web3(anvil.json_rpc_url)
-
-    return web3
+    """Use a fresh chain and clear ERC-20 metadata from earlier local chains."""
+    # Fresh Anvil chains reuse the same chain ID and deterministic addresses,
+    # even when another test deployed a different token at the same address.
+    reset_default_token_cache()
+    return create_multi_provider_web3(anvil.json_rpc_url)
 
 
 @pytest.fixture()
