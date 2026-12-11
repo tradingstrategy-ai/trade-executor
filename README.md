@@ -47,7 +47,7 @@ For Poetry, use Python `>=3.11,<3.15` and the extras that actually exist in `pyp
 ```toml
 [tool.poetry.dependencies]
 python = ">=3.11,<3.15"
-trade-executor = {git = "https://github.com/tradingstrategy-ai/trade-executor.git", extras = ["web-server", "execution", "qstrader", "demeter", "ccxt"], rev = "master" }
+trade-executor = {git = "https://github.com/tradingstrategy-ai/trade-executor.git", extras = ["web-server", "execution", "qstrader", "ccxt"], rev = "master" }
 ```
 
 Checking out from Github to make contributions:
@@ -61,7 +61,6 @@ git submodule update --init --recursive
 # - execution: infrastructure to run live strategies
 # - web-server: support webhook server of live strategy executors
 # - qstrader: still needed to run legacy unit tests
-# - demeter: LP backtesting integration
 # - ccxt: CEX exchange account balances
 poetry install --all-extras
 ```
@@ -69,13 +68,13 @@ poetry install --all-extras
 Or with pip:
 
 ```shell
-pip install -e ".[web-server,execution,qstrader,demeter,ccxt]"
+pip install -e ".[web-server,execution,qstrader,ccxt]"
 ```
 
 Or directly from Github URL:
 
 ```shell
-pip install -e "git+https://github.com/tradingstrategy-ai/trade-executor.git@master#egg=trade-executor[web-server,execution,qstrader,demeter,ccxt]"
+pip install -e "git+https://github.com/tradingstrategy-ai/trade-executor.git@master#egg=trade-executor[web-server,execution,qstrader,ccxt]"
 ```
 
 [**Limited file size by pre-commit hook**](scripts/pre-commit-sample/README.md)
