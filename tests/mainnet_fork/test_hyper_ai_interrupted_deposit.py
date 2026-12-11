@@ -3,8 +3,9 @@
 The committed state is a mechanically reduced copy of the actual pre-repair
 state. Set ``HYPER_AI_INCIDENT_STATE`` to the untouched 44 MB snapshot for the
 required full-state gate before any production repair. The HyperEVM fork is
-pinned to the failure block; only HyperCore Info/CoreWriter effects are mocked
-because Anvil cannot replay those cross-domain effects.
+pinned to the failure block. HyperCore Info/CoreWriter effects are mocked
+because Anvil cannot replay those cross-domain effects. The fixed pre-fork
+Lagoon settlement range is replayed from the verified indexed result.
 """
 
 import os
@@ -17,13 +18,16 @@ from types import SimpleNamespace
 import pytest
 from typer.testing import CliRunner
 
+from eth_defi.erc_4626.vault_protocol.lagoon.vault import LagoonVault
 from eth_defi.provider.anvil import AnvilLaunch, fund_erc20_on_anvil, launch_anvil
 from eth_defi.provider.multi_provider import create_multi_provider_web3
 from eth_defi.testing.rpc_cache import seed_foundry_rpc_cache
 from eth_defi.token import fetch_erc20_details
+from eth_defi.vault.settlement_data import VaultSettlement
 
 from tradeexecutor.cli.main import app
 from tradeexecutor.ethereum import multichain_balance
+from tradeexecutor.ethereum.lagoon import vault as lagoon_vault
 from tradeexecutor.ethereum.lagoon.vault import LagoonVaultSyncModel
 from tradeexecutor.ethereum.vault import hypercore_transit_recovery, hypercore_vault
 from tradeexecutor.ethereum.vault.hypercore_transit_recovery import HypercoreTransitBalanceSnapshot
@@ -35,6 +39,7 @@ from tradeexecutor.strategy.hypercore_data_availability import calculate_hyperco
 
 
 BLOCK = 47_080_105
+FIRST_REPLAYED_SETTLEMENT_BLOCK = 47_079_721
 PUBLIC_HYPEREVM_RPC = "https://rpc.hyperliquid.xyz/evm"
 SAFE = "0xa8F8DEbb722c6174B814b432169BF569603F673F"
 USDC = "0xb88339cb7199b77e23db6e890353e22632ba630f"
@@ -125,6 +130,23 @@ def test_interrupted_hypercore_deposit_cli(
     hashes = [tx.tx_hash for tx in trade.blockchain_transactions] + [PHASE_2, PHASE_3_FAILED]
     assert [web3.eth.get_transaction_receipt(tx_hash)["status"] for tx_hash in hashes] == [1, 1, 1, 0]
     assert token.fetch_balance_of(SAFE) == INITIAL_SAFE
+
+    original_fetch_settlements = lagoon_vault.fetch_lagoon_settlements
+
+    def fetch_incident_settlements(*, vault: LagoonVault, start_block: int, end_block: int, **kwargs) -> list[VaultSettlement]:
+        """Replay the empty pre-fork settlement range verified in HyperSync.
+
+        The verified result covers the incident vault on chain 999 from
+        47,079,721 through 47,080,105, inclusive, for SettleDeposit and
+        SettleRedeem. Continue reading any new Anvil blocks from the fork.
+        """
+        if vault.address.lower() == VAULT.lower() and FIRST_REPLAYED_SETTLEMENT_BLOCK <= start_block <= BLOCK:
+            start_block = BLOCK + 1
+            if end_block < start_block:
+                return []
+        return original_fetch_settlements(vault=vault, start_block=start_block, end_block=end_block, **kwargs)
+
+    monkeypatch.setattr(lagoon_vault, "fetch_lagoon_settlements", fetch_incident_settlements)
 
     # HyperCore's Info API is not historical on an Anvil fork. Use the saved
     # position values, with Fadorador at zero, for its read-only responses.
