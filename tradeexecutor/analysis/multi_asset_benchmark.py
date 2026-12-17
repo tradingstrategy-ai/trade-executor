@@ -1,10 +1,15 @@
 """Calculate portfolio benchmark tables for multiple assets side-by-side.
 
 """
+import datetime
+import logging
 import warnings
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from eth_defi.compat import native_datetime_utc_now
+from eth_defi.vault_report.benchmarks import fetch_crypto_prices
 from tradeexecutor.analysis.advanced_metrics import (
     AdvancedMetricsMode, calculate_advanced_metrics)
 from tradeexecutor.analysis.curve import DEFAULT_BENCHMARK_COLOURS, CurveType
@@ -18,6 +23,11 @@ from tradeexecutor.visual.equity_curve import (calculate_equity_curve,
                                                resample_returns)
 from tradingstrategy.timebucket import TimeBucket
 from tradingstrategy.types import TokenSymbol
+
+logger = logging.getLogger(__name__)
+
+#: Set this key in TradingStrategyUniverse.other_data to ("ETH" or "BTC", cache directory).
+COINBASE_BENCHMARK_KEY = "coinbase_benchmark"
 
 #: What is the priority of buy-and-hold assets to shown in the benchmarks
 DEFAULT_BENCHMARK_ASSETS = (
@@ -49,6 +59,70 @@ def _find_benchmark_pair(strategy_universe: TradingStrategyUniverse, token_symbo
     return None
 
 
+def get_benchmark_window(
+    state: State,
+    strategy_universe: TradingStrategyUniverse,
+) -> tuple[datetime.datetime | None, datetime.datetime | None, USDollarAmount | None]:
+    """Return the report start, end and any live starting equity.
+
+    A live portfolio can be funded after creation and valued between trading
+    cycles. Anchor the daily comparison to those valuations. Without a funded
+    sample there is no start price to compare against.
+    """
+    if state.backtest_data is None and COINBASE_BENCHMARK_KEY in strategy_universe.other_data:
+        samples = state.stats.portfolio
+        first = next((sample for sample in samples if sample.total_equity > 0), None)
+        if first is None:
+            return None, None, None
+        return first.calculated_at, samples[-1].calculated_at, first.total_equity
+
+    start_at, end_at = state.get_trading_time_range()
+    return start_at, end_at, None
+
+
+def _completed_days(start_at: datetime.datetime, end_at: datetime.datetime | None) -> pd.DatetimeIndex:
+    """Return UTC candle dates, excluding the current day and the report end day."""
+    today = pd.Timestamp(native_datetime_utc_now()).normalize()
+    end_day = min(pd.Timestamp(end_at).normalize(), today) if end_at is not None else today
+    return pd.date_range(pd.Timestamp(start_at).normalize(), end_day, freq="D", inclusive="left")
+
+
+def _load_coinbase_benchmark(
+    symbol: str,
+    cache_dir: Path,
+    start_at: pd.Timestamp | None,
+    end_at: pd.Timestamp | None,
+) -> pd.Series | None:
+    """Read daily USD closes for ETH or BTC, indexed by UTC candle date.
+
+    :py:func:`eth_defi.vault_report.benchmarks.fetch_crypto_prices` caches
+    each product and date range as CSV and allows five seconds per request
+    here. Omit the comparison if the cache or download cannot supply a
+    positive, finite close for every completed day.
+    """
+    if start_at is None:
+        logger.info("Skipping %s benchmark because the report start is unknown", symbol)
+        return None
+
+    days = _completed_days(start_at, end_at)
+    if len(days) < 2:
+        logger.info("Skipping %s benchmark because the report has fewer than two completed days", symbol)
+        return None
+
+    try:
+        prices = fetch_crypto_prices(symbol, days[0], days[-1], cache_dir, timeout=5)
+        if prices is not None:
+            prices = prices.reindex(days).astype(float)
+            if (np.isfinite(prices) & prices.gt(0)).all():
+                return prices
+    except (OSError, ValueError, TypeError, IndexError, KeyError) as exc:
+        logger.warning("Skipping %s benchmark because its prices could not be read: %s", symbol, exc)
+        return None
+
+    logger.warning("Skipping %s benchmark because daily closes are missing or invalid", symbol)
+    return None
+
+
 def get_benchmark_data(
     strategy_universe: TradingStrategyUniverse,
     max_count=2,
@@ -57,10 +131,12 @@ def get_benchmark_data(
     asset_colours=DEFAULT_BENCHMARK_COLOURS,
     start_at: pd.Timestamp | None = None,
     include_price_series=False,
+    end_at: pd.Timestamp | None = None,
 ) -> pd.DataFrame | tuple[pd.DataFrame, pd.DataFrame]:
-    """Get returns series of different benchmark index assets from the universe.
+    """Get returns series for benchmark assets from the universe or Coinbase.
 
-    - Assets are: BTC, ETH, MATIC
+    A universe with ``COINBASE_BENCHMARK_KEY`` uses only its configured
+    symbol, when requested. Other universes use their own trading pairs.
 
     To be used with :py:func:`compare_multiple_portfolios` and :py:func:`tradeexecutor.visual.benchmark.visualise_equity_curve_benchmark`.
 
@@ -93,7 +169,7 @@ def get_benchmark_data(
     :param interesting_assets:
         Choose to benchmark from these.
 
-        We also check for wrapped token symbol varients.
+        Pair lookup also supports wrapped tokens.
 
     :param cumulative_with_initial_cash:
         Get cumulative returns instead of daily returns.
@@ -105,24 +181,31 @@ def get_benchmark_data(
 
         Changes return type.
 
+    :param start_at:
+        Report start in naive UTC. Required for Coinbase comparisons.
+
+    :param end_at:
+        Report end in naive UTC. Only used for Coinbase daily benchmarks.
+
     :return:
         DataFrame with returns series for each asset.
 
         Each series has colour and name metadata added to the `series.attr`.
     """
 
-    benchmark_assets = {}
-
-    # Get the trading pair ids for the assets we want to compare
-    for asset in interesting_assets:
-        pair = _find_benchmark_pair(strategy_universe, asset)
-        if not pair:
-            continue
-        # Handle WETH -> ETH
-        unwrapped_name = asset[1:] if asset.startswith("W") else asset
-        benchmark_assets[unwrapped_name] = pair
-        if len(benchmark_assets) >= max_count:
-            break
+    benchmark_assets: dict[str, TradingPairIdentifier | None] = {}
+    if COINBASE_BENCHMARK_KEY in strategy_universe.other_data:
+        symbol, cache_dir = strategy_universe.other_data[COINBASE_BENCHMARK_KEY]
+        if symbol in interesting_assets and max_count > 0:
+            benchmark_assets[symbol] = None
+    else:
+        for asset in interesting_assets:
+            pair = _find_benchmark_pair(strategy_universe, asset)
+            if pair:
+                unwrapped_name = asset[1:] if asset.startswith("W") else asset
+                benchmark_assets[unwrapped_name] = pair
+                if len(benchmark_assets) >= max_count:
+                    break
 
     df = pd.DataFrame()
 
@@ -143,21 +226,28 @@ def get_benchmark_data(
         candle_source = strategy_universe.data_universe.candles
         candle_source_freq = strategy_universe.data_universe.time_bucket
 
-    assert candle_source, f"Could not find daily or shorter candles to calculate daily returns for benchmark data indexes.\n" \
-                          f"Candle time bucket: {strategy_universe.data_universe.time_bucket}\n" \
-                          f"Stop-loss candle time bucket: {strategy_universe.backtest_stop_loss_time_bucket}\n"
-
     price_data = pd.DataFrame()
     for name, pair in benchmark_assets.items():
-
-        pair_data = candle_source.get_candles_by_pair(pair.internal_id)
-        if pair_data is not None:
-            price_series = pair_data["close"]
+        if pair is None:
+            price_series = _load_coinbase_benchmark(
+                name, cache_dir, start_at, end_at or strategy_universe.data_load_end_at,
+            )
+            if price_series is None:
+                continue
+            price_freq = TimeBucket.d1
         else:
-            continue
-
-        if start_at:
-            price_series = price_series.loc[start_at:]
+            assert candle_source, (
+                "Could not find daily or shorter candles for the benchmark. "
+                f"Candle time bucket: {strategy_universe.data_universe.time_bucket}. "
+                f"Stop-loss candle time bucket: {strategy_universe.backtest_stop_loss_time_bucket}."
+            )
+            pair_data = candle_source.get_candles_by_pair(pair.internal_id)
+            if pair_data is None:
+                continue
+            price_series = pair_data["close"]
+            if start_at:
+                price_series = price_series.loc[start_at:]
+            price_freq = candle_source_freq
 
         price_data[name] = price_series
 
@@ -167,18 +257,21 @@ def get_benchmark_data(
         else:
             index_fixed_series = price_series
 
-        if candle_source_freq == TimeBucket.d1:
+        if price_freq == TimeBucket.d1:
             daily_returns = index_fixed_series.pct_change()
+            if pair is None:
+                daily_returns.iloc[0] = 0.0
+        elif price_freq < TimeBucket.d1:
+            daily_returns = index_fixed_series.resample("D").ffill().pct_change()
         else:
-            if candle_source_freq < TimeBucket.d1:
-                daily_returns = index_fixed_series.resample("D").ffill().pct_change()
-                # daily_returns = resample_returns(index_fixed_series.pct_change(), freq="D")
-            else:
-                raise NotImplementedError("Cannot correctly fill in the data")
+            raise NotImplementedError("Cannot correctly fill in the data")
 
         if cumulative_with_initial_cash:
             cumulative_returns = (1 + daily_returns).cumprod()
             equity_curve = cumulative_returns * cumulative_with_initial_cash
+            if pair is None:
+                # A daily close becomes observable at the next UTC midnight.
+                equity_curve.index = equity_curve.index + pd.Timedelta(days=1)
 
             # Merge df and equity_curve_df with an outer join
             # since indexes can differ
@@ -281,8 +374,9 @@ def compare_strategy_backtest_to_multiple_assets(
 ) -> pd.DataFrame:
     """Backtest comparison of strategy against buy and hold assets.
 
-    - Benchmark start is set to the timestamp when the strategy marked itself being ready,
-      see :py:meth:`State.mark_ready`.
+    Backtests start at :py:meth:`State.mark_ready` when available.
+    Live Coinbase comparisons use the first funded valuation. Subsequent
+    deposits and withdrawals still affect raw equity returns.
 
     :param state:
         Needed to extract the trust decidable backtesting range
@@ -300,10 +394,13 @@ def compare_strategy_backtest_to_multiple_assets(
         if strategy_universe.data_universe.time_bucket >= TimeBucket.d7:
             print("Some of the performance metrics might be incorrect for the strategy, because the trading time frame is longer than 1 day")
 
-    # Get daily returns
+    start_at, end_at, live_equity = get_benchmark_window(state, strategy_universe) if state else (None, None, None)
     if returns is None:
         assert state, "State must be given if no returns are given"
         equity = calculate_equity_curve(state)
+        if live_equity is not None:
+            # Exclude the initial deposit from percentage returns.
+            equity = equity.loc[start_at:]
         returns = calculate_returns(equity)
 
     daily_returns = resample_returns(returns, "D")
@@ -315,11 +412,7 @@ def compare_strategy_backtest_to_multiple_assets(
             last_trade = all_trades[-1]
             daily_returns = daily_returns.loc[first_trade.executed_at : last_trade.executed_at]
             start_at = daily_returns.index[0]
-            end_at = daily_returns.index[-1]
-    elif state is not None:
-        start_at, end_at = state.get_trading_time_range()
-    else:
-        start_at = end_at = None
+            end_at = daily_returns.index[-1] + pd.Timedelta(days=1)
 
     benchmarks, price_data = get_benchmark_data(
         strategy_universe,
@@ -327,11 +420,20 @@ def compare_strategy_backtest_to_multiple_assets(
         include_price_series=True,
         start_at=start_at,
         interesting_assets=interesting_assets,
+        end_at=end_at,
     )
 
-    portfolios = pd.DataFrame(
-        {"Strategy": daily_returns}
-    )
+    if COINBASE_BENCHMARK_KEY in strategy_universe.other_data:
+        # Keep the strategy period the same even if Coinbase is unavailable.
+        if start_at is not None and end_at is not None:
+            days = _completed_days(start_at, end_at)
+            daily_returns = daily_returns.loc[daily_returns.index.intersection(days)]
+            start_at = pd.Timestamp(start_at).normalize()
+        if len(daily_returns) < 2:
+            # QuantStats cannot annualise a single daily observation.
+            return pd.DataFrame({"Strategy": {"Daily observations": len(daily_returns)}})
+
+    portfolios = pd.DataFrame({"Strategy": daily_returns})
 
     table = compare_multiple_portfolios(
         portfolios=portfolios,
@@ -344,7 +446,7 @@ def compare_strategy_backtest_to_multiple_assets(
     end_price = {"Strategy": pd.NA}
     diff = {"Strategy": pd.NA}
     multiplier = {"Strategy": pd.NA}
-    first_price_at = {"Strategy": pd.Timestamp(state.get_trading_time_range()[0]) if state else pd.NA}
+    first_price_at = {"Strategy": pd.Timestamp(start_at) if start_at is not None else pd.NA}
     price_freq = {"Strategy": pd.NA}
     for asset_name, price_series in price_data.items():
         start_price[asset_name] = price_series.iloc[0]

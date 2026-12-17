@@ -32,7 +32,7 @@ def test_verified_snapshot_with_sparse_four_hour_data(
     """Read the verified receipt's sparse prices and TVL without midnight leakage.
 
     1. Download a version-checked private parquet with four-hour observations.
-    2. Replace the ordinary shared cache and load through the real vault loader.
+    2. Load the snapshot without using the shared cache or any DEX endpoints.
     3. Verify daily OHLC/TVL use only pre-slot data and survive missing samples.
     """
     # 1. Only HTTP and metadata discovery are substituted: paid network data
@@ -60,14 +60,18 @@ def test_verified_snapshot_with_sparse_four_hour_data(
         VaultDataset.vault_prices, expected_etag="receipt-version", destination=tmp_path / "private" / "prices.parquet",
     )
 
-    # 2. The normal cache contains completely different prices. Passing an
-    # explicit snapshot must bypass that cache and any additional HTTP request.
+    # 2. Load the snapshot without using the shared cache or any DEX endpoints.
     cached = data_client.get_cached_path(VaultDataset.vault_prices)
     cached.parent.mkdir(parents=True, exist_ok=True)
     raw.assign(share_price=999.0, total_assets=999999.0).to_parquet(cached)
     transport = SimpleNamespace(requests=None, get_cached_file_path=lambda filename, cache_path=None: tmp_path / filename)
     client = Client(None, transport)
-    client.fetch_exchange_universe = lambda: ExchangeUniverse({})
+    # Fail immediately if a vault-only load still depends on retired DEX endpoints.
+    no_dex_requests = Mock(side_effect=AssertionError("Vault-only loader requested DEX data"))
+    client.fetch_exchange_universe = no_dex_requests
+    client.fetch_pair_universe = no_dex_requests
+    client.fetch_candles_by_pair_ids = no_dex_requests
+    client.fetch_tvl_by_pair_ids = no_dex_requests
     monkeypatch.setattr(trading_strategy_universe, "create_vault_data_client", lambda *args: data_client)
     monkeypatch.setattr(trading_strategy_universe, "load_multiple_vaults", lambda *args, **kwargs: (
         [], pd.DataFrame([{"chain_id": 9999, "address": address, "pair_id": 1}]),
@@ -79,7 +83,7 @@ def test_verified_snapshot_with_sparse_four_hour_data(
         client=client,
         execution_context=ExecutionContext(ExecutionMode.unit_testing_trading),
         time_bucket=TimeBucket.d1,
-        pairs=pd.DataFrame(columns=["dex_type", "exchange_id", "pair_id"]),
+        pairs=[],
         universe_options=UniverseOptions(
             history_period=datetime.timedelta(days=30),
             end_at=slot - datetime.timedelta(microseconds=1),
@@ -103,6 +107,7 @@ def test_verified_snapshot_with_sparse_four_hour_data(
     assert prices.index.max() == pd.Timestamp("2026-09-21")
     assert not prices.forward_filled.any()
     assert not prices.close.isna().any()
+    no_dex_requests.assert_not_called()
     data_client.session.get.assert_called_once()
     assert stale_history_logger.call_args.kwargs["min_tvl"] == 7500
     assert stale_history_logger.call_args.kwargs["held_vault_addresses"] == frozenset({address})

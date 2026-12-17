@@ -2,12 +2,11 @@
 
 import pandas as pd
 
-from plotly.graph_objects import Figure
 from tradeexecutor.analysis.multi_asset_benchmark import (
-    DEFAULT_BENCHMARK_ASSETS, compare_strategy_backtest_to_multiple_assets,
-    get_benchmark_data)
+    DEFAULT_BENCHMARK_ASSETS,
+    compare_strategy_backtest_to_multiple_assets,
+)
 from tradeexecutor.strategy.chart.definition import ChartInput
-from tradeexecutor.visual.benchmark import visualise_equity_curve_benchmark
 
 
 EXTENDED_PERFORMANCE_METRICS = [
@@ -23,24 +22,14 @@ EXTENDED_PERFORMANCE_METRICS = [
 def performance_metrics(
     input: ChartInput,
     max_benchmark_count=4,
-    benchmark_token_symbols: list[str]=None,
-) -> Figure:
-    """Render performance metrics table.
+    benchmark_token_symbols: list[str] | None = None,
+) -> pd.DataFrame:
+    """Compare daily strategy returns with the requested benchmark assets.
 
-    - Render the backtesting or live trade equity curve based on the state
-
-    :param max_benchmark_count:
-        Max number of benchmark assets
-
-    :param benchmark_token_symbols:
-        What tokens we wish to show in the equity curve as a benchmark.
-
-        Must have a corresponding price data loaded in the strategy universe.
-
-    :return:
-        Equity curve figure
+    Use the configured daily benchmark or prices from the strategy universe.
+    The table contains one column per available series, up to
+    ``max_benchmark_count`` benchmarks plus the strategy.
     """
-
     state = input.state
     strategy_universe = input.strategy_universe
 
