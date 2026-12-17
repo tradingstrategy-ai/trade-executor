@@ -2690,13 +2690,9 @@ def load_partial_data(
         The candle time frame.
 
     :param pairs:
-
-        List of trading pair tickers.
-
-        Can be
-
-        - Human-readable descriptions, see :py:attr:`tradingstrategy.pair.HumanReadableTradingPairDescription`.
-        - Direct :py:class:`pandas.DataFrame` of pairs.
+        Pass :py:attr:`tradingstrategy.pair.HumanReadableTradingPairDescription`
+        entries or a prefiltered :py:class:`pandas.DataFrame`. For vault-only
+        loads, pass ``pairs=[]`` and supply ``vaults`` to skip DEX requests.
 
     :param lending_resserves:
         Lending reserves for which you want to download the data.
@@ -2924,11 +2920,15 @@ def load_partial_data(
             assert vault_history_source in ("none", "bundled"), "vault_bundled_price_data cannot be combined with Trading Strategy website vault history"
             effective_vault_history_source = "bundled"
 
-        exchange_universe = client.fetch_exchange_universe()
-
-        if isinstance(pairs, pd.DataFrame):
+        if len(pairs) == 0 and vaults is not None:
+            # Vault exchanges and pairs are added below from vault metadata.
+            filtered_pairs_df = pd.DataFrame()
+            our_pair_ids = set()
+            our_exchange_universe = ExchangeUniverse.from_collection([])
+        elif isinstance(pairs, pd.DataFrame):
             # Prefiltered pairs
             assert len(pairs) > 0 or vaults is not None, "The passed in pairs dataframe was empty"
+            exchange_universe = client.fetch_exchange_universe()
 
             # Skip vault data (ERC-4626 and Hypercore) as it is loaded
             # separately via vault-specific data pipelines
@@ -2948,6 +2948,7 @@ def load_partial_data(
 
         else:
             # Load and filter pairs
+            exchange_universe = client.fetch_exchange_universe()
             pairs_df = client.fetch_pair_universe().to_pandas()
 
             # We do not build the pair index here,
@@ -2970,7 +2971,7 @@ def load_partial_data(
 
         assert our_pair_ids or vaults is not None, "Need at least one DEX trading pair or vault"
 
-        if pair_extra_metadata:
+        if pair_extra_metadata and not filtered_pairs_df.empty:
             # Load token tax data
             filtered_pairs_df = filtered_pairs_df.copy()
             filtered_pairs_df = add_base_quote_address_columns(filtered_pairs_df)

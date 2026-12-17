@@ -1,3 +1,4 @@
+- Skip DEX data requests for vault-only universes. Allow an optional daily Coinbase benchmark in equity charts and performance tables (2026-12-17).
 - Refuse live vault deposits before budgeting when the vault's own preflight (pause, closure, allow-list, capacity, pending request) or the Lagoon Safe's guard would reject them, with `PositionManager.check_vault_deposit()`, and warn when vault metadata disagrees with live state (2026-12-10).
 - Add a buy-only round-trip vault gas budget to AlphaModel with phase-aware parking support. Keep the final cash-sizing check, preserve eligible trims and record refusal reasons. For budgets that price sells, quote sub-threshold close targets as full redemptions (2026-12-08).
 - Show open position age and portfolio allocation correctly in Discord position status messages (2026-12-08).

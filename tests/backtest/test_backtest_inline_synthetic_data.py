@@ -4,7 +4,10 @@
 import logging
 import random
 import datetime
+from pathlib import Path
+from types import SimpleNamespace
 from typing import List, Dict
+from unittest.mock import Mock
 
 import pytest
 
@@ -12,7 +15,8 @@ import pandas as pd
 from packaging import version
 from pandas_ta.overlap import ema
 
-from tradeexecutor.analysis.multi_asset_benchmark import compare_strategy_backtest_to_multiple_assets, get_benchmark_data
+from tradeexecutor.analysis import multi_asset_benchmark
+from tradeexecutor.analysis.multi_asset_benchmark import COINBASE_BENCHMARK_KEY, compare_strategy_backtest_to_multiple_assets, get_benchmark_data
 from tradeexecutor.analysis.trade_analyser import build_trade_analysis, expand_timeline, expand_timeline_raw, TimelineRowStylingMode, TradeAnalysis, TradeSummary
 from tradeexecutor.backtest.backtest_runner import run_backtest_inline
 from tradeexecutor.cli.log import setup_pytest_logging
@@ -30,10 +34,13 @@ from tradeexecutor.state.trade import TradeExecution
 from tradeexecutor.strategy.pricing_model import PricingModel
 from tradeexecutor.strategy.pandas_trader.position_manager import PositionManager
 from tradeexecutor.state.state import State
+from tradeexecutor.state.statistics import PortfolioStatistics
 from tradingstrategy.universe import Universe
 from tradingstrategy.chain import ChainId
 from tradingstrategy.timebucket import TimeBucket
 from tradeexecutor.strategy.cycle import CycleDuration
+from tradeexecutor.strategy.chart.standard.equity_curve import equity_curve
+from tradeexecutor.strategy.chart.standard.performance_metrics import performance_metrics
 from tradeexecutor.strategy.reserve_currency import ReserveCurrency
 from tradeexecutor.strategy.strategy_type import StrategyType
 from tradeexecutor.strategy.default_routing_options import TradeRouting
@@ -690,34 +697,19 @@ def test_benchmark_synthetic_trading_portfolio(
 
 def test_compare_portfolios(
     backtest_result: tuple[State, TradingStrategyUniverse, dict],
-    summary: TradeSummary
-):
-    """Compare multiple portfolios or return series."""
+    summary: TradeSummary,
+) -> None:
+    """Keep the original pair-based comparison for unconfigured strategies.
 
-    state, universe, debug_dump = backtest_result
-    df = compare_strategy_backtest_to_multiple_assets(
-        state,
-        universe,
-    )
-    assert len(df.columns) == 2
-    assert df.columns[0] == "Strategy"
-    assert df.columns[1] == "ETH"
+    1. Compare the synthetic backtest with its own pairs.
+    2. Verify that ETH still appears beside the strategy.
+    """
+    # 1. Compare the synthetic backtest with its own pairs.
+    state, universe, _ = backtest_result
+    df = compare_strategy_backtest_to_multiple_assets(state, universe)
 
-
-def test_compare_portfolios(
-    backtest_result: tuple[State, TradingStrategyUniverse, dict],
-    summary: TradeSummary
-):
-    """Compare multiple portfolios or return series."""
-
-    state, universe, debug_dump = backtest_result
-    df = compare_strategy_backtest_to_multiple_assets(
-        state,
-        universe,
-    )
-    assert len(df.columns) == 2
-    assert df.columns[0] == "Strategy"
-    assert df.columns[1] == "ETH"
+    # 2. Verify that ETH still appears beside the strategy.
+    assert df.columns.to_list() == ["Strategy", "ETH"]
 
 
 def test_visualise_comparison(
@@ -742,3 +734,114 @@ def test_visualise_comparison(
 
     assert len(fig.data) == 2
 
+
+def test_coinbase_daily_benchmark(
+    backtest_result: tuple[State, TradingStrategyUniverse, dict],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Keep strategy reports usable if the optional Coinbase comparison fails.
+
+    1. Configure daily ETH closes that extend beyond the report period.
+    2. Verify both reports use only the completed days in that period.
+    3. Include the last trading day when clipping the report to trades.
+    4. Render the strategy alone when the price feed is missing or incomplete.
+    """
+    # 1. Configure daily ETH closes that extend beyond the report period.
+    state, strategy_universe, _ = backtest_result
+    universe = strategy_universe.clone()
+    universe.other_data[COINBASE_BENCHMARK_KEY] = ("ETH", tmp_path)
+    start_at, end_at = map(pd.Timestamp, state.get_trading_time_range())
+    days = pd.date_range(start_at.normalize(), end_at.normalize(), inclusive="left")
+    prices = pd.Series(100.0 + pd.RangeIndex(len(days) + 1), index=days.append(pd.DatetimeIndex([end_at.normalize()])))
+    # Fixed closes keep returns reproducible without a Coinbase connection.
+    fetch_prices = Mock(return_value=prices)
+    monkeypatch.setattr(multi_asset_benchmark, "fetch_crypto_prices", fetch_prices)
+    chart_input = SimpleNamespace(state=state, strategy_universe=universe)
+
+    # 2. Verify both reports use only the completed days in that period.
+    table = performance_metrics(chart_input)
+    figure = equity_curve(chart_input, benchmark_token_symbols=["ETH"])
+    assert table.columns.to_list() == ["Strategy", "ETH"]
+    assert float(table.loc["End price", "ETH"]) == pytest.approx(prices.loc[days[-1]])
+    benchmark = next(trace for trace in figure.data if trace.name == "ETH")
+    assert pd.Timestamp(benchmark.x[-1]) == end_at.normalize()
+    assert benchmark.y[-1] == pytest.approx(state.portfolio.get_initial_cash() * prices.loc[days[-1]] / prices.iloc[0])
+    assert fetch_prices.call_count == 2
+    fetch_prices.assert_called_with("ETH", days[0], days[-1], tmp_path, timeout=5)
+
+    # 3. Include the last trading day when clipping the report to trades.
+    clipped = compare_strategy_backtest_to_multiple_assets(state, universe, clip_to_trades=True)
+    last_trade = list(state.portfolio.get_all_trades())[-1]
+    last_day = pd.Timestamp(last_trade.executed_at).normalize()
+    assert fetch_prices.call_args.args[2] == last_day
+    assert float(clipped.loc["End price", "ETH"]) == prices.loc[last_day]
+
+    # 4. Render the strategy alone when the price feed is missing or incomplete.
+    fetch_prices.return_value = None
+    strategy_only = performance_metrics(chart_input)
+    assert strategy_only.columns.to_list() == ["Strategy"]
+    assert strategy_only.loc["End Period", "Strategy"] == table.loc["End Period", "Strategy"]
+    assert "ETH" not in [trace.name for trace in equity_curve(chart_input).data]
+    fetch_prices.return_value = prices.drop(days[-1])
+    assert performance_metrics(chart_input).columns.to_list() == ["Strategy"]
+    fetch_prices.reset_mock()
+    assert get_benchmark_data(universe, start_at=days[0], end_at=days[1]).empty
+    assert get_benchmark_data(universe, start_at=days[0], end_at=days[-1], interesting_assets=["BTC"]).empty
+    fetch_prices.assert_not_called()
+
+
+def test_coinbase_live_benchmark(
+    backtest_result: tuple[State, TradingStrategyUniverse, dict],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Compare ETH over the funded lifetime of a weekly strategy.
+
+    1. Skip the benchmark until the first deposit.
+    2. Fund the strategy after ETH doubles and value it beyond the last trading cycle.
+    3. Check both reports through the last completed day.
+    """
+    # 1. Skip the benchmark until the first deposit.
+    _, strategy_universe, _ = backtest_result
+    universe = strategy_universe.clone()
+    universe.other_data[COINBASE_BENCHMARK_KEY] = ("ETH", tmp_path)
+    days = pd.date_range("2025-01-01", periods=35)
+    state = State(
+        name="Weekly vault",
+        created_at=days[0],
+        last_open_positions_cycle_at=days[28],
+        last_updated_at=days[-1],
+    )
+    chart_input = SimpleNamespace(state=state, strategy_universe=universe)
+    prices = pd.Series([50.0] + [100.0 + i for i in range(len(days) - 1)], index=days)
+    # Fixed closes keep returns reproducible without a Coinbase connection.
+    fetch_prices = Mock(return_value=prices)
+    monkeypatch.setattr(multi_asset_benchmark, "fetch_crypto_prices", fetch_prices)
+    assert not equity_curve(chart_input).data
+    state.stats.portfolio.append(PortfolioStatistics(calculated_at=days[0], total_equity=0.0))
+    assert "ETH" not in [trace.name for trace in equity_curve(chart_input).data]
+    assert performance_metrics(chart_input).columns.to_list() == ["Strategy"]
+    fetch_prices.assert_not_called()
+
+    # 2. Fund the strategy after ETH doubles and value it beyond the last trading cycle.
+    for i, day in enumerate(days[1:]):
+        state.stats.portfolio.append(PortfolioStatistics(
+            calculated_at=day + datetime.timedelta(hours=12),
+            total_equity=1000.0 + i + i % 2 * 3,
+        ))
+
+    # 3. Check both reports through the last completed day.
+    figure = equity_curve(chart_input)
+    benchmark = next(trace for trace in figure.data if trace.name == "ETH")
+    assert pd.Timestamp(benchmark.x[0]) == days[2]
+    assert benchmark.y[0] == pytest.approx(1000)
+    assert pd.Timestamp(benchmark.x[-1]) == days[-1]
+    assert benchmark.y[-1] == pytest.approx(1320)
+    table = performance_metrics(chart_input)
+    assert table.loc["End Period"].to_list() == [str(days[-2].date())] * 2
+    assert float(table.loc["Start price", "ETH"]) == 100
+    assert float(table.loc["End price", "ETH"]) == 132
+    assert table.loc["Benchmark start", "Strategy"] == table.loc["Benchmark start", "ETH"] == days[1]
+    assert fetch_prices.call_count == 2
+    fetch_prices.assert_called_with("ETH", days[1], days[-2], tmp_path, timeout=5)
