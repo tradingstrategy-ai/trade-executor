@@ -8,6 +8,7 @@ from tradeexecutor.state.identifier import TradingPairIdentifier
 from tradeexecutor.state.size_risk import SizeRisk
 from tradeexecutor.state.types import USDollarAmount, TokenAmount, USDollarPrice, AnyTimestamp
 from tradeexecutor.strategy.pricing_model import PricingModel
+from tradeexecutor.strategy.recorder.recorder import DecisionRecorder
 from tradeexecutor.strategy.routing import RoutingModel
 from tradeexecutor.strategy.size_risk_model import SizeRiskModel, SizingType
 from tradingstrategy.candle import CandleSampleUnavailable
@@ -46,15 +47,22 @@ class BaseTVLSizeRiskModel(SizeRiskModel):
         pricing_model: PricingModel,
         per_trade_cap: Percent = UNLIMITED_CAP,
         per_position_cap: Percent = UNLIMITED_CAP,
+        *,
+        recorder: DecisionRecorder | None = None,
     ):
-        """
+        """Configure the caps and optional live decision recorder.
 
         :param per_trade_cap:
-            Maximum US dollar value of a single trade, or unlimited.
+            Fraction of pool liquidity available for a trade.
+        :param per_position_cap:
+            Fraction of pool liquidity available for a position.
+        :param recorder:
+            Active live decision recorder for sizing evidence.
         """
         self.pricing_model = pricing_model
         self.per_trade_cap = per_trade_cap
         self.per_position_cap = per_position_cap
+        self.recorder = recorder
 
     def get_pair_cap(self, pair: TradingPairIdentifier, sizing_type: SizingType) -> Percent:
         """Get cap for an individual trade for a pair.
@@ -139,6 +147,9 @@ class BaseTVLSizeRiskModel(SizeRiskModel):
     ) -> SizeRisk:
         """Calculate maximum position size we can take on the pool.
 
+        When recording is enabled, capture the effective TVL and fractional
+        cap at the sizing step. These values identify the liquidity constraint.
+
         :param check_price:
             Backtest workaround.
 
@@ -166,6 +177,15 @@ class BaseTVLSizeRiskModel(SizeRiskModel):
             "tvl": tvl,
             "cap_pct": cap_pct,
         }
+        if self.recorder is not None:
+            # A missing buy price can reduce the usable TVL to zero even
+            # when the preceding liquidity read returned a positive value.
+            self.recorder.record(
+                "calculation",
+                "sizing_pool_cap",
+                {"tvl_usd": tvl, "cap_pct": cap_pct},
+                pair_key=(pair.pool_address or pair.base.address).lower(),
+            )
         return SizeRisk(
             timestamp=timestamp,
             sizing_type=SizingType.hold,
@@ -184,11 +204,10 @@ class BaseTVLSizeRiskModel(SizeRiskModel):
 
 
 class USDTVLSizeRiskModel(BaseTVLSizeRiskModel):
-    """Estimate the trade size based historical USD TVL values.
+    """Size trades and positions from pool liquidity in US dollars.
 
-    - Fast as we have preprocessed data available
-
-    - Some tokens may spoof this value and give unrealistic sizes
+    Live strategies can record the value returned by each sizing lookup.
+    Historical lookups usually use preprocessed market data.
     """
 
     def __init__(
@@ -197,6 +216,7 @@ class USDTVLSizeRiskModel(BaseTVLSizeRiskModel):
         per_trade_cap: Percent = UNLIMITED_CAP,
         per_position_cap: Percent = UNLIMITED_CAP,
         missing_tvl_placeholder_usd: USDollarAmount = None,
+        recorder: DecisionRecorder | None = None,
     ):
         """Create size-risk model.
 
@@ -209,27 +229,43 @@ class USDTVLSizeRiskModel(BaseTVLSizeRiskModel):
         :param per_position_cap:
             How many % of pool TVL on trade can be
 
-        :parma missing_tvl_placeholder_usd:
+        :param missing_tvl_placeholder_usd:
             If we do not have TVL data available, use this value as a fixed US value placeholder.
 
             E.g. set to `250_000` to assume all unknown pools to have 250k TVL at any point of time.
+        :param recorder:
+            Active live decision recorder supplied by the strategy. Normally
+            absent in backtests and in strategies without input recording.
         """
         super().__init__(
             pricing_model,
             per_trade_cap,
-            per_position_cap
+            per_position_cap,
+            recorder=recorder,
         )
         self.missing_tvl_placeholder = missing_tvl_placeholder_usd
 
     def get_tvl(self, timestamp: AnyTimestamp, pair: TradingPairIdentifier) -> USDollarAmount:
-        """Read the TVL from the underlying pricing model."""
+        """Return the pool TVL in USD used by the size risk model.
+
+        :param timestamp:
+            Logical decision time passed to the pricing model.
+        :param pair:
+            Pool whose liquidity limits the position or trade.
+        :return:
+            USD liquidity from pricing or the configured fallback value.
+        :raises TVLReadError:
+            A pricing lookup failed and no placeholder was configured.
+        """
 
         exc = None
+        provenance = "pricing_model"
         try:
             tvl = self.pricing_model.get_usd_tvl(timestamp, pair)
         except LiquidityDataUnavailable as e:
             if self.missing_tvl_placeholder is not None:
                 tvl = self.missing_tvl_placeholder
+                provenance = "configured_placeholder"
             else:
                 tvl = None
                 exc = e
@@ -245,6 +281,16 @@ class USDTVLSizeRiskModel(BaseTVLSizeRiskModel):
                 raise TVLReadError(msg) from exc
             else:
                 raise AssertionError(msg)
+        if self.recorder is not None:
+            # The pricing interface supplies no source timestamp.
+            # The recorder timestamps this read independently of the slot.
+            self.recorder.record(
+                "input",
+                "sizing_pool_tvl",
+                tvl,
+                pair_key=(pair.pool_address or pair.base.address).lower(),
+                provenance=provenance,
+            )
         return tvl
 
 

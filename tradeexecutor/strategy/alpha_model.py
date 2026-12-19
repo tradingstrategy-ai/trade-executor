@@ -29,6 +29,7 @@ from tradeexecutor.strategy.execution_context import ExecutionContext
 from tradeexecutor.strategy.no_trade_band import NoTradeBandPolicy
 from tradeexecutor.strategy.pandas_trader.position_manager import \
     HypercorePositionReductionPlan, PositionManager
+from tradeexecutor.strategy.recorder.recorder import DecisionRecorder
 from tradeexecutor.strategy.vault_closure import can_interact_with_vault
 from tradeexecutor.strategy.vault_gas import (
     VaultGasBudget,
@@ -962,6 +963,13 @@ class AlphaModel:
             # the base pricing model always reports can_redeem=True, and live
             # redemption checks may do RPC we can skip for pinned positions.
             if position.has_pending_vault_settlement():
+                if getattr(position_manager, "recorder", None) is not None:
+                    position_manager.record_vault_redemption_check(
+                        position,
+                        caller="alpha_model",
+                        stage=RedemptionCheckStage.carry_forward,
+                        result=None,
+                    )
                 held_value = position.get_value()
                 pinned_value = held_value + position.get_vault_settlement_pending_value()
                 signal = self.raw_signals.get(position.pair.internal_id)
@@ -1426,13 +1434,30 @@ class AlphaModel:
         *,
         stage: RedemptionCheckStage,
     ) -> RedemptionCheckResult:
-        """Run the pricing-model redemption check for a position."""
-        return position_manager.pricing_model.check_redemption(
+        """Check withdrawal eligibility and record the result if enabled.
+
+        :param position_manager:
+            Supplies the existing pricing model and optional decision recorder.
+        :param position:
+            Holding whose withdrawal limit the alpha model needs.
+        :param stage:
+            Decision stage consuming the result.
+        :return:
+            The pricing model's original eligibility result and USD limits.
+        """
+        result = position_manager.pricing_model.check_redemption(
             self.timestamp,
             position.pair,
             stage=stage,
             position=position,
         )
+        # Record allowed and partially capped results as well as refusals.
+        # Repeated checks may differ before the model emits its final signal.
+        if getattr(position_manager, "recorder", None) is not None:
+            position_manager.record_vault_redemption_check(
+                position, caller="alpha_model", stage=stage, result=result,
+            )
+        return result
 
     def _mark_signal_cannot_redeem(
         self,
@@ -2170,6 +2195,8 @@ class AlphaModel:
         portfolio: Portfolio,
         portfolio_pairs: list[TradingPairIdentifier] | None=None,
         ignore_credit=True,
+        *,
+        recorder: DecisionRecorder | None = None,
     ):
         """Update the old weights of the last strategy cycle to the alpha model.
 
@@ -2184,6 +2211,10 @@ class AlphaModel:
 
         :param ignore_credit:
             Automatically ignore credit/vault yield positions.
+        :param recorder:
+            Active decision recorder. Records the USD value of each position
+            included in the old weights, with its valuation time and state
+            reference. Backtests normally leave this unset.
         """        
         # open positions we consider part of the alpha model: 
         # - exclude non-vault positions
@@ -2220,6 +2251,16 @@ class AlphaModel:
                 value,
                 position.pair,
             )
+            if recorder is not None:
+                # Record the same value that reached set_old_weight, including
+                # committed settlement capital and holdings being closed.
+                recorder.record(
+                    "input",
+                    "sizing_position_equity",
+                    {"equity_usd": value, "valuation_at": position.last_pricing_at},
+                    pair_key=(position.pair.pool_address or position.pair.base.address).lower(),
+                    state_refs=[{"position_id": position.position_id}],
+                )
 
     def calculate_weight_diffs(self) -> Dict[PairInternalId, float]:
         """Calculate how much % asset weight has changed between strategy cycles.
