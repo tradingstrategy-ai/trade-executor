@@ -9,7 +9,9 @@ import hashlib
 import inspect
 import json
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 from tradingstrategy.chain import ChainId
@@ -46,6 +48,9 @@ REQUIRE_KNOWN_PROTOCOL = True
 TRACKED_PERIODS = ("1M", "3M", "1Y")
 
 CACHE_DIR = Path.home() / ".cache" / "indicators"
+
+#: Local cache override for one archive-backed universe build.
+_cache_dir_override: ContextVar[Path | None] = ContextVar("hyperliquid_vault_cache_dir", default=None)
 
 #: Bump this whenever cache invalidation needs to cover a new policy dimension.
 CURATOR_POLICY_VERSION = 2
@@ -102,8 +107,29 @@ def _make_cache_key(min_tvl: float, top_n: int | None, min_age: float, sort_peri
     return f"tvl{int(min_tvl)}-{top_part}-age{min_age}-sort{sort_period}{closed_part}-cur{_curator_fingerprint()}"
 
 
+@contextmanager
+def use_hyperliquid_vault_cache(cache_dir: Path) -> Iterator[None]:
+    """Use a separate candidate cache for the enclosed universe build.
+
+    An archive replay can scope this directory to its metadata digest.
+    All curator cache reads and writes stay in that directory.
+
+    :param cache_dir:
+        Directory for cache entries owned by the caller.
+    """
+    token = _cache_dir_override.set(cache_dir)
+    try:
+        yield
+    finally:
+        _cache_dir_override.reset(token)
+
+
 def _cache_path(cache_key: str) -> Path:
-    return CACHE_DIR / f"vault-universe-{cache_key}.json"
+    """Resolve the candidate cache for the current universe build."""
+    cache_dir = _cache_dir_override.get()
+    if cache_dir is None:
+        cache_dir = CACHE_DIR
+    return cache_dir / f"vault-universe-{cache_key}.json"
 
 
 def _load_cache(cache_key: str) -> list[tuple[ChainId, str]] | None:
@@ -118,9 +144,10 @@ def _load_cache(cache_key: str) -> list[tuple[ChainId, str]] | None:
 
 def _save_cache(cache_key: str, vaults: list[tuple[ChainId, str]]) -> None:
     """Save vault universe to cache."""
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    path = _cache_path(cache_key)
+    path.parent.mkdir(parents=True, exist_ok=True)
     data = [{"chain_id": chain_id.value, "address": address} for chain_id, address in vaults]
-    with _cache_path(cache_key).open("w") as out:
+    with path.open("w") as out:
         json.dump(data, out, indent=2)
 
 
