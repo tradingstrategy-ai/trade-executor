@@ -148,7 +148,7 @@ class BaseTVLSizeRiskModel(SizeRiskModel):
         """Calculate maximum position size we can take on the pool.
 
         When recording is enabled, capture the effective TVL and fractional
-        cap at the sizing step. These values explain the accepted USD amount.
+        cap at the sizing step. These values identify the liquidity constraint.
 
         :param check_price:
             Backtest workaround.

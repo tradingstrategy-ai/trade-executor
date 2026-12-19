@@ -46,6 +46,7 @@ def replay_cycle(
     proposals = None
 
     def capture_decision(strategy_input: StrategyInput) -> list[TradeExecution]:
+        """Verify the opening before detaching proposals from simulated fills."""
         nonlocal proposals
         if proposals is not None:
             raise RuntimeError("Replay called the strategy twice")
@@ -53,6 +54,7 @@ def replay_cycle(
             raise ValueError(f"Replay did not reach cycle {cycle_id} at {slot}")
         verify_opening(strategy_input)
         trades = decide_trades(strategy_input)
+        # Execution updates the same trade objects returned by the callback.
         proposals = deepcopy(trades)
         return trades
 

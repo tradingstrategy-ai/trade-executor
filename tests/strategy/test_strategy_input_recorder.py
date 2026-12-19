@@ -19,6 +19,7 @@ from collections.abc import Iterator
 import pandas as pd
 import pytest
 from duckdb import connect
+from eth_defi.compat import native_datetime_utc_now
 from tradingstrategy.candle import CandleSampleUnavailable
 from tradingstrategy.chain import ChainId
 from tradingstrategy.liquidity import LiquidityDataUnavailable
@@ -354,7 +355,9 @@ def test_recorder_keeps_sizing_reads_and_redemption_checks_in_order(tmp_path: Pa
         return []
 
     assert decide_trades(_make_input(tmp_path / "hyper-ai.json")) == []
+    started_at = native_datetime_utc_now()
     assert decide_trades(strategy_input) == []
+    completed_at = native_datetime_utc_now()
     assert readings == [(1300.0, 0.0, 5000.0, False, True, False, blocked, 2, 3)] * 2
     recorder.close()
 
@@ -370,8 +373,7 @@ def test_recorder_keeps_sizing_reads_and_redemption_checks_in_order(tmp_path: Pa
     assert equity["state_refs"] == [{"position_id": 7}]
     assert tvl["value"] == pytest.approx(20_000.0)
     assert tvl["source_at"] is None
-    assert isinstance(tvl["observed_at"], datetime.datetime)
-    assert tvl["observed_at"] != strategy_input.timestamp
+    assert started_at <= tvl["observed_at"] <= completed_at
     assert cap["name"] == "sizing_pool_cap"
     assert cap["value"] == {"tvl_usd": 0.0, "cap_pct": 0.2}
     assert placeholder["value"] == pytest.approx(5000.0)

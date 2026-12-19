@@ -97,6 +97,11 @@ trade and transaction records to follow execution.
 | Executed | `executed_reserve` and trade status. A prepared request establishes an amount, and settlement establishes the proceeds. |
 | Accepted residual | `trade.other_data["hypercore_accepted_residual_writeoff_usd"]`, in USD when the executor accepted and wrote off the residual. Keep the separately observed remainder and second-stage status available as supporting evidence. |
 
+Local dust cleanup stores its write-off only in `position.other_data`.
+Use `hypercore_accepted_residual_writeoff_at` and
+`hypercore_accepted_residual_writeoff_reason` to distinguish a later cleanup
+from the withdrawal being reconciled.
+
 ## Stored data
 
 The file has three native DuckDB tables:
