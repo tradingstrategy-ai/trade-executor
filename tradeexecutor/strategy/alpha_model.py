@@ -29,6 +29,7 @@ from tradeexecutor.strategy.execution_context import ExecutionContext
 from tradeexecutor.strategy.no_trade_band import NoTradeBandPolicy
 from tradeexecutor.strategy.pandas_trader.position_manager import \
     HypercorePositionReductionPlan, PositionManager
+from tradeexecutor.strategy.recorder.recorder import DecisionRecorder
 from tradeexecutor.strategy.vault_closure import can_interact_with_vault
 from tradeexecutor.strategy.vault_gas import (
     VaultGasBudget,
@@ -2194,6 +2195,8 @@ class AlphaModel:
         portfolio: Portfolio,
         portfolio_pairs: list[TradingPairIdentifier] | None=None,
         ignore_credit=True,
+        *,
+        recorder: DecisionRecorder | None = None,
     ):
         """Update the old weights of the last strategy cycle to the alpha model.
 
@@ -2208,6 +2211,10 @@ class AlphaModel:
 
         :param ignore_credit:
             Automatically ignore credit/vault yield positions.
+        :param recorder:
+            Active decision recorder. Records the USD value of each position
+            included in the old weights, with its valuation time and state
+            reference. Backtests normally leave this unset.
         """        
         # open positions we consider part of the alpha model: 
         # - exclude non-vault positions
@@ -2244,6 +2251,16 @@ class AlphaModel:
                 value,
                 position.pair,
             )
+            if recorder is not None:
+                # Record the same value that reached set_old_weight, including
+                # committed settlement capital and holdings being closed.
+                recorder.record(
+                    "input",
+                    "sizing_position_equity",
+                    {"equity_usd": value, "valuation_at": position.last_pricing_at},
+                    pair_key=(position.pair.pool_address or position.pair.base.address).lower(),
+                    state_refs=[{"position_id": position.position_id}],
+                )
 
     def calculate_weight_diffs(self) -> Dict[PairInternalId, float]:
         """Calculate how much % asset weight has changed between strategy cycles.

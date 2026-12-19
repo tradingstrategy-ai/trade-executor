@@ -2247,6 +2247,44 @@ class PositionManager:
         price = pricing_model.get_mid_price(timestamp, pair)
         return float(dollar_amount / price)
 
+    def can_fully_redeem_hypercore_position(
+        self,
+        position: TradingPosition,
+        *,
+        caller: str = "full_close_assessment",
+    ) -> bool:
+        """Check whether allocation can assume an existing vault exits fully.
+
+        Slot selection uses this before allocating the next candidate. An
+        allowed withdrawal can still leave the holding in its slot when the
+        account's redemption cap permits only a partial sale.
+
+        :param position:
+            Existing HyperCore vault position with a positive USD mark.
+        :param caller:
+            Decision step written to the optional recorder.
+        :return:
+            Whether the existing reduction calculation treats this as a full
+            close. Pending settlement keeps the slot without a pricing call.
+        """
+        stage = RedemptionCheckStage.carry_forward
+        result = None
+        reduction = None
+        # A pending claim already occupies the slot. There is no withdrawal
+        # result to infer until settlement has finished.
+        if not position.has_pending_vault_settlement():
+            result = self.pricing_model.check_redemption(
+                self.timestamp, position.pair, stage=stage, position=position,
+            )
+            if result.can_redeem:
+                reduction = self.prepare_hypercore_position_reduction(
+                    position, -float(position.get_value()), result.max_redemption,
+                )
+        self.record_vault_redemption_check(
+            position, caller=caller, stage=stage, result=result, reduction=reduction,
+        )
+        return reduction is not None and reduction.treat_as_full_close
+
     def prepare_hypercore_position_reduction(
         self,
         position: TradingPosition,

@@ -47,15 +47,22 @@ class BaseTVLSizeRiskModel(SizeRiskModel):
         pricing_model: PricingModel,
         per_trade_cap: Percent = UNLIMITED_CAP,
         per_position_cap: Percent = UNLIMITED_CAP,
+        *,
+        recorder: DecisionRecorder | None = None,
     ):
-        """
+        """Configure the caps and optional live decision recorder.
 
         :param per_trade_cap:
-            Maximum US dollar value of a single trade, or unlimited.
+            Fraction of pool liquidity available for a trade.
+        :param per_position_cap:
+            Fraction of pool liquidity available for a position.
+        :param recorder:
+            Active live decision recorder for sizing evidence.
         """
         self.pricing_model = pricing_model
         self.per_trade_cap = per_trade_cap
         self.per_position_cap = per_position_cap
+        self.recorder = recorder
 
     def get_pair_cap(self, pair: TradingPairIdentifier, sizing_type: SizingType) -> Percent:
         """Get cap for an individual trade for a pair.
@@ -140,6 +147,9 @@ class BaseTVLSizeRiskModel(SizeRiskModel):
     ) -> SizeRisk:
         """Calculate maximum position size we can take on the pool.
 
+        When recording is enabled, capture the effective TVL and fractional
+        cap at the sizing step. These values explain the accepted USD amount.
+
         :param check_price:
             Backtest workaround.
 
@@ -167,6 +177,15 @@ class BaseTVLSizeRiskModel(SizeRiskModel):
             "tvl": tvl,
             "cap_pct": cap_pct,
         }
+        if self.recorder is not None:
+            # A missing buy price can reduce the usable TVL to zero even
+            # when the preceding liquidity read returned a positive value.
+            self.recorder.record(
+                "calculation",
+                "sizing_pool_cap",
+                {"tvl_usd": tvl, "cap_pct": cap_pct},
+                pair_key=(pair.pool_address or pair.base.address).lower(),
+            )
         return SizeRisk(
             timestamp=timestamp,
             sizing_type=SizingType.hold,
@@ -221,10 +240,10 @@ class USDTVLSizeRiskModel(BaseTVLSizeRiskModel):
         super().__init__(
             pricing_model,
             per_trade_cap,
-            per_position_cap
+            per_position_cap,
+            recorder=recorder,
         )
         self.missing_tvl_placeholder = missing_tvl_placeholder_usd
-        self.recorder = recorder
 
     def get_tvl(self, timestamp: AnyTimestamp, pair: TradingPairIdentifier) -> USDollarAmount:
         """Return the pool TVL in USD used by the size risk model.
