@@ -19,7 +19,10 @@ from tradeexecutor.ethereum.lagoon.hypercore_whitelist import HypercoreVaultWhit
 from tradeexecutor.exchange_account.lighter import LIGHTER_MASTER_ACCOUNT_ID, LIGHTER_PROTOCOL, find_lighter_account_pair
 from tradeexecutor.exchange_account.state import create_exchange_account_funding, create_exchange_account_transfer, open_exchange_account_position
 from tradeexecutor.strategy.recorder.recorder import DecisionRecorder
-from tradeexecutor.strategy.redemption import DepositBlockReason, DepositCheckResult, DepositCheckStage, VaultClosureOutcome
+from tradeexecutor.strategy.redemption import (
+    DepositBlockReason, DepositCheckResult, DepositCheckStage,
+    RedemptionCheckResult, RedemptionCheckStage, VaultClosureOutcome,
+)
 from tradeexecutor.strategy.routing import PositionAvailabilityResponse, RoutingModel, RoutingState
 from tradingstrategy.candle import CandleSampleUnavailable
 from tradingstrategy.pair import DEXPair, HumanReadableTradingPairDescription
@@ -293,7 +296,7 @@ class PositionManager:
         :param expected_vault_guard_module_address:
             Reject a record for a different deployed Lagoon guard module.
         :param recorder:
-            Active live decision recorder for guard input and rejection observations.
+            Active live decision recorder for guard and vault admission observations.
         :param live_deposit_admission:
             Read live venue and guard deposit admission in
             :py:meth:`check_vault_deposit` and :py:meth:`is_whitelisted_vault`.
@@ -653,6 +656,63 @@ class PositionManager:
                 {"vault_address": address, "chain_id": pair.chain_id, **data},
                 pair_key=address,
             )
+
+    def record_vault_redemption_check(
+        self,
+        position: TradingPosition,
+        *,
+        caller: str,
+        stage: RedemptionCheckStage,
+        result: RedemptionCheckResult | None,
+        reduction: HypercorePositionReductionPlan | None = None,
+    ) -> None:
+        """Record one vault withdrawal check or pending-settlement skip.
+
+        Called by the strategy's slot selection and by the alpha model.
+        Recording each check preserves the sequence even when a signal stores
+        only the latest result for a stage. The method performs no venue reads.
+
+        :param position:
+            Holding checked, used to identify the vault and link to state.
+        :param caller:
+            Decision step consuming the check, such as slot selection.
+        :param stage:
+            Stage at which the check was used.
+        :param result:
+            Eligibility and USD limits returned by pricing. Pass `None`
+            when pending settlement bypasses pricing. Unknown limits and
+            lock-up expiries remain null. Expiry timestamps use UTC.
+        :param reduction:
+            Existing reduction plan used to determine whether the vault
+            occupies a slot after a proposed full withdrawal.
+        """
+        if self.recorder is None or not position.pair.is_vault():
+            return
+
+        details = {"caller": caller, "stage": stage.value}
+        if result is None:
+            details["skipped"] = "pending_settlement"
+        else:
+            details.update(
+                can_redeem=result.can_redeem,
+                reason_code=result.reason_code.value if result.reason_code is not None else None,
+                max_withdrawable=result.max_withdrawable,
+                max_redemption=result.max_redemption,
+                position_recorded_lockup_expires_at=result.position_recorded_lockup_expires_at,
+                user_lockup_expires_at=result.user_lockup_expires_at,
+            )
+            if reduction is not None:
+                details.update(
+                    treat_as_full_close=reduction.treat_as_full_close,
+                    redemption_cap_bound=reduction.redemption_cap_bound,
+                )
+        self.recorder.record(
+            "admission",
+            "vault_redemption_check",
+            details,
+            pair_key=(position.pair.pool_address or position.pair.base.address).lower(),
+            state_refs=[{"position_id": position.position_id}],
+        )
 
     def is_any_open(self) -> bool:
         """Do we have any positions open.

@@ -60,6 +60,32 @@ returned trades, and `fail()` before re-raising a callback exception. When
 recording. Recorder errors are intentionally fatal; the executor also closes
 the recorder when a strategy run exits through an exception.
 
+### Reconcile vault decisions
+
+Hyper-AI can pass the active recorder to `USDTVLSizeRiskModel` and use
+`PositionManager.record_vault_redemption_check()` at the points where it
+consumes live inputs. The alpha model uses the same helper during rebalancing.
+
+| Observation | Evidence recorded |
+| --- | --- |
+| `sizing_pool_tvl` | Pool liquidity in USD returned to the size risk model. A configured fallback is labelled `configured_placeholder`. |
+| `sizing_position_equity` | Opening value in USD used by the alpha model, linked to the position and its valuation time. The old value can include committed pending settlement capital. |
+| `vault_redemption_check` | Eligibility, reason, maximum withdrawable amount and effective redemption cap in USD, and known lock-up expiries in UTC. Caller and stage distinguish slot selection, alpha-model pinning and sell sizing. |
+
+`decision_at` is the scheduled slot. `started_at` is when the recorder began
+the invocation. The recorder assigns `observed_at` as it receives each value.
+The live HyperCore TVL lookup sums follower equity. The response has no source
+timestamp for that sum, so `source_at` remains null. Repeated reads retain their
+sequence. A skipped withdrawal check records the reason when pending settlement
+bypasses pricing. A missing limit and a confirmed zero limit have different
+meanings.
+
+Join the invocation's output trade IDs to the executor state for the planned
+reserve, first-stage request, actual fill and any accepted withdrawal residual.
+A phase-one transaction note can supply the prepared amount for an unchanged
+partial sell. Use the existing settlement fields to verify the result. See the
+[Hyper-AI reconciliation guide](https://github.com/tradingstrategy-ai/strategies/blob/master/.claude/docs/manual-recoinciliation.md).
+
 ## Stored data
 
 The file has three native DuckDB tables:

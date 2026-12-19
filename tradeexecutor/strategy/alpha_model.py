@@ -962,6 +962,13 @@ class AlphaModel:
             # the base pricing model always reports can_redeem=True, and live
             # redemption checks may do RPC we can skip for pinned positions.
             if position.has_pending_vault_settlement():
+                if getattr(position_manager, "recorder", None) is not None:
+                    position_manager.record_vault_redemption_check(
+                        position,
+                        caller="alpha_model",
+                        stage=RedemptionCheckStage.carry_forward,
+                        result=None,
+                    )
                 held_value = position.get_value()
                 pinned_value = held_value + position.get_vault_settlement_pending_value()
                 signal = self.raw_signals.get(position.pair.internal_id)
@@ -1426,13 +1433,30 @@ class AlphaModel:
         *,
         stage: RedemptionCheckStage,
     ) -> RedemptionCheckResult:
-        """Run the pricing-model redemption check for a position."""
-        return position_manager.pricing_model.check_redemption(
+        """Check withdrawal eligibility and record the result if enabled.
+
+        :param position_manager:
+            Supplies the existing pricing model and optional decision recorder.
+        :param position:
+            Holding whose withdrawal limit the alpha model needs.
+        :param stage:
+            Decision stage consuming the result.
+        :return:
+            The pricing model's original eligibility result and USD limits.
+        """
+        result = position_manager.pricing_model.check_redemption(
             self.timestamp,
             position.pair,
             stage=stage,
             position=position,
         )
+        # Record allowed and partially capped results as well as refusals.
+        # Repeated checks may differ before the model emits its final signal.
+        if getattr(position_manager, "recorder", None) is not None:
+            position_manager.record_vault_redemption_check(
+                position, caller="alpha_model", stage=stage, result=result,
+            )
+        return result
 
     def _mark_signal_cannot_redeem(
         self,
