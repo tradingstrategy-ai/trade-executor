@@ -91,6 +91,7 @@ def environment(
 
 def test_repair_frozen_credit_position(
     environment: dict,
+    fork_accounting_clock: None,
 ):
     """Fix frozen credit positions."""
 

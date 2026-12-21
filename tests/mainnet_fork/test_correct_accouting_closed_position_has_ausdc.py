@@ -96,6 +96,7 @@ def environment(
 
 def test_correct_accouting_closed_position_has_ausdc(
     environment: dict,
+    fork_accounting_clock: None,
 ):
     """Fix missing aUSDC position.
 

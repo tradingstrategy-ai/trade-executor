@@ -1,7 +1,7 @@
 import os
 
 import pytest
-from eth_defi.provider.anvil import fork_network_anvil
+from eth_defi.provider.anvil import AnvilLaunch, fork_network_anvil
 from eth_defi.abi import get_deployed_contract
 from eth_typing import HexAddress, HexStr
 from web3.contract import Contract
@@ -11,6 +11,22 @@ from eth_defi.provider.multi_provider import create_multi_provider_web3
 from tradeexecutor.state.identifier import AssetIdentifier
 from tradeexecutor.cli.log import setup_pytest_logging
 from tradeexecutor.testing.pytest_helpers import is_failed_test
+from tradeexecutor.utils.blockchain import get_block_timestamp
+
+
+@pytest.fixture()
+def fork_accounting_clock(anvil: AnvilLaunch, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pair historical fork balances with market data from the same date."""
+    web3 = create_multi_provider_web3(anvil.json_rpc_url)
+    fork_timestamp = get_block_timestamp(web3, "latest")
+    for module in (
+        "tradeexecutor.cli.commands.check_accounts",
+        "tradeexecutor.cli.commands.correct_accounts",
+        "tradeexecutor.cli.commands.repair",
+        "tradeexecutor.strategy.account_correction",
+        "tradeexecutor.strategy.trading_strategy_universe",
+    ):
+        monkeypatch.setattr(f"{module}.native_datetime_utc_now", lambda: fork_timestamp)
 
 
 @pytest.fixture(scope="module")
