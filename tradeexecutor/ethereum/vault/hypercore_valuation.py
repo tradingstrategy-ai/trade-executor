@@ -23,7 +23,6 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Callable
 
 import pandas as pd
-from requests.exceptions import RequestException
 
 if TYPE_CHECKING:
     from tradingstrategy.candle import GroupedCandleUniverse
@@ -38,7 +37,8 @@ from eth_defi.hyperliquid.session import (
 )
 from eth_defi.hyperliquid.vault import HyperliquidVault, VaultInfo, classify_hyperliquid_vault_deposit
 
-from tradeexecutor.ethereum.vault.hypercore_vault import get_hypercore_deposit_limit
+from tradeexecutor.ethereum.vault.hypercore_routing import raw_to_usdc
+from tradeexecutor.ethereum.vault.hypercore_vault import VAULT_DETAILS_ERRORS, get_hypercore_deposit_limit
 from tradeexecutor.state.identifier import TradingPairIdentifier
 from tradeexecutor.state.position import TradingPosition
 from tradeexecutor.state.valuation import ValuationUpdate
@@ -324,11 +324,12 @@ class HypercoreVaultPricing(PricingModel):
         """Check the encoder minimum during live buy sizing and preflight."""
         if not is_buy or self.simulate or self.market_data_source is not None:
             return None
-        amount_raw = pair.quote.convert_to_raw_amount(amount)
-        if amount_raw < MINIMUM_VAULT_DEPOSIT:
+        # A synthetic quote can have 18 decimals. The encoder always uses USDC.
+        minimum = raw_to_usdc(MINIMUM_VAULT_DEPOSIT)
+        if amount < minimum:
             return VaultTradeMinimumCheckResult(
                 VaultTradeMinimumReason.below_minimum,
-                f"HyperCore deposit {amount_raw} raw USDC is below the minimum {MINIMUM_VAULT_DEPOSIT} raw USDC",
+                f"HyperCore deposit {amount} USDC is below the {minimum} USDC minimum",
             )
         return None
 
@@ -525,6 +526,9 @@ class HypercoreVaultPricing(PricingModel):
 
         For an open normal vault, report the buffered limit separately from
         permission. AlphaModel requires that limit when sizing a live buy.
+        A failed metadata read skips the affected buy during rebalancing.
+        Direct queries still raise so that CLI callers can distinguish an
+        unavailable API from a closed vault.
 
         :param ts: Logical decision timestamp.
         :param pair: HyperCore vault pair.
@@ -567,16 +571,19 @@ class HypercoreVaultPricing(PricingModel):
                     relationship_type=info.relationship_type,
                     leader_fraction=info.leader_fraction,
                 )
-                result.used_vault_info = self._build_vault_info_snapshot(info)
-                if status.deposits_open is True and status.max_deposit is None and info.relationship_type == "normal":
-                    limit = get_hypercore_deposit_limit(info, pair.pool_address, received_at)
-                    result.requires_deposit_limit = True
-                    result.max_deposit = float(limit) if limit is not None else None
-            except (RequestException, ValueError, TimeoutError, KeyError, TypeError, AttributeError) as exc:
+            except VAULT_DETAILS_ERRORS as exc:
+                if stage != DepositCheckStage.buy_rebalance:
+                    raise
                 result.can_deposit = False
                 result.reason_code = DepositBlockReason.unknown
                 result.message = f"Hyperliquid vaultDetails unavailable before deposit: {type(exc).__name__}"
+                logger.warning("Skipping deposit into %s: %s", pair.pool_address, result.message)
                 return result
+            result.used_vault_info = self._build_vault_info_snapshot(info)
+            if status.deposits_open is True and status.max_deposit is None and info.relationship_type == "normal":
+                limit = get_hypercore_deposit_limit(info, pair.pool_address, received_at)
+                result.requires_deposit_limit = True
+                result.max_deposit = float(limit) if limit is not None else None
 
         if status.deposits_open is False:
             result.can_deposit = False

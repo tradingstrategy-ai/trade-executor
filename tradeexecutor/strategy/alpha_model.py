@@ -2591,17 +2591,20 @@ class AlphaModel:
                     signal.position_adjust_usd = 0.0
                     signal.position_adjust_quantity = 0.0
                 continue
-            if deposit_check.requires_deposit_limit:
-                signal.position_adjust_usd = min(signal.position_adjust_usd, deposit_check.max_deposit)
+            if not deposit_check.requires_deposit_limit:
+                continue
+            if signal.position_adjust_usd > deposit_check.max_deposit:
+                logger.info("Capping deposit into %s from %.6f to %.6f USD", pair, signal.position_adjust_usd, deposit_check.max_deposit)
+                signal.position_adjust_usd = deposit_check.max_deposit
                 if individual_rebalance_min_threshold and signal.position_adjust_usd < individual_rebalance_min_threshold:
                     signal.flags.add(TradingPairSignalFlags.individual_trade_size_too_small)
                     signal.position_adjust_ignored = True
                     signal.position_adjust_usd = 0.0
                     signal.position_adjust_quantity = 0.0
                     continue
-                self._skip_vault_signal_below_minimum(
-                    signal, position_manager, Decimal(signal.position_adjust_usd), is_buy=True,
-                )
+            self._skip_vault_signal_below_minimum(
+                signal, position_manager, Decimal(signal.position_adjust_usd), is_buy=True,
+            )
 
     def _on_deposit_window_closed(
         self,

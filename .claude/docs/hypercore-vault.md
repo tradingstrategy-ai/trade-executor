@@ -208,8 +208,14 @@ Before starting a new buy, sequential execution calls
 including in simulate mode. The router otherwise fetches new `vaultDetails` so a permission
 change after strategy sizing is caught before cash reservation or bridging.
 
-Explicit closure, missing permission flags, the low-leader-share policy, and
-an API request or decoding failure all block the buy. The executor marks it
+When `vaultDetails` fails at the `buy_rebalance` stage, pricing logs the
+failure and returns an unknown permission verdict that skips the buy.
+Queries using the default stage, including `can_deposit()` and
+`get_vault_closure()`, still raise the API error so callers can distinguish
+an outage from a closure.
+
+At execution, explicit closure, missing permission flags, the low-leader-share
+policy and an API request or decoding failure all block the buy. The executor marks it
 expired, saves `execution_preflight_reason` in `trade.other_data`, and continues
 with the remaining trades. Sells, simulate mode and rebroadcasts skip the API
 deposit check; a manual permanent closure still blocks a new simulated buy.
@@ -218,8 +224,8 @@ If all trades in a new, empty position have expired, the position moves to
 trade: `get_all_positions()` and `get_trade_by_id()` do not search it.
 
 The shared eth-defi classifier treats `leaderFraction < 0.055` as a
-zero-deposit policy. HyperCore also rejected the BitRocket follower deposit
-on 21 December 2026 because it would have diluted the leader below 5%.
+zero-deposit policy. On 21 December 2026 HyperCore rejected the BitRocket
+follower deposit with “Deposit causes leader share to drop below 5%.”
 For live buys of normal leader vaults, pricing estimates this limit from
 the current fraction and total equity in the same `vaultDetails` response.
 AlphaModel uses at most 95% of the limit before budgeting. Preflight expires

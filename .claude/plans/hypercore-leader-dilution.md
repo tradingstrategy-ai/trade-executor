@@ -83,8 +83,8 @@ independent timestamp. Even a fresh response can lag a competing deposit.
    sales and deposit windows alone.
 3. **Minimum size.** Use AlphaModel’s `_skip_vault_signal_below_minimum` on
    the clipped amount and keep its final check after cash scaling. HyperCore
-   currently inherits the [no-op minimum check](../../tradeexecutor/strategy/pricing_model.py).
-   Implement the live buy side of `check_vault_trade_minimum` on its pricing
+   overrides the [default minimum check](../../tradeexecutor/strategy/pricing_model.py).
+   Use the live buy side of `check_vault_trade_minimum` on its pricing
    route using the encoder’s `MINIMUM_VAULT_DEPOSIT` and existing raw USDC
    conversion. At preflight allow for any first activation cost before the
    Safe spends funds.

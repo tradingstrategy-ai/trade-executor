@@ -2,7 +2,7 @@
 
 import datetime
 import time
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from unittest.mock import MagicMock
 
 from eth_defi.compat import native_datetime_utc_now
@@ -148,7 +148,7 @@ def test_hypercore_missing_deposit_flags_are_unknown(
     assert check.max_deposit is None
 
 
-def test_hypercore_execution_preflight_rechecks_live_status(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_hypercore_execution_preflight_rechecks_live_status(pricing: HypercoreVaultPricing, monkeypatch: pytest.MonkeyPatch) -> None:
     """Block a changed vault before activation or USDC transfer starts.
 
     1. Construct a live routing model and planned buy without broadcasting.
@@ -161,12 +161,14 @@ def test_hypercore_execution_preflight_rechecks_live_status(monkeypatch: pytest.
     routing._session = MagicMock()
     trade = MagicMock()
     trade.is_buy.return_value = True
-    trade.pair.pool_address = HLP_VAULT_ADDRESS["mainnet"]
+    trade.pair = _make_pair()
 
     # 2. The low-share block is distinct from source closure and API failure.
-    monkeypatch.setattr(HyperliquidVault, "fetch_metadata", lambda vault: _make_info(relationship_type="parent"))
     trade.get_planned_reserve.return_value = Decimal(10)
-    assert routing.check_trade_before_execution(trade) is None
+    for relationship in ("parent", "child"):
+        monkeypatch.setattr(HyperliquidVault, "fetch_metadata", lambda vault: _make_info(relationship_type=relationship))
+        assert routing.check_trade_before_execution(trade) is None
+        assert not pricing.check_deposit(None, trade.pair).requires_deposit_limit
     monkeypatch.setattr(HyperliquidVault, "fetch_metadata", lambda vault: _make_info(leader_fraction=0.05))
     assert routing.check_trade_before_execution(trade).startswith("Leader share")
     monkeypatch.setattr(HyperliquidVault, "fetch_metadata", lambda vault: _make_info(allow_deposits=False))
@@ -178,10 +180,18 @@ def test_hypercore_execution_preflight_rechecks_live_status(monkeypatch: pytest.
 
     monkeypatch.setattr(HyperliquidVault, "fetch_metadata", timeout)
     assert routing.check_trade_before_execution(trade) == "Hyperliquid vaultDetails unavailable before deposit: Timeout"
+    with pytest.raises(Timeout):
+        pricing.can_deposit(None, trade.pair)
+    check = pricing.check_deposit(None, trade.pair, stage=DepositCheckStage.buy_rebalance)
+    assert not check.can_deposit and check.reason_code == DepositBlockReason.unknown
 
     # A malformed successful response is also unavailable, before funds move.
     monkeypatch.setattr(HyperliquidVault, "fetch_metadata", lambda vault: None)
     assert routing.check_trade_before_execution(trade) == "Hyperliquid vaultDetails unavailable before deposit: AttributeError"
+    # A non-numeric balance fails inside the adapter, before VaultInfo exists.
+    monkeypatch.setattr(HyperliquidVault, "fetch_metadata", MagicMock(side_effect=InvalidOperation))
+    assert pricing.check_deposit(None, trade.pair, stage=DepositCheckStage.buy_rebalance).reason_code == DepositBlockReason.unknown
+    assert "unavailable" in routing.check_trade_before_execution(trade)
 
 
 def test_hypercore_deposit_limit_reuses_fresh_vault_equity(
@@ -192,7 +202,7 @@ def test_hypercore_deposit_limit_reuses_fresh_vault_equity(
 
     1. Replay fixed vaultDetails observations in pricing and routing.
     2. Verify the cap, raw-unit boundary and the funded retry amount.
-    3. Check stale evidence and the first activation minimum.
+    3. Check stale evidence, first activation and synthetic quote decimals.
     """
     # 1. Supply fixed public metadata so both paths can run offline.
     pair = _make_pair()
@@ -241,8 +251,10 @@ def test_hypercore_deposit_limit_reuses_fresh_vault_equity(
     assert "activation" in routing.check_trade_before_execution(trade)
     monkeypatch.setattr("tradeexecutor.ethereum.vault.hypercore_routing.is_account_activated", MagicMock(side_effect=Timeout))
     assert "activation status is unavailable" in routing.check_trade_before_execution(trade)
-    assert pricing.check_vault_trade_minimum(pair, Decimal("4.999999"), is_buy=True).is_refusal
-    assert pricing.check_vault_trade_minimum(pair, Decimal("5"), is_buy=True) is None
+    for decimals in (6, 18):
+        pair.quote.decimals = decimals
+        assert pricing.check_vault_trade_minimum(pair, Decimal("4.999999"), is_buy=True).is_refusal
+        assert pricing.check_vault_trade_minimum(pair, Decimal("5"), is_buy=True) is None
 
 
 def test_hypercore_parent_vault_ignores_allow_deposits_flag(

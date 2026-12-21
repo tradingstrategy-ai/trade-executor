@@ -127,7 +127,7 @@ from eth_defi.hyperliquid.constants import (
 
 from tradeexecutor.ethereum.swap import report_failure
 from tradeexecutor.ethereum.vault import hypercore_transit_recovery as transit
-from tradeexecutor.ethereum.vault.hypercore_vault import get_hypercore_deposit_limit
+from tradeexecutor.ethereum.vault.hypercore_vault import VAULT_DETAILS_ERRORS, get_hypercore_deposit_limit
 from tradeexecutor.state.blockhain_transaction import (
     BlockchainTransaction,
     BlockchainTransactionType,
@@ -706,7 +706,7 @@ class HypercoreVaultRouting(RoutingModel):
                 info.relationship_type,
                 info.leader_fraction,
             )
-        except (RequestException, ValueError, TimeoutError, KeyError, TypeError, AttributeError) as exc:
+        except VAULT_DETAILS_ERRORS as exc:
             return f"Hyperliquid vaultDetails unavailable before deposit: {type(exc).__name__}"
         if status.deposits_open is False:
             return status.closed_reason
