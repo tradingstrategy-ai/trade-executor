@@ -16,7 +16,7 @@ Vault deposits and withdrawals are routed through
 """
 
 import logging
-from decimal import Decimal
+from decimal import Decimal, ROUND_DOWN
 import datetime
 from typing import Callable, TypedDict
 
@@ -27,6 +27,7 @@ from eth_defi.hyperliquid.session import (
     HYPERLIQUID_TESTNET_API_URL,
     create_hyperliquid_session,
 )
+from eth_defi.hyperliquid.vault import VaultInfo
 from eth_typing import HexAddress
 from tradingstrategy.chain import ChainId
 
@@ -37,6 +38,50 @@ from tradeexecutor.state.identifier import (
 )
 
 logger = logging.getLogger(__name__)
+
+#: Minimum leader share enforced by HyperCore on follower deposits.
+HYPERCORE_MIN_LEADER_SHARE = Decimal("0.05")
+
+#: Fraction of the calculated deposit limit we can use after reserving 5%.
+HYPERCORE_DEPOSIT_LIMIT_FRACTION = Decimal("0.95")
+
+#: The vaultDetails adapter can fail on HTTP requests (OSError), malformed
+#: decimal balances or out-of-range timestamps before returning VaultInfo.
+VAULT_DETAILS_ERRORS = (OSError, ArithmeticError, ValueError, KeyError, TypeError, AttributeError)
+
+
+def get_hypercore_deposit_limit(
+    info: VaultInfo,
+    vault_address: str,
+    received_at: float,
+) -> Decimal | None:
+    """Estimate how much a follower can deposit while keeping the leader above 5%.
+
+    Pricing uses the limit to size a buy. Routing repeats the calculation
+    with a fresh observation before moving USDC or retrying a funded deposit.
+    Both callers apply the existing permission checks first.
+
+    :param info: One vaultDetails response containing the leader fraction and total equity.
+    :param vault_address: Expected vault address for this response.
+    :param received_at: Wall-clock receipt time in epoch seconds.
+    :return: Buffered limit in USDC, or ``None`` when the evidence is unusable.
+    """
+    try:
+        day = info.portfolio.get("day")
+        if info.vault_address.lower() != vault_address.lower() or not day or not day.account_value_history:
+            return None
+        observed_at, equity = day.account_value_history[-1]
+        # The pinned adapter parses epoch milliseconds as naive local time.
+        # Convert back on the same host to compare against the receipt clock.
+        if not -5 <= received_at - observed_at.timestamp() <= 60:
+            return None
+        fraction = Decimal(str(info.leader_fraction))
+        if not equity.is_finite() or equity <= 0 or not fraction.is_finite() or not 0 < fraction <= 1:
+            return None
+        headroom = max(Decimal(0), equity * (fraction / HYPERCORE_MIN_LEADER_SHARE - 1))
+        return (headroom * HYPERCORE_DEPOSIT_LIMIT_FRACTION).quantize(Decimal("0.000001"), rounding=ROUND_DOWN)
+    except VAULT_DETAILS_ERRORS:
+        return None
 
 
 class HypercoreVaultOtherData(TypedDict, total=False):

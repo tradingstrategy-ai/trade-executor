@@ -18,6 +18,7 @@ forked Safe address, so the API is skipped and a 1:1 USDC price is assumed.
 
 import datetime
 import logging
+import time
 from decimal import Decimal
 from typing import TYPE_CHECKING, Callable
 
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
     from tradingstrategy.candle import GroupedCandleUniverse
 from eth_defi.compat import native_datetime_utc_now
 from eth_defi.hyperliquid.api import fetch_user_vault_equity
+from eth_defi.hyperliquid.core_writer import MINIMUM_VAULT_DEPOSIT
 from eth_defi.hyperliquid.session import (
     HYPERLIQUID_API_URL,
     HYPERLIQUID_TESTNET_API_URL,
@@ -35,6 +37,8 @@ from eth_defi.hyperliquid.session import (
 )
 from eth_defi.hyperliquid.vault import HyperliquidVault, VaultInfo, classify_hyperliquid_vault_deposit
 
+from tradeexecutor.ethereum.vault.hypercore_routing import raw_to_usdc
+from tradeexecutor.ethereum.vault.hypercore_vault import VAULT_DETAILS_ERRORS, get_hypercore_deposit_limit
 from tradeexecutor.state.identifier import TradingPairIdentifier
 from tradeexecutor.state.position import TradingPosition
 from tradeexecutor.state.valuation import ValuationUpdate
@@ -49,6 +53,8 @@ from tradeexecutor.strategy.redemption import (
     RedemptionCheckStage,
     VaultInfoSnapshot,
     VaultMetadataSnapshot,
+    VaultTradeMinimumCheckResult,
+    VaultTradeMinimumReason,
     VaultUserEquitySnapshot,
     parse_recorded_lockup_expires_at,
 )
@@ -302,11 +308,30 @@ class HypercoreVaultPricing(PricingModel):
         :param ts: Logical strategy timestamp.
         :param pair: HyperCore vault pair.
         :return:
-            Zero for confirmed closure or the low-share policy; ``None`` when
-            no limit is known, including unknown permission and simulate mode.
+            The buffered live limit when observed, zero for confirmed closure
+            or low share, and ``None`` when no limit is known.
         """
         result = self.check_deposit(ts, pair)
         return Decimal(str(result.max_deposit)) if result.max_deposit is not None else None
+
+    def check_vault_trade_minimum(
+        self,
+        pair: TradingPairIdentifier,
+        amount: Decimal,
+        *,
+        is_buy: bool,
+    ) -> VaultTradeMinimumCheckResult | None:
+        """Check the encoder minimum during live buy sizing and preflight."""
+        if not is_buy or self.simulate or self.market_data_source is not None:
+            return None
+        # A synthetic quote can have 18 decimals. The encoder always uses USDC.
+        minimum = raw_to_usdc(MINIMUM_VAULT_DEPOSIT)
+        if amount < minimum:
+            return VaultTradeMinimumCheckResult(
+                VaultTradeMinimumReason.below_minimum,
+                f"HyperCore deposit {amount} USDC is below the {minimum} USDC minimum",
+            )
+        return None
 
     def _build_metadata_snapshot(
         self,
@@ -499,6 +524,12 @@ class HypercoreVaultPricing(PricingModel):
         the 5.5% leader-share policy. ``used_vault_info`` preserves the source
         fields so the recorder can explain the decision later.
 
+        For an open normal vault, report the buffered limit separately from
+        permission. AlphaModel requires that limit when sizing a live buy.
+        A failed metadata read skips the affected buy during rebalancing.
+        Direct queries still raise so that CLI callers can distinguish an
+        unavailable API from a closed vault.
+
         :param ts: Logical decision timestamp.
         :param pair: HyperCore vault pair.
         :param stage: Decision stage for persisted diagnostics.
@@ -531,14 +562,28 @@ class HypercoreVaultPricing(PricingModel):
         elif self.simulate:
             return result
         else:
-            info = self._get_vault_info(pair)
-            status = classify_hyperliquid_vault_deposit(
-                is_closed=info.is_closed,
-                allow_deposits=info.allow_deposits,
-                relationship_type=info.relationship_type,
-                leader_fraction=info.leader_fraction,
-            )
+            try:
+                info = self._get_vault_info(pair)
+                received_at = time.time()
+                status = classify_hyperliquid_vault_deposit(
+                    is_closed=info.is_closed,
+                    allow_deposits=info.allow_deposits,
+                    relationship_type=info.relationship_type,
+                    leader_fraction=info.leader_fraction,
+                )
+            except VAULT_DETAILS_ERRORS as exc:
+                if stage != DepositCheckStage.buy_rebalance:
+                    raise
+                result.can_deposit = False
+                result.reason_code = DepositBlockReason.unknown
+                result.message = f"Hyperliquid vaultDetails unavailable before deposit: {type(exc).__name__}"
+                logger.warning("Skipping deposit into %s: %s", pair.pool_address, result.message)
+                return result
             result.used_vault_info = self._build_vault_info_snapshot(info)
+            if status.deposits_open is True and status.max_deposit is None and info.relationship_type == "normal":
+                limit = get_hypercore_deposit_limit(info, pair.pool_address, received_at)
+                result.requires_deposit_limit = True
+                result.max_deposit = float(limit) if limit is not None else None
 
         if status.deposits_open is False:
             result.can_deposit = False

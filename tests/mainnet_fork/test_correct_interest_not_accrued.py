@@ -100,6 +100,7 @@ def environment(
 @flaky.flaky
 def test_correct_interest_not_accrued(
     environment: dict,
+    fork_accounting_clock: None,
 ):
     """Fix missing aUSDC interest.
 

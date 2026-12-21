@@ -26,6 +26,7 @@ from eth_defi.trace import assert_transaction_success_with_explanation
 
 from tradeexecutor.cli.main import app
 from tradeexecutor.state.state import State
+from tradeexecutor.utils.blockchain import get_block_timestamp
 from tradeexecutor.utils.hex import hexbytes_to_hex_str
 
 
@@ -79,25 +80,27 @@ def spot_strategy_file() -> Path:
 
 
 @pytest.fixture()
-def state_file() -> Path:
-    """The state file for the tests.
-
-    Always start with an empty file.
-    """
-    path = Path("/tmp/test_generic_routing_end_to_end.json")
-    if path.exists():
-        os.remove(path)
-    return path
+def state_file(tmp_path: Path) -> Path:
+    """Keep one state file per test so concurrent CLI runs cannot share it."""
+    return tmp_path / "test_generic_routing_end_to_end.json"
 
 
 @pytest.fixture()
 def environment(
     anvil_polygon_chain_fork: AnvilLaunch,
+    web3: Web3,
     hot_wallet: HotWallet,
     state_file: Path,
     strategy_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
     ) -> dict:
     """Passed to init and start commands as environment variables"""
+    # Load candle and lending data around the historical Polygon fork.
+    fork_timestamp = get_block_timestamp(web3, 51_000_000)
+    monkeypatch.setattr("tradeexecutor.strategy.trading_strategy_universe.native_datetime_utc_now", lambda: fork_timestamp)
+    monkeypatch.setattr("tradeexecutor.cli.commands.perform_test_trade.native_datetime_utc_now", lambda: fork_timestamp)
+    monkeypatch.setattr("tradeexecutor.cli.testtrade.native_datetime_utc_now", lambda: fork_timestamp)
+
     # Set up the configuration for the live trader
     environment = {
         "EXECUTOR_ID": "test_generic_router_end_to_end",

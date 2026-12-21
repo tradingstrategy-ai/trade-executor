@@ -12,11 +12,13 @@ from tradeexecutor.strategy.default_routing_options import TradeRouting
 from tradeexecutor.strategy.execution_context import ExecutionContext
 from tradeexecutor.strategy.pandas_trader.indicator_decorator import IndicatorRegistry
 from tradeexecutor.strategy.pandas_trader.strategy_input import StrategyInput
-from tradeexecutor.strategy.trading_strategy_universe import TradingStrategyUniverse, load_partial_data
+from tradeexecutor.strategy.trading_strategy_universe import Dataset, TradingStrategyUniverse
 from tradeexecutor.strategy.universe_model import UniverseOptions
+from tradingstrategy.candle import Candle
 from tradingstrategy.chain import ChainId
 from tradingstrategy.client import Client
-from tradingstrategy.pair import HumanReadableTradingPairDescription
+from tradingstrategy.exchange import ExchangeUniverse
+from tradingstrategy.pair import HumanReadableTradingPairDescription, PandasPairUniverse
 from tradingstrategy.timebucket import TimeBucket
 
 
@@ -55,27 +57,25 @@ def create_trading_universe(
     pairs_df = pairs_df[chain_mask]
 
     exchange_universe = client.fetch_exchange_universe()
-    from tradingstrategy.pair import PandasPairUniverse
     pair_universe = PandasPairUniverse(pairs_df, exchange_universe=exchange_universe)
 
     our_pair_ids = [pair_universe.get_pair_by_human_description(desc).pair_id for desc in PAIRS]
     pairs_df = pairs_df[pairs_df["pair_id"].isin(our_pair_ids)]
 
-    dataset = load_partial_data(
-        client=client,
-        time_bucket=Parameters.candle_time_bucket,
+    # The trade UI reads execution prices from the fork. Its test needs pair
+    # metadata for routing and is independent of historical candles and TVL.
+    dataset = Dataset(
+        time_bucket=TimeBucket.not_applicable,
+        exchanges=ExchangeUniverse.from_collection(
+            [exchange_universe.get_by_id(int(exchange_id)) for exchange_id in pairs_df["exchange_id"].unique()]
+        ),
         pairs=pairs_df,
-        execution_context=execution_context,
-        universe_options=universe_options,
-        liquidity=True,
-        liquidity_time_bucket=TimeBucket.d1,
+        candles=Candle.to_dataframe(),
     )
 
     return TradingStrategyUniverse.create_from_dataset(
         dataset,
         reserve_asset="0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        forward_fill=True,
-        forward_fill_until=timestamp,
     )
 
 

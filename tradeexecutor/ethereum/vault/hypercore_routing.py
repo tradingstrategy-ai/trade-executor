@@ -74,6 +74,7 @@ from requests.exceptions import RequestException
 from web3 import Web3
 from web3.logs import DISCARD
 from web3.contract.contract import ContractFunction
+from web3.exceptions import Web3Exception
 
 from eth_defi.confirmation import wait_and_broadcast_multiple_nodes
 from eth_defi.gas import GasPriceMethod, GasPriceSuggestion, apply_gas
@@ -126,6 +127,7 @@ from eth_defi.hyperliquid.constants import (
 
 from tradeexecutor.ethereum.swap import report_failure
 from tradeexecutor.ethereum.vault import hypercore_transit_recovery as transit
+from tradeexecutor.ethereum.vault.hypercore_vault import VAULT_DETAILS_ERRORS, get_hypercore_deposit_limit
 from tradeexecutor.state.blockhain_transaction import (
     BlockchainTransaction,
     BlockchainTransactionType,
@@ -662,14 +664,15 @@ class HypercoreVaultRouting(RoutingModel):
             "and may create follow-up settlement transactions"
         )
 
-    def check_trade_before_execution(self, trade: TradeExecution) -> str | None:
+    def check_trade_before_execution(self, trade: TradeExecution, *, funded_deposit_raw: int | None = None) -> str | None:
         """Recheck a HyperCore buy before starting its first transaction.
 
         Sequential execution calls this through ``GenericRouting`` before
         reserving the trade's cash or activating the Safe. Fetching new
         ``vaultDetails`` catches a permission or leader-share change since
-        sizing. A block, missing flags, or an API request/decoding failure
-        returns a reason that causes the executor to expire the planned buy.
+        sizing. Normal leader vaults must still have capacity for the amount
+        after leaving 5% of the deposit limit unused. A refusal expires a
+        planned buy, or stops the retry of an already funded deposit.
 
         A manual permanent deposit closure is checked first, including for a
         simulated buy or a trade constructed without consulting pricing.
@@ -682,6 +685,7 @@ class HypercoreVaultRouting(RoutingModel):
         when rebroadcasting an already-started trade.
 
         :param trade: Planned trade, or a funded deposit being checked before a retry.
+        :param funded_deposit_raw: Actual USDC principal already in perp, in raw units.
         :return: No-trade reason for a blocked or unknown trade, else ``None``.
         """
         if trade.is_buy():
@@ -695,13 +699,14 @@ class HypercoreVaultRouting(RoutingModel):
         vault = HyperliquidVault(session=self._get_session(), vault_address=self._get_vault_address(trade))
         try:
             info = vault.fetch_metadata()
+            received_at = time.time()
             status = classify_hyperliquid_vault_deposit(
                 info.is_closed,
                 info.allow_deposits,
                 info.relationship_type,
                 info.leader_fraction,
             )
-        except (RequestException, ValueError, TimeoutError, KeyError, TypeError, AttributeError) as exc:
+        except VAULT_DETAILS_ERRORS as exc:
             return f"Hyperliquid vaultDetails unavailable before deposit: {type(exc).__name__}"
         if status.deposits_open is False:
             return status.closed_reason
@@ -709,6 +714,24 @@ class HypercoreVaultRouting(RoutingModel):
             return "Hyperliquid vault deposit permission flags unavailable before execution"
         if status.max_deposit == 0:
             return status.capacity_warning
+        amount_raw = self._get_raw_usdc_amount(trade) if funded_deposit_raw is None else funded_deposit_raw
+        if info.relationship_type == "normal":
+            limit = get_hypercore_deposit_limit(info, vault.vault_address, received_at)
+            if limit is None:
+                return "Current HyperCore deposit limit is unavailable"
+            if amount_raw > usdc_to_raw(limit):
+                return f"HyperCore deposit {raw_to_usdc(amount_raw)} USDC exceeds the current buffered limit of {limit} USDC"
+        if funded_deposit_raw is None:
+            if amount_raw < MINIMUM_VAULT_DEPOSIT:
+                return f"HyperCore deposit is below the {raw_to_usdc(MINIMUM_VAULT_DEPOSIT)} USDC minimum"
+            activation_minimum = MINIMUM_VAULT_DEPOSIT + DEFAULT_ACTIVATION_AMOUNT
+            if amount_raw < activation_minimum:
+                try:
+                    activated = is_account_activated(self.web3, self.safe_address)
+                except (RequestException, TimeoutError, ValueError, Web3Exception) as exc:
+                    return f"HyperCore Safe activation status is unavailable: {type(exc).__name__}"
+                if not activated:
+                    return f"HyperCore deposit is below the minimum with Safe activation ({raw_to_usdc(activation_minimum)} USDC)"
         return None
 
     def _check_full_close_before_execution(self, trade: TradeExecution) -> str | None:
@@ -3610,8 +3633,10 @@ class HypercoreVaultRouting(RoutingModel):
                     try:
                         funded = self._deposit_retry_funding(funded_since, actual_deposit_human, perp_baseline)
                         if funded and attempt < 4:
-                            if self.check_trade_before_execution(trade) is None:
+                            refusal = self.check_trade_before_execution(trade, funded_deposit_raw=deposit_raw)
+                            if refusal is None:
                                 continue
+                            logger.warning("Skipping HyperCore deposit retry for trade #%s: %s", trade.trade_id, refusal)
                         elif funded:
                             trade.other_data["hypercore_rejected_deposit_exhausted"] = {
                                 "amount_raw": deposit_raw,

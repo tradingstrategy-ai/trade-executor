@@ -5,7 +5,7 @@ import heapq
 import json
 import logging
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from io import StringIO
 from types import NoneType
@@ -37,10 +37,12 @@ from tradeexecutor.strategy.vault_gas import (
     estimate_vault_gas_usd,
 )
 from tradeexecutor.strategy.redemption import (
+    DepositBlockReason,
     DepositCheckResult,
     DepositCheckStage,
     RedemptionCheckResult,
     RedemptionCheckStage,
+    VaultClosureOutcome,
 )
 from tradeexecutor.strategy.size_risk_model import SizeRiskModel
 from tradeexecutor.strategy.weighting import (Signal, check_normalised_weights,
@@ -2520,14 +2522,14 @@ class AlphaModel:
         frozen_pairs: set[TradingPairIdentifier],
         individual_rebalance_min_threshold: USDollarAmount,
     ) -> None:
-        """Exclude blocked vault buys from rebalance and cash calculations.
+        """Size or exclude vault buys before rebalance and cash calculations.
 
         ``generate_rebalance_trades_and_triggers()`` calls this after preparing
         position adjustments. It checks buys large enough to trade, saves the
-        result on the signal, and zeros blocked adjustments. Otherwise an
-        unavailable top-up could trigger the portfolio threshold or reduce
-        the cash allocated to other buys. Cash sizing reuses this result;
-        the per-signal pass checks only the remaining vault protocols.
+        result on the signal, and applies any required live sizing limit.
+        A blocked or oversized top-up could otherwise trigger the portfolio
+        threshold or reduce cash allocated to other buys. Cash sizing reuses
+        this result. The per-signal pass checks the remaining vault protocols.
 
         HyperCore buys always use the pricing model's check. In live trading,
         when the position manager reads live admission, other vault buys use
@@ -2571,10 +2573,38 @@ class AlphaModel:
                     signal.pair,
                     stage=DepositCheckStage.buy_rebalance,
                 )
+            if deposit_check.can_deposit and deposit_check.requires_deposit_limit and not deposit_check.max_deposit:
+                unknown = deposit_check.max_deposit is None
+                reason = DepositBlockReason.unknown if unknown else DepositBlockReason.vault_max_deposit_zero
+                deposit_check = replace(
+                    deposit_check,
+                    can_deposit=False,
+                    reason_code=reason,
+                    message="Current vault deposit limit is unavailable" if unknown else "Vault deposit limit is zero",
+                    evidence_status=VaultClosureOutcome.unknown if unknown else VaultClosureOutcome.policy_blocked,
+                    evidence_source="live_adapter",
+                    evidence_reason=reason.value,
+                )
             signal.set_deposit_check_result(deposit_check)
-            if not can_interact_with_vault(signal.pair, deposit_check=deposit_check) and self._on_deposit_window_closed(signal, position_manager, deposit_check):
-                signal.position_adjust_usd = 0.0
-                signal.position_adjust_quantity = 0.0
+            if not can_interact_with_vault(signal.pair, deposit_check=deposit_check):
+                if self._on_deposit_window_closed(signal, position_manager, deposit_check):
+                    signal.position_adjust_usd = 0.0
+                    signal.position_adjust_quantity = 0.0
+                continue
+            if not deposit_check.requires_deposit_limit:
+                continue
+            if signal.position_adjust_usd > deposit_check.max_deposit:
+                logger.info("Capping deposit into %s from %.6f to %.6f USD", pair, signal.position_adjust_usd, deposit_check.max_deposit)
+                signal.position_adjust_usd = deposit_check.max_deposit
+                if individual_rebalance_min_threshold and signal.position_adjust_usd < individual_rebalance_min_threshold:
+                    signal.flags.add(TradingPairSignalFlags.individual_trade_size_too_small)
+                    signal.position_adjust_ignored = True
+                    signal.position_adjust_usd = 0.0
+                    signal.position_adjust_quantity = 0.0
+                    continue
+            self._skip_vault_signal_below_minimum(
+                signal, position_manager, Decimal(signal.position_adjust_usd), is_buy=True,
+            )
 
     def _on_deposit_window_closed(
         self,

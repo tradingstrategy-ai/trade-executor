@@ -14,7 +14,6 @@ from tradingstrategy.chain import ChainId
 from tradingstrategy.client import Client
 from tradingstrategy.lending import LendingProtocolType, UnknownLendingReserve
 from tradingstrategy.timebucket import TimeBucket
-from eth_defi.compat import native_datetime_utc_now
 
 
 def test_load_lending_dataset(persistent_test_client: Client):
@@ -242,16 +241,21 @@ def test_load_trading_and_lending_data_historical_certain_assets_only(persistent
 
 
 def test_load_trading_and_lending_data_live(persistent_test_client: Client):
-    """Load lending market data today."""
+    """Verify that live mode loads matching price and rate history.
+
+    1. Request a seven-day lookback ending in a published data window.
+    2. Check both feeds cover the requested lookback and contain valid values.
+    """
 
     client = persistent_test_client
 
-    # Load all trading and lending data on Polygon
-    # for all lending markets on a relevant time period
+    # 1. Use live-mode history_period with a fixed end to test window
+    # calculation independently of the provider's latest ingestion lag.
+    end_at = datetime.datetime(2024, 1, 2)
     dataset = load_trading_and_lending_data(
         client,
         execution_context=unit_test_trading_execution_context,
-        universe_options=UniverseOptions(history_period=datetime.timedelta(days=7)),
+        universe_options=UniverseOptions(history_period=datetime.timedelta(days=7), end_at=end_at),
         chain_id=ChainId.polygon,
         exchange_slugs="uniswap-v3",
         reserve_assets={"0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"},
@@ -262,7 +266,7 @@ def test_load_trading_and_lending_data_live(persistent_test_client: Client):
     strategy_universe = TradingStrategyUniverse.create_from_dataset(dataset)
     data_universe = strategy_universe.data_universe
 
-    # Check one loaded reserve metadata
+    # 2. Check both the rate and price feeds against the requested end.
     usdc_reserve = data_universe.lending_reserves.get_by_chain_and_symbol(ChainId.polygon, "USDC")
 
     # Check the historical rates
@@ -271,18 +275,18 @@ def test_load_trading_and_lending_data_live(persistent_test_client: Client):
 
     # Check that we did not load too old lending data
     first_rate_sample = rates.index[0]
-    assert first_rate_sample.to_pydatetime() > native_datetime_utc_now() - datetime.timedelta(days=8)
+    assert first_rate_sample.to_pydatetime() > end_at - datetime.timedelta(days=8)
 
     # Check that we did not load too old price data
     desc = (ChainId.polygon, "uniswap-v3", "WETH", "USDC", 0.0005)
     pair = data_universe.pairs.get_pair_by_human_description(desc)
     price_feed = data_universe.candles.get_candles_by_pair(pair.pair_id)
     first_price_sample = price_feed.index[0]
-    assert first_price_sample.to_pydatetime() > native_datetime_utc_now() - datetime.timedelta(days=8)
+    assert first_price_sample.to_pydatetime() > end_at - datetime.timedelta(days=8)
 
     # Check a single data sample looks correct
     # Lending rate data
-    two_days_ago = pd.Timestamp(native_datetime_utc_now() - datetime.timedelta(days=2)).floor("D")
+    two_days_ago = pd.Timestamp(end_at - datetime.timedelta(days=2))
     open = rates["open"][two_days_ago]
     close = rates["close"][two_days_ago]
     assert rates["open"][two_days_ago] > 0

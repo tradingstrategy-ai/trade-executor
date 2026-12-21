@@ -52,6 +52,8 @@ from tradeexecutor.strategy.redemption import (
     RedemptionBlockReason,
     RedemptionCheckResult,
     RedemptionCheckStage,
+    VaultTradeMinimumCheckResult,
+    VaultTradeMinimumReason,
 )
 from tradeexecutor.strategy.trade_pricing import TradePricing
 from tradeexecutor.strategy.weighting import BadWeightsException, clip_to_normalised, weight_passthrouh
@@ -2053,8 +2055,20 @@ def test_alpha_model_skips_buy_when_vault_deposits_closed(
     ]
 
 
-@pytest.mark.parametrize("block_vault", [False, True])
-@pytest.mark.parametrize("buy_threshold", [None, 0.01])
+@pytest.mark.parametrize(
+    ("block_vault", "buy_threshold", "enforce_cap", "deposit_cap", "already_held"),
+    [
+        (False, None, False, 950, False),
+        (False, 0.01, False, 950, False),
+        (True, None, False, None, False),
+        (True, 0.01, False, None, False),
+        (False, None, True, 950, False),
+        (False, None, True, 950, True),
+        (False, 0.01, True, None, False),
+        (False, 0.01, True, 4, False),
+        (False, 0.01, True, 5, False),
+    ],
+)
 def test_hypercore_deposit_result_is_shared_with_sync_cash_sizing(
     start_ts: datetime.datetime,
     strategy_universe: TradingStrategyUniverse,
@@ -2064,15 +2078,23 @@ def test_hypercore_deposit_result_is_shared_with_sync_cash_sizing(
     monkeypatch: pytest.MonkeyPatch,
     block_vault: bool,
     buy_threshold: float | None,
+    enforce_cap: bool,
+    deposit_cap: float | None,
+    already_held: bool,
 ) -> None:
     """Cash sizing and emitted buys must use the same deposit observation.
 
     1. Target two $2,500 buys with only $2,500 of available reserve cash.
     2. Provide a vault check that would change its answer on a second read.
-    3. Verify one vault read and total buys within the available cash.
+    3. Verify one vault read and total buys within the available cash, with
+       the amount applied only to an enforceable live limit.
     """
     # 1. The target book is larger than executable cash this cycle.
     state = State()
+    if already_held:
+        vault_pair = _create_hypercore_position_for_rebalance_test(state, start_ts, usdc, reserve_amount=Decimal(500))
+    else:
+        vault_pair = create_hypercore_vault_pair(quote=usdc, vault_address=HLP_VAULT_ADDRESS["mainnet"], internal_id=102)
     state.portfolio.reserves = {
         usdc: ReservePosition(
             asset=usdc,
@@ -2083,11 +2105,6 @@ def test_hypercore_deposit_result_is_shared_with_sync_cash_sizing(
             initial_deposit=Decimal(2500),
         )
     }
-    vault_pair = create_hypercore_vault_pair(
-        quote=usdc,
-        vault_address=HLP_VAULT_ADDRESS["mainnet"],
-        internal_id=102,
-    )
     manager = PositionManager(start_ts + datetime.timedelta(days=1), strategy_universe.data_universe, state, pricing_model)
     _patch_hypercore_pricing(monkeypatch, pricing_model, vault_pair)
 
@@ -2108,10 +2125,20 @@ def test_hypercore_deposit_result_is_shared_with_sync_cash_sizing(
             can_deposit=allowed,
             reason_code=DepositBlockReason.vault_deposits_closed if not allowed else None,
             message="Vault deposits closed for test" if not allowed else None,
+            max_deposit=deposit_cap if pair == vault_pair else None,
+            requires_deposit_limit=pair == vault_pair and enforce_cap,
         )
 
     monkeypatch.setattr(pricing_model, "check_deposit", check_deposit)
     monkeypatch.setattr(pricing_model, "can_deposit", lambda ts, pair: check_deposit(ts, pair).can_deposit)
+
+    def check_minimum(pair: TradingPairIdentifier, amount: Decimal, *, is_buy: bool) -> VaultTradeMinimumCheckResult | None:
+        """Supply the 5 USDC HyperCore floor without replacing historical pricing."""
+        if pair == vault_pair and is_buy and amount < 5:
+            return VaultTradeMinimumCheckResult(VaultTradeMinimumReason.below_minimum, "Below deposit minimum")
+        return None
+
+    monkeypatch.setattr(pricing_model, "check_vault_trade_minimum", check_minimum)
     model = AlphaModel(timestamp=manager.timestamp)
     model.set_signal(vault_pair, 0.5)
     model.set_signal(weth_usdc, 0.5)
@@ -2121,7 +2148,7 @@ def test_hypercore_deposit_result_is_shared_with_sync_cash_sizing(
     model.update_old_weights(state.portfolio, ignore_credit=False)
     model.calculate_target_positions(manager, investable_equity=5000.0)
 
-    # 3. An allowed vault shares the cash; a blocked vault leaves it to spot.
+    # 3. An allowed vault shares the cash, using only an enforceable cap.
     trades = model.generate_rebalance_trades_and_triggers(
         manager,
         min_trade_threshold=0.01,
@@ -2130,14 +2157,22 @@ def test_hypercore_deposit_result_is_shared_with_sync_cash_sizing(
         cap_buys_to_sync_cash=True,
     )
     assert vault_reads == 1
-    assert sum(float(trade.get_planned_reserve()) for trade in trades) == pytest.approx(2500.0, abs=1.0)
-    if block_vault:
+    if block_vault or (enforce_cap and (deposit_cap is None or deposit_cap <= 5)):
         assert len(trades) == 1
         assert trades[0].pair == weth_usdc
-        assert model.get_signal_by_pair(vault_pair).other_data["missed_deposit_usd"] == pytest.approx(2500.0)
+        if deposit_cap == 5:
+            # The order passed the early floor and was scaled under it by the cash cap.
+            assert float(trades[0].get_planned_reserve()) == pytest.approx(2500 * 2500 / 2505)
+        else:
+            assert float(trades[0].get_planned_reserve()) == pytest.approx(2500)
+        if block_vault or deposit_cap is None:
+            assert model.get_signal_by_pair(vault_pair).other_data["missed_deposit_usd"] == pytest.approx(2500)
     else:
         assert len(trades) == 2
-        assert all(float(trade.get_planned_reserve()) == pytest.approx(1250.0, abs=1.0) for trade in trades)
+        planned = {trade.pair: float(trade.get_planned_reserve()) for trade in trades}
+        expected_vault = 2500 * 950 / (2500 + 950) if enforce_cap else 1250
+        assert planned[vault_pair] == pytest.approx(expected_vault)
+        assert planned[weth_usdc] == pytest.approx(2500 - expected_vault)
 
 
 def test_alpha_model_allows_sell_when_vault_deposits_closed_but_redemptions_open(

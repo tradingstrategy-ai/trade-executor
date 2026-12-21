@@ -6,6 +6,7 @@ real so a warning cannot conceal a reserve refund or stop the next trade.
 """
 
 import datetime
+import time
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from unittest.mock import MagicMock, patch
@@ -67,6 +68,7 @@ def _execute_two_top_ups(
     retry_outcomes: list[str | None] | None = None,
     opening_deposit: bool = False,
     return_failure: str | None = None,
+    vault_equities: list[int] | None = None,
 ) -> TopUpRun:
     """Settle top-ups, by default 28.175784 and 10 USDC, of an existing 11,144.875437 USDC holding.
 
@@ -84,6 +86,8 @@ def _execute_two_top_ups(
     :param sibling_vault:
         Buy the second, 10 USDC trade in this vault instead of topping up
         the same one, as a basket does.
+    :param vault_equities:
+        Replay total vault equity in USDC at each preflight, including retries.
     :return:
         The executed state, the mocks the tests inspect and the sequential
         halt, if a trade failed.
@@ -210,7 +214,19 @@ def _execute_two_top_ups(
         return tx_hash
 
     routing._session.post.side_effect = explorer_response
-    routing.check_trade_before_execution = MagicMock(return_value=None)
+    if vault_equities is None:
+        routing.check_trade_before_execution = MagicMock(return_value=None)
+    else:
+        # Exercise the adapter and router offline with a fresh vaultDetails
+        # response each time the executor is about to move funds.
+        routing._session.post_info.return_value.json.side_effect = [
+            {
+                "name": "Test vault", "vaultAddress": pair.pool_address, "leader": SIBLING_VAULT,
+                "isClosed": False, "allowDeposits": True, "leaderFraction": 0.055,
+                "portfolio": [["day", {"accountValueHistory": [[int(time.time() * 1000), str(equity)]]}]],
+            }
+            for equity in vault_equities
+        ]
     writer = MagicMock()
     writer.events.RawAction.return_value.process_receipt.return_value = [{
         "address": CORE_WRITER_ADDRESS,
@@ -220,7 +236,7 @@ def _execute_two_top_ups(
     execution = MagicMock(spec=EthereumExecution)
     execution.max_slippage = None
     router = MagicMock()
-    router.check_trade_before_execution.return_value = None
+    router.check_trade_before_execution.side_effect = routing.check_trade_before_execution
     router.prepare_trade_before_execution.return_value = None
     router.recover_failed_trade.side_effect = routing.recover_failed_trade
 
@@ -429,6 +445,53 @@ def test_retried_deposit_uses_one_allocation_and_one_fill(rejections: int, caplo
         for record in caplog.records
     )
     assert "private-rpc-key" not in caplog.text
+
+
+@pytest.mark.parametrize("refuse_first", [False, True])
+def test_deposit_capacity_is_checked_for_each_top_up(refuse_first: bool) -> None:
+    """A change in capacity expires only the oversized top-up before funding.
+
+    1. Submit two buys to the same vault with capacity for just one of them.
+    2. Verify only the admitted buy was funded and settled.
+    """
+    # 1. At a 5.5% leader share, the buffered limits are 95 and 7.60 USDC.
+    run = _execute_two_top_ups(
+        UserVaultEquity(HLP_VAULT_ADDRESS["mainnet"], Decimal("11173.051221"), datetime.datetime(2030, 1, 1)),
+        vault_equities=[80, 1000] if refuse_first else [1000, 80],
+    )
+
+    # 2. Refusal leaves the reserve untouched for the next order.
+    refused, filled = run.trades if refuse_first else reversed(run.trades)
+    assert run.halt is None
+    assert run.execution._execute_trade_batch.call_count == 1
+    assert refused.get_status() == TradeStatus.expired
+    assert "exceeds" in refused.other_data["execution_preflight_reason"]
+    assert refused.started_at is None and not refused.blockchain_transactions
+    assert filled.get_status() == TradeStatus.success
+    assert run.reserve.quantity == Decimal(500) - filled.get_planned_reserve()
+
+
+def test_funded_retry_refusal_keeps_principal_allocated() -> None:
+    """Keep funded USDC allocated so a refused retry cannot make it spendable twice.
+
+    1. Reject a funded deposit and refuse its retry at the new limit.
+    2. Verify that there was one submission and the principal remains allocated.
+    """
+    # 1. Model a rejection followed by an execution-time capacity refusal.
+    run = _execute_two_top_ups(
+        HypercoreDepositVerificationError("price observation timed out"),
+        retry_outcomes=["Unexpected action error", None],
+        vault_equities=[1000, 80],
+    )
+
+    # 2. Keep the failed trade recoverable in the persisted accounting state.
+    assert run.halt is not None
+    assert run.execution._execute_trade_batch.call_count == 1
+    trade = State.from_json(run.state.to_json()).portfolio.get_trade_by_id(run.trades[0].trade_id)
+    assert len(trade.blockchain_transactions) == 3
+    assert trade.reserve_currency_allocated == pytest.approx(Decimal("28.175784"))
+    assert trade.other_data["hypercore_stranded_usdc"]["location"] == "hypercore_perp"
+    assert "hypercore_rejected_deposit_exhausted" not in trade.other_data
 
 
 @pytest.mark.parametrize(

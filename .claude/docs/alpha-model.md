@@ -282,15 +282,17 @@ describes the fallback for missing route evidence.
 `generate_rebalance_trades_and_triggers(position_manager, ...)` compares target
 positions with current holdings and emits trades. Before calculating the
 portfolio threshold or cash caps, it checks HyperCore buys large enough to
-trade. A failed `check_deposit()` saves the requested amount in
-`missed_deposit_usd` and sets the adjustment to zero.
+trade. For live buys of normal HyperCore vaults, `requires_deposit_limit`
+means the model must cap the increase at `max_deposit`. Pricing has already
+reserved 5% of the available capacity. A refused deposit or a missing
+required limit saves the requested amount in `missed_deposit_usd` and sets
+the adjustment to zero. Historical positive limits do not resize buys.
 
 Cash sizing and trade generation reuse the saved HyperCore result. A second
 API read between these passes could exclude an accepted buy from the cash
 budget while still generating it. The early gate excludes blocked buys from
 the portfolio threshold and both synchronous and asynchronous cash checks.
-A separate fresh
-check runs immediately before execution starts moving funds.
+Routing checks the amount again before execution starts moving funds.
 
 The remaining checks run in this order:
 

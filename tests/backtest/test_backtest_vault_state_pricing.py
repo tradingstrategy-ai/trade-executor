@@ -194,12 +194,15 @@ def test_hypercore_cutoff_assumes_open_before_enforcing_archived_state():
 def test_hypercore_open_permission_with_zero_policy_capacity_blocks_buy() -> None:
     """Backtest admission matches the live low-share safety policy.
 
-    1. Supply an explicitly open HyperCore observation with zero policy cap.
-    2. Verify the result is a capacity block rather than a false closure.
+    1. Supply open HyperCore observations with zero and positive policy caps.
+    2. Verify zero blocks deposits while a positive historical cap cannot resize a buy.
     """
     # 1. Producer records permission and amount policy in separate fields.
     pair = _FakePair(7, hypercore=True)
-    state = pd.DataFrame([_state_row(7, "2026-09-23", deposits_open=True, max_deposit=0.0)])
+    state = pd.DataFrame([
+        _state_row(7, "2026-09-23", deposits_open=True, max_deposit=0.0),
+        _state_row(7, "2026-09-25", deposits_open=True, max_deposit=950.0),
+    ])
     pricing_with_state = BacktestPricing(
         _candle_universe(),
         routing_model=None,
@@ -207,12 +210,15 @@ def test_hypercore_open_permission_with_zero_policy_capacity_blocks_buy() -> Non
         vault_state=state,
     )
 
-    # 2. A zero policy cap blocks new capital without claiming source closure.
+    # 2. Only zero blocks new capital. Historical limits never enable live sizing.
     result = pricing_with_state.check_deposit(pd.Timestamp("2026-09-24"), pair)
     assert result.can_deposit is False
     assert result.reason_code == DepositBlockReason.vault_max_deposit_zero
     assert result.max_deposit == pytest.approx(0.0)
     assert pricing_with_state.get_max_deposit(pd.Timestamp("2026-09-24"), pair) == Decimal(0)
+    later = pricing_with_state.check_deposit(pd.Timestamp("2026-09-25"), pair)
+    assert later.can_deposit and later.max_deposit == pytest.approx(950)
+    assert not later.requires_deposit_limit
 
 
 def test_hypercore_missing_state_fails_closed_after_cutoff_but_other_pairs_do_not():

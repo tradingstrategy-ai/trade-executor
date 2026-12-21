@@ -1,12 +1,13 @@
 """Test Hypercore live tradeability checks."""
 
 import datetime
-from decimal import Decimal
+import time
+from decimal import Decimal, InvalidOperation
 from unittest.mock import MagicMock
 
 from eth_defi.compat import native_datetime_utc_now
 from eth_defi.hyperliquid.api import UserVaultEquity
-from eth_defi.hyperliquid.vault import HyperliquidVault, VaultInfo
+from eth_defi.hyperliquid.vault import HyperliquidVault, PortfolioHistory, VaultInfo
 import pytest
 from requests.exceptions import Timeout
 
@@ -147,7 +148,7 @@ def test_hypercore_missing_deposit_flags_are_unknown(
     assert check.max_deposit is None
 
 
-def test_hypercore_execution_preflight_rechecks_live_status(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_hypercore_execution_preflight_rechecks_live_status(pricing: HypercoreVaultPricing, monkeypatch: pytest.MonkeyPatch) -> None:
     """Block a changed vault before activation or USDC transfer starts.
 
     1. Construct a live routing model and planned buy without broadcasting.
@@ -160,11 +161,14 @@ def test_hypercore_execution_preflight_rechecks_live_status(monkeypatch: pytest.
     routing._session = MagicMock()
     trade = MagicMock()
     trade.is_buy.return_value = True
-    trade.pair.pool_address = HLP_VAULT_ADDRESS["mainnet"]
+    trade.pair = _make_pair()
 
     # 2. The low-share block is distinct from source closure and API failure.
-    monkeypatch.setattr(HyperliquidVault, "fetch_metadata", lambda vault: _make_info())
-    assert routing.check_trade_before_execution(trade) is None
+    trade.get_planned_reserve.return_value = Decimal(10)
+    for relationship in ("parent", "child"):
+        monkeypatch.setattr(HyperliquidVault, "fetch_metadata", lambda vault: _make_info(relationship_type=relationship))
+        assert routing.check_trade_before_execution(trade) is None
+        assert not pricing.check_deposit(None, trade.pair).requires_deposit_limit
     monkeypatch.setattr(HyperliquidVault, "fetch_metadata", lambda vault: _make_info(leader_fraction=0.05))
     assert routing.check_trade_before_execution(trade).startswith("Leader share")
     monkeypatch.setattr(HyperliquidVault, "fetch_metadata", lambda vault: _make_info(allow_deposits=False))
@@ -176,10 +180,81 @@ def test_hypercore_execution_preflight_rechecks_live_status(monkeypatch: pytest.
 
     monkeypatch.setattr(HyperliquidVault, "fetch_metadata", timeout)
     assert routing.check_trade_before_execution(trade) == "Hyperliquid vaultDetails unavailable before deposit: Timeout"
+    with pytest.raises(Timeout):
+        pricing.can_deposit(None, trade.pair)
+    check = pricing.check_deposit(None, trade.pair, stage=DepositCheckStage.buy_rebalance)
+    assert not check.can_deposit and check.reason_code == DepositBlockReason.unknown
 
     # A malformed successful response is also unavailable, before funds move.
     monkeypatch.setattr(HyperliquidVault, "fetch_metadata", lambda vault: None)
     assert routing.check_trade_before_execution(trade) == "Hyperliquid vaultDetails unavailable before deposit: AttributeError"
+    # A non-numeric balance fails inside the adapter, before VaultInfo exists.
+    monkeypatch.setattr(HyperliquidVault, "fetch_metadata", MagicMock(side_effect=InvalidOperation))
+    assert pricing.check_deposit(None, trade.pair, stage=DepositCheckStage.buy_rebalance).reason_code == DepositBlockReason.unknown
+    assert "unavailable" in routing.check_trade_before_execution(trade)
+
+
+def test_hypercore_deposit_limit_reuses_fresh_vault_equity(
+    pricing: HypercoreVaultPricing,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep 5% of the headroom unused at both sizing and execution.
+
+    1. Replay fixed vaultDetails observations in pricing and routing.
+    2. Verify the cap, raw-unit boundary and the funded retry amount.
+    3. Check stale evidence, first activation and synthetic quote decimals.
+    """
+    # 1. Supply fixed public metadata so both paths can run offline.
+    pair = _make_pair()
+    routing = object.__new__(HypercoreVaultRouting)
+    routing.simulate = False
+    routing._session = MagicMock()
+    trade = MagicMock()
+    trade.pair = pair
+    trade.is_buy.return_value = True
+    now = time.time()
+    info = _make_info(leader_fraction=0.055)
+    info.portfolio["day"] = PortfolioHistory(
+        period="day",
+        account_value_history=[(datetime.datetime.fromtimestamp(now), Decimal("10000"))],
+        pnl_history=[],
+        volume=Decimal(0),
+    )
+    monkeypatch.setattr(HyperliquidVault, "fetch_metadata", lambda vault: info)
+
+    # 2. Compute the same limit in pricing and preflight, without moving funds.
+    check = pricing.check_deposit(None, pair, stage=DepositCheckStage.buy_rebalance)
+    assert check.can_deposit and check.requires_deposit_limit and check.max_deposit == 950
+    legacy_check = type(check).from_dict({"can_deposit": True, "max_deposit": 950})
+    assert legacy_check.can_deposit and not legacy_check.requires_deposit_limit
+    trade.get_planned_reserve.return_value = Decimal("950")
+    assert routing.check_trade_before_execution(trade) is None
+    trade.get_planned_reserve.return_value = Decimal("950.000001")
+    assert "exceeds" in routing.check_trade_before_execution(trade)
+    assert routing.check_trade_before_execution(trade, funded_deposit_raw=950_000_000) is None
+    assert "exceeds" in routing.check_trade_before_execution(trade, funded_deposit_raw=950_000_001)
+    info.leader_fraction = 0.05537670982028503
+    info.portfolio["day"].account_value_history[-1] = (datetime.datetime.fromtimestamp(now), Decimal("36643.9128"))
+    assert pricing.get_max_deposit(None, pair) == Decimal("3743.450030")
+
+    # 3. Preserve eligibility when sizing data is stale, and refuse a buy
+    # that cannot cover both activation and the encoder minimum.
+    info.portfolio["day"].account_value_history[-1] = (datetime.datetime.fromtimestamp(now - 61), Decimal("10000"))
+    check = pricing.check_deposit(None, pair)
+    assert check.can_deposit and check.requires_deposit_limit and check.max_deposit is None
+    assert "unavailable" in routing.check_trade_before_execution(trade)
+    info.portfolio["day"].account_value_history[-1] = (datetime.datetime.fromtimestamp(now), Decimal("10000"))
+    trade.get_planned_reserve.return_value = Decimal(6)
+    routing.web3 = MagicMock()
+    routing.lagoon_vault = MagicMock(safe_address="0x0000000000000000000000000000000000000004")
+    monkeypatch.setattr("tradeexecutor.ethereum.vault.hypercore_routing.is_account_activated", lambda web3, safe: False)
+    assert "activation" in routing.check_trade_before_execution(trade)
+    monkeypatch.setattr("tradeexecutor.ethereum.vault.hypercore_routing.is_account_activated", MagicMock(side_effect=Timeout))
+    assert "activation status is unavailable" in routing.check_trade_before_execution(trade)
+    for decimals in (6, 18):
+        pair.quote.decimals = decimals
+        assert pricing.check_vault_trade_minimum(pair, Decimal("4.999999"), is_buy=True).is_refusal
+        assert pricing.check_vault_trade_minimum(pair, Decimal("5"), is_buy=True) is None
 
 
 def test_hypercore_parent_vault_ignores_allow_deposits_flag(
