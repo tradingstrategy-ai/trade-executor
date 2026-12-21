@@ -21,14 +21,14 @@ from tradeexecutor.strategy.default_routing_options import TradeRouting
 from tradeexecutor.strategy.execution_context import ExecutionContext, unit_test_trading_execution_context
 from tradeexecutor.strategy.execution_model import AssetManagementMode
 from tradeexecutor.strategy.pandas_trader.runner import PandasTraderRunner
-from tradeexecutor.strategy.parameters import StrategyParameters
 from tradeexecutor.strategy.trade_pricing import TradePricing
-from tradeexecutor.strategy.trading_strategy_universe import TradingStrategyUniverse, load_partial_data
-from tradeexecutor.strategy.universe_model import UniverseOptions
+from tradeexecutor.strategy.trading_strategy_universe import Dataset, TradingStrategyUniverse
 from tradeexecutor.utils.timer import timed_task
 from tradingstrategy.alternative_data.coingecko import CoingeckoUniverse, categorise_pairs
+from tradingstrategy.candle import Candle
 from tradingstrategy.chain import ChainId
 from tradingstrategy.client import Client
+from tradingstrategy.exchange import ExchangeUniverse
 from tradingstrategy.pair import PandasPairUniverse
 from tradingstrategy.timebucket import TimeBucket
 from tradingstrategy.utils.token_extra_data import filter_scams
@@ -108,12 +108,7 @@ class Parameters:
     slippage_tolerance = 0.0060  # 0.6%
 
 
-def create_trading_universe(
-    timestamp: datetime.datetime,
-    client: Client,
-    execution_context: ExecutionContext,
-    universe_options: UniverseOptions,
-) -> TradingStrategyUniverse:
+def create_trading_universe(client: Client) -> TradingStrategyUniverse:
     """Create the trading universe.
 
     - Load Trading Strategy full pairs dataset
@@ -122,9 +117,8 @@ def create_trading_universe(
 
     - Get all DEX tokens for a certain Coigecko category
 
-    - Load OHCLV data for these pairs
 
-    - Load also BTC and ETH price data to be used as a benchmark
+    - Include WETH conversion pairs for live USD pricing
     """
 
     chain_id = Parameters.chain_id
@@ -185,14 +179,15 @@ def create_trading_universe(
     uni_v3 = pairs_df.loc[pairs_df["exchange_slug"] == "uniswap-v3"]
     print(f"Pairs on Uniswap v2: {len(uni_v2)}, Uniswap v3: {len(uni_v3)}")
 
-    dataset = load_partial_data(
-        client=client,
-        time_bucket=Parameters.candle_time_bucket,
+    # Live pricing reads pool balances and quotes from RPC. The routing test
+    # only needs the pair metadata, so unrelated candle gaps cannot stop it.
+    dataset = Dataset(
+        time_bucket=TimeBucket.not_applicable,
+        exchanges=ExchangeUniverse.from_collection(
+            [exchange_universe.get_by_id(int(exchange_id)) for exchange_id in pairs_df["exchange_id"].unique()]
+        ),
         pairs=pairs_df,
-        execution_context=execution_context,
-        universe_options=universe_options,
-        liquidity=True,
-        liquidity_time_bucket=TimeBucket.d1,
+        candles=Candle.to_dataframe(),
     )
 
     strategy_universe = TradingStrategyUniverse.create_from_dataset(
@@ -231,17 +226,10 @@ def test_tvl_routing_mixed(persistent_test_client, logger):
     """
     client = persistent_test_client
 
-    parameters = StrategyParameters.from_class(Parameters)
-
     execution_context = ExecutionContext(**asdict(unit_test_trading_execution_context))
     execution_context.engine_version = "0.5"
 
-    strategy_universe = create_trading_universe(
-        None,
-        client,
-        execution_context,
-        universe_options=UniverseOptions.from_strategy_parameters_class(parameters, execution_context),
-    )
+    strategy_universe = create_trading_universe(client)
 
     web3config = create_web3_config(
         json_rpc_ethereum=JSON_RPC_ETHEREUM,
