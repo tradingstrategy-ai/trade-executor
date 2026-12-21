@@ -244,6 +244,9 @@ class DepositCheckResult:
     evidence_source: str | None = None
     evidence_reason: str | None = None
 
+    #: Live sizing must enforce max_deposit, including when evidence is unavailable.
+    requires_deposit_limit: bool = False
+
 
 @dataclass_json
 @dataclass(slots=True)

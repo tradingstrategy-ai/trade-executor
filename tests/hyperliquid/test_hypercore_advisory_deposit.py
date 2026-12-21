@@ -67,6 +67,7 @@ def _execute_two_top_ups(
     retry_outcomes: list[str | None] | None = None,
     opening_deposit: bool = False,
     return_failure: str | None = None,
+    retry_refusal: str | None = None,
 ) -> TopUpRun:
     """Settle top-ups, by default 28.175784 and 10 USDC, of an existing 11,144.875437 USDC holding.
 
@@ -84,6 +85,8 @@ def _execute_two_top_ups(
     :param sibling_vault:
         Buy the second, 10 USDC trade in this vault instead of topping up
         the same one, as a basket does.
+    :param retry_refusal:
+        Simulate a change in capacity after funding the first deposit.
     :return:
         The executed state, the mocks the tests inspect and the sequential
         halt, if a trade failed.
@@ -210,7 +213,7 @@ def _execute_two_top_ups(
         return tx_hash
 
     routing._session.post.side_effect = explorer_response
-    routing.check_trade_before_execution = MagicMock(return_value=None)
+    routing.check_trade_before_execution = MagicMock(return_value=retry_refusal)
     writer = MagicMock()
     writer.events.RawAction.return_value.process_receipt.return_value = [{
         "address": CORE_WRITER_ADDRESS,
@@ -429,6 +432,29 @@ def test_retried_deposit_uses_one_allocation_and_one_fill(rejections: int, caplo
         for record in caplog.records
     )
     assert "private-rpc-key" not in caplog.text
+
+
+def test_funded_retry_refusal_keeps_principal_allocated() -> None:
+    """Keep USDC in the recorded transit balance when the limit falls.
+
+    1. Reject a funded deposit and refuse its retry at the new limit.
+    2. Verify that there was one submission and the principal remains allocated.
+    """
+    # 1. Model a rejection followed by an execution-time capacity refusal.
+    run = _execute_two_top_ups(
+        HypercoreDepositVerificationError("price observation timed out"),
+        retry_outcomes=["Unexpected action error", None],
+        retry_refusal="HyperCore deposit exceeds the current buffered limit",
+    )
+
+    # 2. Keep the failed trade recoverable in the persisted accounting state.
+    assert run.halt is not None
+    assert run.execution._execute_trade_batch.call_count == 1
+    trade = State.from_json(run.state.to_json()).portfolio.get_trade_by_id(run.trades[0].trade_id)
+    assert len(trade.blockchain_transactions) == 3
+    assert trade.reserve_currency_allocated == pytest.approx(Decimal("28.175784"))
+    assert trade.other_data["hypercore_stranded_usdc"]["location"] == "hypercore_perp"
+    assert "hypercore_rejected_deposit_exhausted" not in trade.other_data
 
 
 @pytest.mark.parametrize(
