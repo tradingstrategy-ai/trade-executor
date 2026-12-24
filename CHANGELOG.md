@@ -1,3 +1,4 @@
+- Sign with one hot wallet per chain across routing, CCTP receives, vault claims and `lagoon-reclaim-satellites`, and reserve nonces of saved transactions before replaying them. Fixes `NonceMismatch` when a trade on the primary chain follows a CCTP bridge-back (2026-12-24).
 - Cap live HyperCore vault buys at 95% of the deposit limit implied by the leader’s 5% minimum share and recheck the amount before funding (2026-12-21).
 - Skip DEX data requests for vault-only universes. Allow an optional daily Coinbase benchmark in equity charts and performance tables (2026-12-17).
 - Refuse live vault deposits before budgeting when the vault's own preflight (pause, closure, allow-list, capacity, pending request) or the Lagoon Safe's guard would reject them, with `PositionManager.check_vault_deposit()`, and warn when vault metadata disagrees with live state (2026-12-10).

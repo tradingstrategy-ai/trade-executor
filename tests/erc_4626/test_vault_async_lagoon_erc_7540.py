@@ -53,6 +53,7 @@ from eth_defi.testing.evm_snapshot_fixture import evm_snapshot_revert
 from eth_defi.token import fetch_erc20_details, USDC_NATIVE_TOKEN
 from eth_defi.trace import assert_transaction_success_with_explanation
 
+from tradeexecutor.ethereum.web3config import Web3Config
 from tradeexecutor.ethereum.ethereum_protocol_adapters import EthereumPairConfigurator
 from tradeexecutor.ethereum.execution import EthereumExecution
 from tradeexecutor.ethereum.hot_wallet_sync_model import HotWalletSyncModel
@@ -284,28 +285,6 @@ def _open_position_and_request_redeem(
     assert sell_trade.get_status() == TradeStatus.vault_settlement_pending
 
     return state, starting_equity, position, sell_trade
-
-
-class _SingleChainWeb3Config:
-    """Minimal Web3Config-like object for settlement retry tests."""
-
-    def __init__(self, chain_id: ChainId, web3: Web3):
-        self.chain_id = chain_id
-        self.web3 = web3
-
-    def get_connection(self, chain_id: ChainId) -> Web3:
-        assert chain_id == self.chain_id
-        return self.web3
-
-
-class _MultiChainWeb3Config:
-    """Minimal Web3Config-like object for multichain settlement retry tests."""
-
-    def __init__(self, connections: dict[ChainId, Web3]):
-        self.connections = connections
-
-    def get_connection(self, chain_id: ChainId) -> Web3:
-        return self.connections[chain_id]
 
 
 def _deploy_source_and_satellite_lagoon(
@@ -710,7 +689,7 @@ def test_lagoon_erc_7540_satellite_settlement_uses_satellite_chain_signer(
 
     1. Open a Base Lagoon ERC-7540 position and request a redeem, leaving it pending.
     2. Replace the default execution tx builder with a separate home-chain Anvil builder.
-    3. Attach a Web3Config-like object that maps the pending vault chain back to Base.
+    3. Attach a Web3Config that maps the pending vault chain back to Base.
     4. Settle the Base vault queue and resolve the pending settlement.
     5. Verify the claim succeeds and the recorded claim transaction targets Base.
     """
@@ -734,8 +713,10 @@ def test_lagoon_erc_7540_satellite_settlement_uses_satellite_chain_signer(
     execution_model.tx_builder = HotWalletTransactionBuilder(home_web3, strategy_hot_wallet)
     execution_model.tx_builder.init()
 
-    # 3. Attach a Web3Config-like object that maps the pending vault chain back to Base.
-    execution_model.web3config = _SingleChainWeb3Config(ChainId.base, web3)
+    # 3. Attach a Web3Config that maps the pending vault chain back to Base.
+    web3config = Web3Config(connections={ChainId.anvil: home_web3, ChainId.base: web3})
+    web3config.set_hot_wallet(ChainId.anvil, strategy_hot_wallet)
+    execution_model.web3config = web3config
 
     # 4. Settle the Base vault queue and resolve the pending settlement.
     force_lagoon_settle(target_vault, asset_manager_address)
@@ -785,10 +766,9 @@ def test_lagoon_erc_7540_satellite_safe_settlement_uses_satellite_module(
         mainnet_fork=True,
         confirmation_block_count=0,
     )
-    execution_model.web3config = _MultiChainWeb3Config({
-        ChainId.arbitrum: arbitrum_web3,
-        ChainId.base: web3,
-    })
+    web3config = Web3Config(connections={ChainId.arbitrum: arbitrum_web3, ChainId.base: web3})
+    web3config.set_hot_wallet(ChainId.arbitrum, asset_manager)
+    execution_model.web3config = web3config
     routing_model = execution_model.create_default_routing_model(strategy_universe)
     pricing_model = GenericPricing(
         EthereumPairConfigurator(

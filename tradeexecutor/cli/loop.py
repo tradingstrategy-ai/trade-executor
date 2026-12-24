@@ -24,7 +24,6 @@ import pandas as pd
 from apscheduler.events import EVENT_JOB_ERROR, EVENT_JOB_MAX_INSTANCES, EVENT_JOB_MISSED
 
 from tradingstrategy.candle import GroupedCandleUniverse
-from tradingstrategy.chain import ChainId
 from tradingstrategy.client import BaseClient
 from tradingstrategy.timebucket import TimeBucket
 
@@ -772,29 +771,8 @@ class ExecutionLoop:
         if web3config is None:
             return
 
-        hot_wallet = self.sync_model.get_hot_wallet()
-        if hot_wallet is None:
-            return
-
-        # The wallet's nonce counter belongs to the chain its transaction builder
-        # signs for. Satellite chain wallets are created and synced per trade in
-        # GenericRouting.setup_trades() and are not tracked here.
-        tx_builder = getattr(self.execution_model, "tx_builder", None)
-        tx_builder_chain_id = getattr(tx_builder, "chain_id", None)
-        if isinstance(tx_builder_chain_id, int):
-            chain_id = ChainId(tx_builder_chain_id)
-        else:
-            chain_id = web3config.default_chain_id
-
-        if chain_id is None:
-            logger.warning("Cannot refresh hot wallet %s nonce (%s): chain id unknown", hot_wallet.address, context)
-            return
-
-        refresh_hot_wallet_nonces(
-            web3config,
-            {chain_id: hot_wallet},
-            context=context,
-        )
+        # Covers the primary wallet and every satellite wallet used so far
+        refresh_hot_wallet_nonces(web3config, web3config.hot_wallets, context=context)
 
     def update_position_valuations(
             self,

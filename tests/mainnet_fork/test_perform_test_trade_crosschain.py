@@ -266,6 +266,7 @@ def execution_model(arb_web3, funded_wallet, web3config) -> EthereumExecution:
         mainnet_fork=True,
     )
     model.web3config = web3config
+    web3config.set_hot_wallet(ChainId.arbitrum, funded_wallet)
     return model
 
 

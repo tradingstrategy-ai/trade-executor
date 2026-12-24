@@ -143,7 +143,10 @@ class EthereumExecution(ExecutionModel):
             Abort execution if our hot wallet gas fee balance drops below this
 
         :param confirmation_block_count:
-            How many blocks to wait for the receipt confirmations to mitigate unstable chain tip issues
+            How many blocks to wait for the receipt confirmations to mitigate unstable chain tip issues.
+
+            Must be above zero on a real chain id, unless ``mainnet_fork`` is
+            set. See :py:meth:`validate_confirmation_configuration`.
 
         :param confirmation_timeout:
             How long we wait transactions to clear
@@ -161,7 +164,14 @@ class EthereumExecution(ExecutionModel):
             Used in unit testing, skip transaction broadcast.
 
         :param mainnet_fork:
-            Is this Anvil in automining mainnet fork mode
+            The chain is an Anvil fork that has a real chain id.
+
+            Allows ``confirmation_block_count=0`` and mines a block on each
+            confirmation poll, because Anvil mines nothing after the block
+            holding the transaction. Also makes CCTP routing skip attestation,
+            so ``receiveMessage`` is never signed. See "Blocks and
+            confirmations on Anvil" in ``docs/testing.md``.
+
         :param hypersync_api_key:
             Explicit HyperSync credential; disabled or absent credentials use RPC in executor callers.
         """
@@ -1079,7 +1089,16 @@ class EthereumExecution(ExecutionModel):
             self._log_trade_outcome(trade)
 
     def validate_confirmation_configuration(self) -> None:
-        """Check that live transaction confirmation can run before broadcasting."""
+        """Check that live transaction confirmation can run before broadcasting.
+
+        Zero confirmations would let the next trade read state from a node that
+        has not applied the previous one. Only development chain ids and
+        ``mainnet_fork`` are exempt: a plain Anvil given a real chain id needs
+        ``confirmation_block_count=1``.
+
+        :raise AssertionError:
+            If ``confirmation_block_count`` is zero on a real chain id.
+        """
 
         is_development_chain = self.web3.eth.chain_id in (
             ChainId.ethereum_tester.value,

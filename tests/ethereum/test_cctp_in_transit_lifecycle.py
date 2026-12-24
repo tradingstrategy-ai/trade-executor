@@ -17,8 +17,17 @@ from decimal import Decimal
 from unittest.mock import MagicMock, patch
 
 import pytest
+from eth_defi.cctp.receive import prepare_receive_message
+from eth_defi.cctp.transfer import get_message_transmitter_v2
+from eth_defi.hotwallet import HotWallet
+from eth_defi.provider.anvil import launch_anvil
+from eth_defi.provider.multi_provider import create_multi_provider_web3
+from tradingstrategy.chain import ChainId
 
 from tradeexecutor.ethereum.cctp.planner import inject_cctp_bridge_trades
+from tradeexecutor.ethereum.cctp.retry import check_and_retry_cctp_in_transit
+from tradeexecutor.ethereum.tx import HotWalletTransactionBuilder
+from tradeexecutor.ethereum.web3config import Web3Config
 from tradeexecutor.state.blockhain_transaction import BlockchainTransaction
 from tradeexecutor.state.identifier import (
     AssetIdentifier,
@@ -274,101 +283,89 @@ def test_executor_halt_expires_remaining_trades(
     state.perform_integrity_check()
 
 
+@pytest.mark.timeout(120)
 def test_startup_retry_resolves_in_transit(
     cctp_pair: TradingPairIdentifier,
     usdc_arbitrum: AssetIdentifier,
 ):
-    """Verify that check_and_retry_cctp_in_transit resolves an in-transit trade.
+    """Startup retry completes bridges left in transit, without reusing a nonce.
 
-    1. Create state with a bridge-out trade in cctp_in_transit status
-    2. Mock attestation to return successfully
-    3. Mock receiveMessage broadcast and receipt to succeed
-    4. Call check_and_retry_cctp_in_transit
-    5. Verify the trade transitions to success
-    6. Verify cctp_in_transit_at is cleared
-    7. Verify the trade is in the returned resolved list
+    The chain does not know a transaction that was signed and saved but never
+    reached a node, so a restarted wallet starts at that transaction's nonce.
+
+    Saved receives must also be sent in nonce order, or the later one waits out
+    its receipt timeout and the executor refuses to start.
+
+    1. Put three bridge trades to the same chain in transit.
+    2. Save unsent signed receives on the last two, the later nonce listed first.
+    3. Retry with a freshly started wallet for the destination chain.
+    4. Check all trades resolve with consecutive nonces.
+    5. Check the fresh receive was saved in the state before it was broadcast.
     """
-    from tradeexecutor.ethereum.cctp.retry import check_and_retry_cctp_in_transit
+    anvil = launch_anvil()
+    try:
+        web3 = create_multi_provider_web3(anvil.json_rpc_url)
+        funded = HotWallet.create_for_testing(web3)
 
-    state = State()
-    ts = datetime.datetime(2025, 1, 1)
+        # 1. Put three bridge trades to the same chain in transit.
+        state = State()
+        ts = datetime.datetime(2025, 1, 1)
+        state.portfolio.initialise_reserves(usdc_arbitrum)
+        reserve = state.portfolio.get_default_reserve_position()
+        reserve.quantity = Decimal(10_000)
+        reserve.reserve_token_price = 1.0
+        trades = []
+        for number in (1, 2, 3):
+            trade = _create_bridge_trade(state, cctp_pair, usdc_arbitrum, Decimal(500), ts)
+            state.start_execution(ts, trade)
+            trade.mark_broadcasted(ts)
+            trade.blockchain_transactions = [
+                BlockchainTransaction(tx_hash=f"0xapprove{number}"),
+                BlockchainTransaction(tx_hash=f"0xburn{number}"),
+            ]
+            state.mark_bridge_in_transit(ts, trade)
+            trades.append(trade)
+        fresh, saved_later, saved = trades
 
-    # 1. Create state with a bridge-out trade in cctp_in_transit status
-    state.portfolio.initialise_reserves(usdc_arbitrum)
-    reserve = state.portfolio.get_default_reserve_position()
-    reserve.quantity = Decimal(10_000)
-    reserve.reserve_token_price = 1.0
+        # 2. Save unsent signed receives on the last two, the later nonce listed first.
+        crashed_wallet = HotWallet(funded.account)
+        crashed_wallet.sync_nonce(web3)
+        saved_nonce = crashed_wallet.current_nonce
+        for trade in (saved, saved_later):
+            trade.blockchain_transactions.append(
+                HotWalletTransactionBuilder(web3, crashed_wallet).sign_transaction(
+                    get_message_transmitter_v2(web3),
+                    prepare_receive_message(web3, b"\x03" * 32, b"\x04" * 32),
+                    gas_limit=200_000,
+                )
+            )
 
-    trade = _create_bridge_trade(state, cctp_pair, usdc_arbitrum, Decimal(500), ts)
-    state.start_execution(ts, trade)
-    trade.mark_broadcasted(ts)
+        # 3. Retry with a freshly started wallet for the destination chain.
+        web3config = Web3Config(connections={ChainId.arbitrum: web3, ChainId.base: web3})
+        web3config.set_hot_wallet(ChainId.arbitrum, HotWallet(funded.account))
+        execution_model = MagicMock()
+        mined_at_save = []
+        execution_model.sync_state_before_broadcast.side_effect = lambda: mined_at_save.append(web3.eth.get_transaction_count(funded.address))
+        # Circle cannot attest a burn that never happened, so its API is mocked.
+        # The local chain has no CCTP contract: a call to an empty address succeeds.
+        with patch("eth_defi.cctp.attestation.fetch_attestation", return_value=MagicMock(message=b"\x01" * 32, attestation=b"\x02" * 32)):
+            resolved = check_and_retry_cctp_in_transit(state, execution_model, web3config, attestation_timeout=5.0)
 
-    # Add fake blockchain transactions
-    approve_tx = BlockchainTransaction()
-    approve_tx.tx_hash = "0xapprove"
-    burn_tx = BlockchainTransaction()
-    burn_tx.tx_hash = "0xburn_abc"
-    trade.blockchain_transactions = [approve_tx, burn_tx]
+        # 4. Check all trades resolve with consecutive nonces.
+        assert {t.trade_id for t in resolved} == {t.trade_id for t in trades}
+        for trade in trades:
+            assert trade.get_status() == TradeStatus.success
+            assert trade.cctp_in_transit_at is None
+        assert saved.blockchain_transactions[2].nonce == saved_nonce
+        assert saved_later.blockchain_transactions[2].nonce == saved_nonce + 1
+        assert fresh.blockchain_transactions[2].nonce == saved_nonce + 2
+        assert web3config.get_hot_wallet(ChainId.base).current_nonce == saved_nonce + 3
 
-    state.mark_bridge_in_transit(ts, trade)
-    assert trade.get_status() == TradeStatus.cctp_in_transit
-
-    # Build mock dependencies
-    mock_execution_model = MagicMock()
-    mock_execution_model.tx_builder.hot_wallet.account = MagicMock()
-
-    mock_web3config = MagicMock()
-    mock_dest_web3 = MagicMock()
-    mock_web3config.get_connection.return_value = mock_dest_web3
-
-    # 2. Mock attestation to return successfully
-    mock_attestation = MagicMock()
-    mock_attestation.message = b"\x01" * 32
-    mock_attestation.attestation = b"\x02" * 32
-
-    # 3. Mock receiveMessage broadcast and receipt to succeed
-    mock_receive_tx = BlockchainTransaction()
-    mock_receive_tx.tx_hash = "0xcccc000000000000000000000000000000000000000000000000000000000099"
-    mock_receive_tx.signed_bytes = "0xcafe"
-
-    mock_dest_web3.eth.wait_for_transaction_receipt.return_value = {"status": 1}
-
-    # 4. Call check_and_retry_cctp_in_transit with all mocks
-    #    The retry module imports these inside the function body, so
-    #    we patch them at their origin packages.
-    with (
-        patch("eth_defi.cctp.attestation.fetch_attestation", return_value=mock_attestation),
-        patch("eth_defi.cctp.transfer._resolve_cctp_domain", return_value=3),
-        patch("eth_defi.cctp.transfer.get_message_transmitter_v2", return_value=MagicMock()),
-        patch("eth_defi.cctp.receive.prepare_receive_message", return_value=MagicMock()),
-        patch("tradeexecutor.ethereum.cctp.retry.wait_for_transaction_receipt_robust", return_value={"status": 1}),
-        patch("eth_defi.hotwallet.HotWallet") as MockHW,
-        patch("tradeexecutor.ethereum.tx.HotWalletTransactionBuilder") as MockTxBuilder,
-    ):
-        mock_hw_instance = MagicMock()
-        MockHW.return_value = mock_hw_instance
-
-        mock_builder_instance = MagicMock()
-        mock_builder_instance.sign_transaction.return_value = mock_receive_tx
-        MockTxBuilder.return_value = mock_builder_instance
-
-        resolved = check_and_retry_cctp_in_transit(
-            state=state,
-            execution_model=mock_execution_model,
-            web3config=mock_web3config,
-            attestation_timeout=5.0,
-        )
-
-    # 5. Verify the trade transitions to success
-    assert trade.get_status() == TradeStatus.success
-
-    # 6. Verify cctp_in_transit_at is cleared
-    assert trade.cctp_in_transit_at is None
-
-    # 7. Verify the trade is in the returned resolved list
-    assert len(resolved) == 1
-    assert resolved[0].trade_id == trade.trade_id
-    mock_execution_model.sync_state_before_broadcast.assert_called_once()
+        # 5. Check the fresh receive was saved in the state before it was broadcast.
+        # Only the two saved receives were mined at that point.
+        assert mined_at_save == [saved_nonce + 2]
+    finally:
+        anvil.close()
 
 
 @pytest.mark.timeout(300)

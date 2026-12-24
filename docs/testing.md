@@ -93,6 +93,50 @@ Validate any proposed scope change with the full affected modules under their
 CI xdist configuration, including repeated deployment cases, rather than relying
 on a single passing test or increasing timeouts around an unresponsive process.
 
+### Blocks and confirmations on Anvil
+
+Anvil mines a block when it receives a transaction, and then stops. A wait for
+more than zero confirmations never finishes unless something mines the next
+blocks. The helpers differ:
+
+| Wait | On Anvil |
+| --- | --- |
+| `wait_and_broadcast_multiple_nodes()`, used by `EthereumExecution` | Mines a block about once a second while it waits, so confirmations arrive. `mine_blocks=True` also mines on every poll |
+| `wait_for_transaction_receipt_robust()` | Returns at the receipt and ignores the confirmation settings |
+| `wait_transactions_to_complete()` | Does not mine. Raises `ConfirmationTimedOut` when asked for confirmations |
+| Your own loop on `eth.block_number` | Does not mine. Call `mine(web3)` from `eth_defi.provider.anvil` |
+
+`EthereumExecution` refuses `confirmation_block_count=0` with
+`AssertionError: confirmation_block_count set to 0` when the chain ID is a real
+one, even if the node is Anvil. Pass `confirmation_block_count=1`, or
+`mainnet_fork=True` when the test is a fork. Plain Anvil, chain ID 31337, accepts
+zero.
+
+To give a plain Anvil a real chain ID without forking, set it before creating the
+connection the test uses. The connection caches the chain ID on its first read:
+
+```python
+anvil = launch_anvil()
+setup = create_multi_provider_web3(anvil.json_rpc_url)
+setup.provider.make_request("anvil_setChainId", [42161])
+setup.provider.make_request("anvil_setNonce", [address, hex(87)])
+web3 = create_multi_provider_web3(anvil.json_rpc_url)
+assert web3.eth.chain_id == 42161
+```
+
+### What Anvil tests do not show
+
+- **CCTP receives.** `EthereumPairConfigurator` turns on `skip_attestation` for
+  any Anvil connection, so `receiveMessage` is never signed. A test about its
+  nonce or signature must create `CctpBridgeRouting(web3config=...)` directly and
+  mock only `eth_defi.cctp.attestation.fetch_attestation`. See
+  `tests/ethereum/test_cctp_settlement.py::test_primary_chain_trade_after_bridge_back`.
+- **Nonce collisions between components.** Sign for real when two components use
+  the same key. Mocking the wallet or the transaction builder hides a duplicate
+  nonce. Check the sequence of nonces, not only that each trade succeeded.
+- **Lagging nodes.** Anvil is one node with one state. Simulate a stale read by
+  patching the call, and follow
+  [JSON-RPC behaviour in live execution](json-rpc.md) in the code under test.
 
 ## Interactive tests
 

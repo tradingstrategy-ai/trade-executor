@@ -47,7 +47,6 @@ from eth_defi.cctp.constants import CCTP_DOMAIN_TO_CHAIN_ID
 from eth_defi.cctp.events import fetch_deposit_for_burn_events
 from eth_defi.cctp.monitor import CCTPTransferStatus, fetch_transfer_status
 from eth_defi.cctp.transfer import _resolve_cctp_domain, get_message_transmitter_v2
-from eth_defi.hotwallet import HotWallet
 from eth_defi.provider.anvil import fund_erc20_on_anvil, is_anvil
 from eth_defi.token import USDC_NATIVE_TOKEN, fetch_erc20_details
 from tabulate import tabulate
@@ -73,7 +72,6 @@ from tradeexecutor.ethereum.lagoon.execution import LagoonExecution
 from tradeexecutor.state.trade import TradeStatus
 from tradeexecutor.strategy.execution_model import AssetManagementMode
 from tradeexecutor.strategy.strategy_module import read_strategy_module
-from tradeexecutor.utils.key import ensure_0x_prefixed_private_key
 
 logger = logging.getLogger(__name__)
 
@@ -300,7 +298,7 @@ def _discover_unreceived_burns(
     return burns
 
 
-def _complete_unrecorded_burn(*, web3config, burn: dict, private_key: str) -> str:
+def _complete_unrecorded_burn(*, web3config, burn: dict) -> str:
     """Broadcast ``receiveMessage`` for a burn that is missing from the state file.
 
     The mint recipient and amount are encoded in the attested message, so this
@@ -315,8 +313,7 @@ def _complete_unrecorded_burn(*, web3config, burn: dict, private_key: str) -> st
     dest_web3 = web3config.get_connection(ChainId(burn["dest_chain_id"]))
     assert dest_web3 is not None, f"No JSON-RPC connection configured for destination chain {burn['dest_slug']}"
 
-    wallet = HotWallet.from_private_key(ensure_0x_prefixed_private_key(private_key))
-    wallet.sync_nonce(dest_web3)
+    wallet = web3config.get_hot_wallet(ChainId(burn["dest_chain_id"]))
     return receive_usdc_cctp(
         dest_web3=dest_web3,
         message=status.message,
@@ -329,13 +326,13 @@ def _complete_unrecorded_burn(*, web3config, burn: dict, private_key: str) -> st
 
 def _bridge_satellite_to_master(
     *,
+    web3config,
     sat_web3,
     sat_vault,
     master_web3,
     master_chain_id: int,
     master_safe_address: str,
     amount_raw: int,
-    private_key: str,
     attestation_timeout: float,
 ) -> dict:
     """Bridge USDC from one satellite Safe back to the master Safe via CCTP.
@@ -343,8 +340,8 @@ def _bridge_satellite_to_master(
     Composed from the eth_defi burn / attest / receive primitives rather than
     the all-in-one :func:`bridge_usdc_cctp`, because that helper reuses a single
     :class:`HotWallet` nonce counter across both the source and destination
-    chains. Source and destination nonces differ on live chains, so we sign with
-    a freshly nonce-synced wallet per chain — mirroring the production routing.
+    chains. Source and destination nonces differ on live chains, so each chain
+    signs with its own wallet from ``web3config``, as the production routing does.
 
     On Anvil forks Circle's Iris API cannot attest the burn, so after the real
     burn through the guard the mint is materialised on the master chain with
@@ -357,8 +354,7 @@ def _bridge_satellite_to_master(
     source_chain_id = sat_web3.eth.chain_id
 
     # Burn on the satellite chain through the Lagoon guard module.
-    source_wallet = HotWallet.from_private_key(ensure_0x_prefixed_private_key(private_key))
-    source_wallet.sync_nonce(sat_web3)
+    source_wallet = web3config.get_hot_wallet(ChainId(source_chain_id))
     burn_result = burn_usdc_cctp(
         source_web3=sat_web3,
         source_vault=sat_vault,
@@ -402,9 +398,8 @@ def _bridge_satellite_to_master(
         timeout=attestation_timeout,
     )
 
-    # Receive (mint) on the master chain with a wallet synced to the master nonce.
-    master_wallet = HotWallet.from_private_key(ensure_0x_prefixed_private_key(private_key))
-    master_wallet.sync_nonce(master_web3)
+    # Receive (mint) on the master chain
+    master_wallet = web3config.get_hot_wallet(ChainId(master_chain_id))
     receive_tx_hash = receive_usdc_cctp(
         dest_web3=master_web3,
         message=attestation.message,
@@ -683,19 +678,8 @@ def lagoon_reclaim_satellites(
             print("Aborted")
             sys.exit(1)
 
-    # Execute: complete unrecorded burns first (mints land in a Safe).
-    for burn in unrecorded_burns:
-        receive_tx_hash = _complete_unrecorded_burn(
-            web3config=web3config,
-            burn=burn,
-            private_key=private_key,
-        )
-        logger.info(
-            "Completed unrecorded burn %s on %s — receive tx %s on %s",
-            burn["burn_tx_hash"], burn["slug"], receive_tx_hash, burn["dest_slug"],
-        )
-
-    # Complete in-transit transfers recorded in the state file.
+    # Execute: complete in-transit transfers recorded in the state file. These go
+    # first, because a saved receiveMessage already owns its nonce.
     if in_transit:
         logger.info("Completing %d in-transit CCTP transfer(s)", len(in_transit))
         resolved = check_and_retry_cctp_in_transit(
@@ -707,6 +691,17 @@ def lagoon_reclaim_satellites(
         if resolved:
             store.sync(state)
         logger.info("  Resolved %d in-transit transfer(s)", len(resolved))
+
+    # Complete unrecorded burns, so their mints land in a Safe too.
+    for burn in unrecorded_burns:
+        receive_tx_hash = _complete_unrecorded_burn(
+            web3config=web3config,
+            burn=burn,
+        )
+        logger.info(
+            "Completed unrecorded burn %s on %s — receive tx %s on %s",
+            burn["burn_tx_hash"], burn["slug"], receive_tx_hash, burn["dest_slug"],
+        )
 
     # Re-read balances: completions above may have minted USDC to satellite
     # Safes, which must be swept home along with the previously seen balances.
@@ -726,13 +721,13 @@ def lagoon_reclaim_satellites(
 
         logger.info("Bridging %s USDC from %s back to master Safe", balance, slug)
         bridged = _bridge_satellite_to_master(
+            web3config=web3config,
             sat_web3=sat_web3,
             sat_vault=sat_vault,
             master_web3=master_web3,
             master_chain_id=master_chain_id,
             master_safe_address=master_safe_address,
             amount_raw=amount_raw,
-            private_key=private_key,
             attestation_timeout=attestation_timeout,
         )
         results.append({"chain": slug, "amount": balance, **bridged})

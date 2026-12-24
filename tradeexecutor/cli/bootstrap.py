@@ -738,6 +738,8 @@ def create_execution_and_sync_model(
         hot_wallet = HotWallet.from_private_key(
             ensure_0x_prefixed_private_key(private_key)
         )
+        # Every component signing for any chain gets its wallet from here
+        web3config.set_hot_wallet(web3config.default_chain_id, hot_wallet)
         sync_model = create_sync_model(
             asset_management_mode,
             web3,

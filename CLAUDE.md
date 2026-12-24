@@ -19,6 +19,8 @@ working on that area:
 | `.claude/docs/phase-aware-alpha-model.md` | Phase-aware alpha model — parking window-gated vault deposits in a yield-bearing queue vault, park/promote event log, correctness invariants, backtest window modelling, diagnostics charts |
 | `docs/vault-closure.md` and `docs/api/vault-closure.md` | Unified admission rules for strategies and charts; keep protocol evidence, live account restrictions and optional strategy policy separate |
 | [Backtest universe preservation](docs/backtest-universe-preservation.md) | **Read before changing or reviewing backtest selection, admission, timing or notebook conversion**: prevent live-readiness requirements from silently narrowing historical coverage |
+| [JSON-RPC behaviour](docs/json-rpc.md) | **Read before writing code that signs, broadcasts, waits for a transaction or reads state after one**: one hot wallet per chain, nonce rules, lagging nodes and provider failures |
+| [Blocks and confirmations on Anvil](docs/testing.md#blocks-and-confirmations-on-anvil) | **Read before writing a test that broadcasts**: which waits mine blocks, chain ID and confirmation settings, and what Anvil tests cannot show |
 | `docs/strategy-parameters.md` | **Read before writing or editing a strategy module**: the one module-level variable, which `Parameters` the engine reads, and what must not go in `Parameters` (deployment output, protocol constants, test knobs, environment variables) |
 
 ## Vault protocol special cases
@@ -274,6 +276,7 @@ source .local-test.env && PYTHONPATH="$(pwd):$PYTHONPATH" poetry run pytest test
 - Don't do hardcoded token decimal multiply, use `TokenDetails.convert_to_raw()`
 - Use `TokenDetails.transfer()` and similar - do not do raw ERC-20 contract calls unless needed
 - Use `eth_defi.hotwallet.HotWallet` for deployer accounts and signing transactions when possible
+- Inside the executor, get the wallet for a chain from `Web3Config.get_hot_wallet()`. Never create a second `HotWallet` from the same account: the two sign with the same nonce. See [JSON-RPC behaviour](docs/json-rpc.md#one-wallet-per-chain).
 
 ## Web3
 

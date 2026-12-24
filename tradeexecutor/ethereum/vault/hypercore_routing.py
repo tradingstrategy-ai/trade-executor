@@ -2717,10 +2717,9 @@ class HypercoreVaultRouting(RoutingModel):
         # Activation cost is tracked per-trade in trade.other_data, not
         # on the instance, so there is no stale state to reset between cycles.
 
-        # In multichain setups, GenericRouting creates a satellite wallet
-        # with the correct nonce for this chain and wraps it in a
-        # LagoonTransactionBuilder with the satellite vault.  Use these
-        # instead of the originals (which target the primary chain).
+        # In multichain setups, GenericRouting supplies a
+        # LagoonTransactionBuilder for the satellite vault. Its wallet is the
+        # one Web3Config keeps for this chain, the same object as our deployer.
         #
         # Note: the primary-chain gas check does NOT cover satellite chains.
         # If the deployer runs out of HYPE on HyperEVM, multicall transactions

@@ -186,6 +186,13 @@ class Web3Config:
     #: Anvil forks per chain (for multi-chain simulation)
     anvils: dict = field(default_factory=dict)  # dict[ChainId, AnvilLaunch]
 
+    #: The one hot wallet that signs for each chain in this process.
+    #:
+    #: :py:meth:`set_hot_wallet` registers the executor's primary wallet at
+    #: bootstrap. :py:meth:`get_hot_wallet` adds a wallet for the same account
+    #: on each satellite chain when that chain is first signed for.
+    hot_wallets: dict[ChainId, HotWallet] = field(default_factory=dict)
+
     #: Is this mainnet fork for simulation deployment
     mainnet_fork_simulation = False
 
@@ -460,6 +467,59 @@ class Web3Config:
             if custody_chain_id != chain_id:
                 return self.connections[custody_chain_id]
         return self.connections[chain_id]
+
+    def set_hot_wallet(self, chain_id: ChainId, hot_wallet: HotWallet) -> None:
+        """Register the executor's primary-chain wallet.
+
+        Called by
+        :py:func:`tradeexecutor.cli.bootstrap.create_execution_and_sync_model`
+        with the same object the sync model and the transaction builder use.
+        Discards earlier registrations, because satellite wallets are created
+        from the registered wallet's account.
+
+        :param chain_id: The executor's default chain.
+        :param hot_wallet: Wallet signing for that chain.
+        """
+        assert isinstance(hot_wallet, HotWallet), f"Expected HotWallet, got {type(hot_wallet)}"
+        self.hot_wallets = {ChainId(normalise_custody_chain_id(chain_id.value)): hot_wallet}
+
+    def get_hot_wallet(self, chain_id: ChainId) -> HotWallet:
+        """Return the only wallet object that may sign for a chain.
+
+        A :py:class:`~eth_defi.hotwallet.HotWallet` counts nonces in memory.
+        Two objects for one key and chain hand out the same nonce twice, which
+        stopped the ECO executor when a CCTP ``receiveMessage`` and the next
+        trade were both signed with nonce 87. See
+        https://github.com/tradingstrategy-ai/strategies/issues/143.
+
+        The primary chain returns the registered object. Each satellite chain
+        gets one wallet for the same account, created on first use and kept,
+        because every chain has its own nonce sequence.
+
+        Do not create a wallet from another wallet's account at a signing site,
+        even if it is synced first. See ``docs/json-rpc.md``.
+
+        :param chain_id:
+            Chain to sign for. Synthetic native-vault chains share the wallet
+            of their custody chain, as in :py:meth:`get_connection`.
+        :return: Wallet with an initialised nonce counter.
+        :raise RuntimeError:
+            If no primary wallet is registered. Signing with a substitute
+            wallet would bring the nonce collision back.
+        """
+        if not self.hot_wallets:
+            raise RuntimeError(f"Cannot sign for {chain_id.name}: no hot wallet registered. Call Web3Config.set_hot_wallet() first")
+
+        chain_id = ChainId(normalise_custody_chain_id(chain_id.value))
+        wallet = self.hot_wallets.get(chain_id)
+        if wallet is None:
+            # All registered wallets share the executor's one account
+            primary = next(iter(self.hot_wallets.values()))
+            wallet = HotWallet(primary.account)
+        if wallet.current_nonce is None:
+            wallet.sync_nonce(self.get_connection(chain_id))
+        self.hot_wallets[chain_id] = wallet
+        return wallet
 
     def get_default(self) -> Web3:
         """Getst the default connection.

@@ -10,20 +10,19 @@ GenericRouting.setup_trades() crashes with:
 2. Create a real GenericRoutingState with a HypercoreVaultRouting state entry
 3. Use a real LagoonTransactionBuilder subclass for the isinstance check
 4. Call setup_trades — verify it does NOT crash with the satellite lookup error
-5. It will fail later (nonce sync on SimpleNamespace web3) but the satellite
-   lookup at line 201 must succeed first
+5. Check trades are signed for the HyperEVM Safe with one shared wallet
 """
 
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-import pytest
 from eth_defi.compat import native_datetime_utc_now
 from eth_defi.hotwallet import HotWallet
 from eth_account import Account
 from tradingstrategy.chain import ChainId
 
 from tradeexecutor.ethereum.lagoon.tx import LagoonTransactionBuilder
+from tradeexecutor.ethereum.web3config import Web3Config
 from tradeexecutor.ethereum.vault.hypercore_vault import create_hypercore_vault_pair
 from tradeexecutor.state.identifier import AssetIdentifier
 from tradeexecutor.state.state import State
@@ -63,8 +62,8 @@ def test_hypercore_satellite_vault_lookup_maps_chain_9999_to_999() -> None:
     2. Install a state-checkpoint callback and a child-router recorder.
     3. Build a real routing state with a Lagoon transaction builder.
     4. Create a trade for the synthetic HyperCore chain.
-    5. Call setup_trades and let the fake Web3 fail after satellite lookup.
-    6. Verify callback propagation and that lookup did not use synthetic chain 9999.
+    5. Call setup_trades twice, as for two trades in one cycle.
+    6. Verify callback propagation, the HyperEVM Safe, and one shared wallet.
     """
     # 1. Build the HyperCore pair and a GenericRouting with a HyperEVM satellite vault.
     usdc = AssetIdentifier(
@@ -80,15 +79,14 @@ def test_hypercore_satellite_vault_lookup_maps_chain_9999_to_999() -> None:
     satellite_vault = SimpleNamespace(
         safe_address="0x2222222222222222222222222222222222222222",
         trading_strategy_module_address="0x3333333333333333333333333333333333333333",
-        web3=SimpleNamespace(eth=SimpleNamespace(chain_id=999)),
     )
 
-    # A stub routing model — setup_trades will be called on this after
-    # the satellite lookup. It doesn't need to work, just not crash before
-    # the satellite lookup code.
+    # A stub routing model recording the builder it is asked to sign with
     propagated_callbacks = []
+    used_builders = []
     stub_routing_model = SimpleNamespace(
         set_pre_broadcast_state_sync_callback=propagated_callbacks.append,
+        setup_trades=lambda routing_state, **kwargs: used_builders.append(routing_state.tx_builder),
     )
 
     hypercore_routing_id = ProtocolRoutingId(router_name="hypercore_vault", exchange_slug=None)
@@ -102,15 +100,18 @@ def test_hypercore_satellite_vault_lookup_maps_chain_9999_to_999() -> None:
     web3_999 = SimpleNamespace(
         eth=SimpleNamespace(
             chain_id=999,
-            get_transaction_count=lambda addr: 0,
+            get_transaction_count=lambda addr, block="latest": 0,
         ),
+        provider=SimpleNamespace(),
     )
+    satellite_vault.web3 = web3_999
+    hot_wallet = HotWallet(TEST_ACCOUNT)
+    web3config = Web3Config(connections={ChainId.hyperliquid: web3_999})
+    web3config.set_hot_wallet(ChainId.arbitrum, hot_wallet)
 
     pair_configurator = SimpleNamespace(
         satellite_vaults={ChainId.hyperliquid.value: satellite_vault},
-        web3config=SimpleNamespace(
-            get_connection=lambda chain_id: web3_999,
-        ),
+        web3config=web3config,
         match_router=lambda p: hypercore_routing_id,
         get_config=lambda rid: hypercore_config,
     )
@@ -122,7 +123,6 @@ def test_hypercore_satellite_vault_lookup_maps_chain_9999_to_999() -> None:
     routing.set_pre_broadcast_state_sync_callback(checkpoint_callback)
 
     # 3. Build a real routing state with a Lagoon transaction builder.
-    hot_wallet = HotWallet(TEST_ACCOUNT)
     tx_builder = _TestLagoonTransactionBuilder(
         chain_id=ChainId.arbitrum.value,  # Primary chain (not HyperEVM)
         hot_wallet=hot_wallet,
@@ -163,22 +163,18 @@ def test_hypercore_satellite_vault_lookup_maps_chain_9999_to_999() -> None:
     )
     state = State()
 
-    # 5. Call setup_trades — the satellite lookup should find
-    # satellite_vaults[999] (not satellite_vaults[9999]) thanks to the mapping.
-    # It will fail AFTER the lookup (nonce sync on fake web3, or
-    # LagoonTransactionBuilder construction with the namespace vault).
-    with pytest.raises(Exception) as exc_info:
+    # 5. Call setup_trades twice, as for two trades in one cycle.
+    for _ in range(2):
         routing.setup_trades(
             state=state,
             routing_state=routing_state,
             trades=[trade],
         )
 
-    # 6. Verify callback propagation and that lookup did not use synthetic chain 9999.
-    # Any other error means we got past the 9999 → 999 mapping.
-    error_msg = str(exc_info.value)
-    assert propagated_callbacks == [checkpoint_callback]
-    assert "No satellite vault configured for chain 9999" not in error_msg, (
-        f"Chain 9999 → 999 mapping failed. The satellite vault lookup used "
-        f"the synthetic chain_id 9999 instead of HyperEVM 999: {error_msg}"
-    )
+    # 6. Verify callback propagation, the HyperEVM Safe, and one shared wallet.
+    # satellite_vaults is keyed by 999, so a lookup by 9999 would have raised.
+    assert propagated_callbacks == [checkpoint_callback] * 2
+    assert [builder.vault for builder in used_builders] == [satellite_vault] * 2
+    assert used_builders[0].hot_wallet is used_builders[1].hot_wallet
+    assert used_builders[0].hot_wallet is not hot_wallet
+    assert router_state.tx_builder is tx_builder
