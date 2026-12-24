@@ -74,6 +74,7 @@ def test_cli_state_writer_conflicts(tmp_path: Path, monkeypatch: pytest.MonkeyPa
             ["close-position", *common],
             ["check-position-triggers", *common],
             ["lagoon-settle", *common],
+            ["rebuild-exchange-account-share-price", *common],
             ["claim-hypercore-vault-dust", *common],
             ["vault-test-trade", "--state-file", str(path), "--id", "lock-test", "--auto-real", "--asset-management-mode", "lagoon"],
             ["backtest", *common, "--trading-strategy-api-key", "unused"],
