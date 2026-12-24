@@ -30,6 +30,13 @@ from tradingstrategy.timebucket import TimeBucket
 from tradingstrategy.universe import Universe
 from tradingstrategy.utils.forward_fill import forward_fill
 
+#: End of the period loaded by the tests that use the live data loader.
+#:
+#: Trading Strategy stopped updating DEX market data on 10 December 2026. A
+#: history period that ends now has been empty since 24 December 2026, and the
+#: loader then raises ``NoJSONLData``.
+DEX_DATA_END_AT = datetime.datetime(2026, 12, 1)
+
 
 @pytest.fixture(scope="module")
 def strategy_universe() -> TradingStrategyUniverse:
@@ -561,7 +568,7 @@ def test_indicator_single_pair_live_trading_universe(persistent_test_client, ind
 
     client = persistent_test_client
 
-    universe_options = UniverseOptions(history_period=datetime.timedelta(days=14))
+    universe_options = UniverseOptions(history_period=datetime.timedelta(days=14), end_at=DEX_DATA_END_AT)
 
     pair = (ChainId.polygon, "uniswap-v3", "WMATIC", "USDC", 0.0005)
 
@@ -623,7 +630,7 @@ def test_indicator_dependency_resolution(persistent_test_client, indicator_stora
 
     client = persistent_test_client
 
-    universe_options = UniverseOptions(history_period=datetime.timedelta(days=14))
+    universe_options = UniverseOptions(history_period=datetime.timedelta(days=14), end_at=DEX_DATA_END_AT)
 
     pair = (ChainId.polygon, "uniswap-v3", "WMATIC", "USDC", 0.0005)
 
@@ -740,7 +747,7 @@ def test_indicator_dependency_order_error(persistent_test_client, indicator_stor
 
     client = persistent_test_client
 
-    universe_options = UniverseOptions(history_period=datetime.timedelta(days=14))
+    universe_options = UniverseOptions(history_period=datetime.timedelta(days=14), end_at=DEX_DATA_END_AT)
 
     pair = (ChainId.polygon, "uniswap-v3", "WMATIC", "USDC", 0.0005)
 
