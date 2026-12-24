@@ -17,6 +17,9 @@ from tradeexecutor.strategy.cycle import CycleDuration
 from tradeexecutor.strategy.execution_context import unit_test_execution_context
 
 
+CI = os.environ.get("CI") == "true"
+
+
 @pytest.fixture(scope="module")
 def logger(request):
     """Setup test logger."""
@@ -29,6 +32,9 @@ def strategy_file() -> Path:
 
 
 
+# Kaleido draws each chart in headless Chrome and gives up after 90 seconds.
+# On 24 December 2026 this failed two slow test group runs with TimeoutError.
+@pytest.mark.skipif(CI, reason="Headless Chrome sometimes exceeds Kaleido's 90 second limit per chart on a busy CI runner")
 @pytest.mark.slow_test_group
 def test_backtest_charts(
     persistent_test_client,
