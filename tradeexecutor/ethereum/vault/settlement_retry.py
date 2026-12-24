@@ -19,13 +19,13 @@ docs/state-persistence.md for the pre-broadcast save contract.
 """
 
 import logging
+import math
 from decimal import Decimal
 from itertools import chain as ichain
 
 from eth_defi.abi import get_topic_signature_from_event
 from eth_defi.compat import native_datetime_utc_now
 from eth_defi.event_reader.conversion import convert_bytes32_to_address, convert_bytes32_to_uint
-from eth_defi.hotwallet import HotWallet
 from eth_defi.provider.receipt import wait_for_transaction_receipt_robust
 from eth_defi.provider.broken_provider import get_block_tip_latency
 from eth_defi.vault.deposit_redeem import (
@@ -44,7 +44,7 @@ from web3.types import TxReceipt
 from tradeexecutor.ethereum.lighter.lighter_pool_routing import LighterPoolRouting
 from tradeexecutor.ethereum.lighter.idle_collateral import refresh_lighter_idle_collateral
 from tradeexecutor.exchange_account.lighter import create_executor_lighter_session
-from tradeexecutor.ethereum.nonce import reserve_saved_transaction_nonces
+from tradeexecutor.ethereum.nonce import reserve_saved_transaction_nonce
 from tradeexecutor.ethereum.tx import HotWalletTransactionBuilder, TransactionBuilder
 from tradeexecutor.ethereum.vault.settlement_estimate import refresh_vault_settlement_estimate
 from tradeexecutor.ethereum.vault.settlement_policy import get_vault_settlement_confirmations, validate_single_redemption_ticket
@@ -61,61 +61,73 @@ logger = logging.getLogger(__name__)
 VAULT_SETTLEMENT_RECEIPT_TIMEOUT = 120
 
 
-def _get_chain_hot_wallet(execution_model, web3: Web3, chain_id: int) -> HotWallet:
-    """Get the wallet that signs settlement transactions on a chain.
+def _get_wallet_registry(execution_model, web3config):
+    """Get the ``Web3Config`` holding satellite wallets.
 
-    The primary chain uses the transaction builder's own wallet, so callers
-    without a multichain ``web3config`` keep working.
+    :param web3config:
+        The sweep's own argument. Callers that leave it out fall back to the
+        execution model's, which bootstrap sets to the same object.
     """
-    tx_builder = execution_model.tx_builder
-    if isinstance(tx_builder.chain_id, int) and chain_id != tx_builder.chain_id:
-        return execution_model.web3config.get_hot_wallet(ChainId(chain_id))
-    if tx_builder.hot_wallet.current_nonce is None:
-        tx_builder.hot_wallet.sync_nonce(web3)
-    return tx_builder.hot_wallet
+    return web3config if web3config is not None else getattr(execution_model, "web3config", None)
+
+
+def _get_unmined_transactions(trade: TradeExecution) -> list[BlockchainTransaction]:
+    """List a trade's signed transactions that have no recorded receipt.
+
+    These may never have reached a node, so the sweep may rebroadcast them. For
+    a vault claim that is the last transaction, for a Lighter pool trade its
+    deposit transactions or its claim.
+    """
+    return [
+        tx for tx in trade.blockchain_transactions
+        if tx.signed_bytes and tx.nonce is not None and tx.chain_id is not None and tx.status is None
+    ]
 
 
 def _reserve_saved_settlement_nonces(trades: list[TradeExecution], execution_model, web3config) -> None:
-    """Reserve nonces of every saved transaction this sweep may rebroadcast.
+    """Reserve the nonces of the saved transactions this sweep may rebroadcast.
 
     Runs before the first trade is processed: a fresh claim for one trade must
-    not take the nonce of another trade's saved claim.
+    not take the nonce of another trade's saved claim on the same chain. See
+    :py:func:`tradeexecutor.ethereum.nonce.reserve_saved_transaction_nonce`.
 
-    :param trades: Pending settlement trades of the sweep.
-    :param execution_model: Execution model with the transaction builder.
-    :param web3config: Multichain connections, or ``None`` on a single chain.
+    :param trades:
+        Pending settlement trades of the sweep.
+    :param execution_model:
+        Execution model with the primary chain's transaction builder.
+    :param web3config:
+        Registry of satellite chain wallets. May be ``None`` if every trade
+        settles on the primary chain.
     """
     for trade in trades:
-        if trade.pair.is_lighter_pool():
-            # Pool phases rebroadcast their deposits as well as their claims
-            chain_id = ChainId.ethereum.value
-            saved = trade.blockchain_transactions
-        else:
-            chain_id = trade.other_data.get("vault_chain_id")
-            saved = trade.blockchain_transactions[_get_initial_tx_count(trade):]
-        saved = [tx for tx in saved if tx.signed_bytes]
-        if chain_id is None or not saved:
-            continue
-        web3 = web3config.get_connection(ChainId(chain_id)) if web3config is not None else execution_model.web3
-        reserve_saved_transaction_nonces(_get_chain_hot_wallet(execution_model, web3, chain_id), saved)
-
-
-def _get_initial_tx_count(trade: TradeExecution) -> int:
-    """Count the request transactions preceding any claim on a vault trade.
-
-    ``vault_request_tx_count`` now means manager request calls only, excluding
-    a separately signed allowance. Keep the old field as a fallback for state
-    files created before ``vault_initial_tx_count`` was introduced.
-    """
-    return trade.other_data.get("vault_initial_tx_count", trade.other_data.get("vault_request_tx_count", 1))
+        for tx in _get_unmined_transactions(trade):
+            tx_builder = execution_model.tx_builder
+            if tx.chain_id == tx_builder.chain_id:
+                # Callers on a single chain may not have a web3config
+                hot_wallet = tx_builder.hot_wallet
+                if hot_wallet.current_nonce is None:
+                    hot_wallet.sync_nonce(tx_builder.web3)
+            else:
+                try:
+                    hot_wallet = web3config.get_hot_wallet(ChainId(tx.chain_id))
+                except KeyError:
+                    # Without a connection nothing can be signed on that chain.
+                    # Resolving the trade logs the problem; others must go on.
+                    continue
+            reserve_saved_transaction_nonce(hot_wallet, tx)
 
 
 def _get_chain_aware_tx_builder(
     execution_model,
     web3: Web3,
     vault_chain_id: int,
+    web3config,
 ) -> TransactionBuilder:
-    """Get transaction builder that signs for the vault chain."""
+    """Get transaction builder that signs for the vault chain.
+
+    :param web3config:
+        Registry of satellite chain wallets. Not used on the primary chain.
+    """
     tx_builder = execution_model.tx_builder
     tx_builder_chain_id = getattr(tx_builder, "chain_id", None)
 
@@ -124,7 +136,9 @@ def _get_chain_aware_tx_builder(
 
     assert hasattr(tx_builder, "hot_wallet"), f"Cannot create satellite tx builder from {tx_builder}"
 
-    satellite_wallet = _get_chain_hot_wallet(execution_model, web3, vault_chain_id)
+    # One wallet per chain for the whole process, shared with trade routing,
+    # so a claim and a trade on this chain never sign with the same nonce
+    satellite_wallet = web3config.get_hot_wallet(ChainId(vault_chain_id))
 
     from tradeexecutor.ethereum.lagoon.tx import LagoonTransactionBuilder
 
@@ -374,7 +388,11 @@ def check_and_resolve_vault_settlements(
             redemption_owners.add(identity)
             validate_single_redemption_ticket(data)
 
-    _reserve_saved_settlement_nonces(pending_trades, execution_model, web3config)
+    # Send saved claims first, in nonce order. A fresh claim has a later nonce,
+    # so it cannot be mined before them: it would wait out its receipt timeout,
+    # and its unreconciled payout would then stop the Lagoon treasury sync.
+    pending_trades.sort(key=lambda t: min((tx.nonce for tx in _get_unmined_transactions(t)), default=math.inf))
+    _reserve_saved_settlement_nonces(pending_trades, execution_model, _get_wallet_registry(execution_model, web3config))
 
     initial_statuses = [trade.get_status() for trade in pending_trades]
     try:
@@ -444,7 +462,7 @@ def _resolve_lighter_pool_trade(
     """
     ethereum = ChainId.ethereum
     web3 = web3config.get_connection(ethereum) if web3config is not None else execution_model.web3
-    tx_builder = _get_chain_aware_tx_builder(execution_model, web3, ethereum.value)
+    tx_builder = _get_chain_aware_tx_builder(execution_model, web3, ethereum.value, _get_wallet_registry(execution_model, web3config))
     router = LighterPoolRouting(key_management=getattr(execution_model, "lighter_key_management", None), hypersync_api_key=getattr(execution_model, "hypersync_api_key", None))
     router.set_pre_broadcast_state_sync_callback(getattr(execution_model, "sync_state_before_broadcast", None))
     if router.resume_pending_trade(state, trade, tx_builder):
@@ -590,7 +608,13 @@ def _resolve_single_vault_trade(
     refresh_vault_settlement_estimate(trade, deposit_manager, ticket, direction)
 
     # STEP A: Check for existing post-request tx (idempotent handling)
-    initial_tx_count = _get_initial_tx_count(trade)
+    # ``vault_request_tx_count`` now means manager request calls only, excluding
+    # a separately signed allowance.  Keep the old field as a fallback for
+    # state files created before ``vault_initial_tx_count`` was introduced.
+    initial_tx_count = trade.other_data.get(
+        "vault_initial_tx_count",
+        trade.other_data.get("vault_request_tx_count", 1),
+    )
     has_existing_post_tx = len(trade.blockchain_transactions) > initial_tx_count
     tx_already_confirmed = False
     confirmed_receipt = None
@@ -731,7 +755,7 @@ def _resolve_single_vault_trade(
 
         if not tx_already_confirmed:
             # Sync nonce before signing (may be stale from prior txs)
-            tx_builder = _get_chain_aware_tx_builder(execution_model, web3, vault_chain_id)
+            tx_builder = _get_chain_aware_tx_builder(execution_model, web3, vault_chain_id, _get_wallet_registry(execution_model, web3config))
             if hasattr(tx_builder, 'hot_wallet'):
                 tx_builder.hot_wallet.sync_nonce(web3)
 

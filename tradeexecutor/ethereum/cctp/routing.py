@@ -92,6 +92,14 @@ class CctpBridgeRouting(RoutingModel):
     :param attestation_timeout:
         Maximum seconds to wait for Circle's Iris API attestation during
         settlement.  Defaults to 1800 (30 minutes).
+
+    :param skip_attestation:
+        Mark the trade successful after the burn, without signing
+        ``receiveMessage``. ``EthereumPairConfigurator`` turns this on for any
+        Anvil connection, so a fork test never exercises the receive or its
+        nonce. To test those, create this class directly and mock only
+        ``eth_defi.cctp.attestation.fetch_attestation``. See "What Anvil tests
+        do not show" in ``docs/testing.md``.
     """
 
     def __init__(
@@ -369,6 +377,10 @@ class CctpBridgeRouting(RoutingModel):
         try:
             dest_web3.eth.send_raw_transaction(HexBytes(receive_tx.signed_bytes))
             receive_tx.broadcasted_at = native_datetime_utc_now()
+            # Returns when one node has the receipt. The next trade's nonce
+            # check tolerates a lagging node, but code that reads balances or
+            # contract state after this must use
+            # wait_for_transaction_receipt_robust(). See docs/json-rpc.md.
             receive_receipt = dest_web3.eth.wait_for_transaction_receipt(
                 HexBytes(receive_tx.tx_hash), timeout=120
             )

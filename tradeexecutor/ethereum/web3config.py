@@ -188,8 +188,9 @@ class Web3Config:
 
     #: The one hot wallet that signs for each chain in this process.
     #:
-    #: The first entry is the executor's primary wallet, registered by
-    #: :py:meth:`set_hot_wallet`. :py:meth:`get_hot_wallet` adds satellites.
+    #: :py:meth:`set_hot_wallet` registers the executor's primary wallet at
+    #: bootstrap. :py:meth:`get_hot_wallet` adds a wallet for the same account
+    #: on each satellite chain when that chain is first signed for.
     hot_wallets: dict[ChainId, HotWallet] = field(default_factory=dict)
 
     #: Is this mainnet fork for simulation deployment
@@ -470,9 +471,11 @@ class Web3Config:
     def set_hot_wallet(self, chain_id: ChainId, hot_wallet: HotWallet) -> None:
         """Register the executor's primary-chain wallet.
 
-        Called at bootstrap with the same object the sync model and the
-        transaction builder use. Replaces any earlier registration, because
-        satellite wallets are derived from the primary account.
+        Called by
+        :py:func:`tradeexecutor.cli.bootstrap.create_execution_and_sync_model`
+        with the same object the sync model and the transaction builder use.
+        Discards earlier registrations, because satellite wallets are created
+        from the registered wallet's account.
 
         :param chain_id: The executor's default chain.
         :param hot_wallet: Wallet signing for that chain.
@@ -493,6 +496,9 @@ class Web3Config:
         gets one wallet for the same account, created on first use and kept,
         because every chain has its own nonce sequence.
 
+        Do not create a wallet from another wallet's account at a signing site,
+        even if it is synced first. See ``docs/json-rpc.md``.
+
         :param chain_id:
             Chain to sign for. Synthetic native-vault chains share the wallet
             of their custody chain, as in :py:meth:`get_connection`.
@@ -507,6 +513,7 @@ class Web3Config:
         chain_id = ChainId(normalise_custody_chain_id(chain_id.value))
         wallet = self.hot_wallets.get(chain_id)
         if wallet is None:
+            # All registered wallets share the executor's one account
             primary = next(iter(self.hot_wallets.values()))
             wallet = HotWallet(primary.account)
         if wallet.current_nonce is None:

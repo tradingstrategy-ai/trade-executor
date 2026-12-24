@@ -770,7 +770,9 @@ def create_hypercore_vault_adapter(
 
         deployer = execution_model.tx_builder.hot_wallet
         if hypercore_chain_id != execution_model.tx_builder.chain_id:
-            # Do not sync the primary chain's nonce counter against HyperEVM
+            # HyperEVM is a satellite chain here. The routing syncs its deployer
+            # against HyperEVM and signs with it, which would corrupt the
+            # primary chain's nonce counter.
             deployer = execution_model.web3config.get_hot_wallet(ChainId(hypercore_chain_id))
         routing_model = HypercoreVaultRouting(
             web3=web3,

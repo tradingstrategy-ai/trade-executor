@@ -251,8 +251,7 @@ class GenericRouting(RoutingModel):
         """
         router, protocol_config = self.get_router(trade.pair)
         if isinstance(router, RoutingModel) and type(router).prepare_trade_before_execution is RoutingModel.prepare_trade_before_execution:
-            # Most routers prepare nothing. Skip the satellite builder swap,
-            # which syncs a nonce over RPC, for every trade of a batch.
+            # Most routers prepare nothing, so skip the satellite builder swap.
             return None
         router_state = routing_state.state_map.get(protocol_config.routing_id.router_name)
         with self._use_trade_chain(router_state, trade):

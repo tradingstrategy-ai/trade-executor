@@ -414,7 +414,11 @@ def _settle_bridge_back(
     primary_wallet: HotWallet,
     bridge_back: tuple[State, TradeExecution],
 ) -> None:
-    """Settle a bridge-back with real signing on the destination chain."""
+    """Settle a bridge-back with real signing on the destination chain.
+
+    The burn receipt, its block timestamp and Circle's attestation are mocked,
+    because the burn chain and Circle's API are not part of the nonce flow.
+    """
     state, trade = bridge_back
     web3config = Web3Config(
         connections={ChainId.arbitrum: primary_web3},

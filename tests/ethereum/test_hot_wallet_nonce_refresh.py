@@ -155,9 +155,11 @@ def test_refresh_hot_wallet_nonces_never_rewinds_counter(
     assert hot_wallet.current_nonce == 1
 
 
-@pytest.mark.timeout(120)
 def test_one_wallet_per_chain(web3: Web3, hot_wallet: HotWallet):
     """Each chain has one wallet object, and the task-start refresh covers all.
+
+    Two wallet objects for one chain count nonces separately and sign two
+    transactions with the same nonce, which stops the live loop.
 
     1. Refuse to supply a wallet before the primary one is registered.
     2. Check the primary chain returns the registered object.
@@ -200,7 +202,6 @@ def test_one_wallet_per_chain(web3: Web3, hot_wallet: HotWallet):
         satellite_anvil.close()
 
 
-@pytest.mark.timeout(120)
 def test_bootstrap_registers_primary_wallet(web3config: Web3Config, hot_wallet: HotWallet):
     """Bootstrap registers the wallet that signs primary-chain trades.
 
@@ -232,9 +233,11 @@ def test_bootstrap_registers_primary_wallet(web3config: Web3Config, hot_wallet: 
     assert registered is sync_model.create_transaction_builder().hot_wallet
 
 
-@pytest.mark.timeout(120)
 def test_simulated_attempt_restore_resets_wallets(web3: Web3, web3config: Web3Config, hot_wallet: HotWallet):
     """Reverting a simulation fork also reverts its wallet nonce counters.
+
+    Wallets now outlive a simulated attempt. A counter left ahead of the
+    reverted fork makes every transaction of the next attempt unminable.
 
     1. Snapshot the fork and spend a nonce, as a simulated attempt does.
     2. Restore the attempt.
@@ -246,7 +249,8 @@ def test_simulated_attempt_restore_resets_wallets(web3: Web3, web3config: Web3Co
     _broadcast_outside_the_counter(web3, hot_wallet)
     hot_wallet.allocate_nonce()
 
-    # 2. Restore the attempt.
+    # 2. Restore the attempt. The real restore needs the runner's snapshot
+    # bookkeeping, so it is replaced with a plain revert of this fork.
     def revert(*args) -> None:
         web3.provider.make_request("evm_revert", [snapshot])
 

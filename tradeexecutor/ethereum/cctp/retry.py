@@ -14,11 +14,25 @@ from eth_defi.provider.receipt import wait_for_transaction_receipt_robust
 from tradingstrategy.chain import ChainId
 
 from tradeexecutor.ethereum.cctp.routing import estimate_receive_message_gas
-from tradeexecutor.ethereum.nonce import reserve_saved_transaction_nonces
+from tradeexecutor.ethereum.nonce import reserve_saved_transaction_nonce
+from tradeexecutor.state.blockhain_transaction import BlockchainTransaction
 from tradeexecutor.state.state import State
 from tradeexecutor.state.trade import TradeExecution, TradeStatus
 
 logger = logging.getLogger(__name__)
+
+
+def _get_saved_receive(trade: TradeExecution) -> BlockchainTransaction | None:
+    """Get the ``receiveMessage`` transaction saved on an in-transit bridge trade.
+
+    A bridge trade starts with its approve and burn transactions. A third one
+    is a receive that was signed, and saved before it was broadcast.
+
+    :return:
+        The saved receive, or ``None`` if no receive was signed yet.
+    """
+    transactions = trade.blockchain_transactions
+    return transactions[-1] if len(transactions) > 2 else None
 
 
 def check_and_retry_cctp_in_transit(
@@ -52,10 +66,12 @@ def check_and_retry_cctp_in_transit(
         Current strategy state.
 
     :param execution_model:
-        The execution model (must have ``tx_builder.hot_wallet``).
+        Execution model whose ``sync_state_before_broadcast()`` saves a newly
+        signed receive before it is sent.
 
     :param web3config:
-        Web3Config with connections to all chains.
+        Web3Config with connections to all chains and the registered hot
+        wallet, which signs ``receiveMessage`` on the destination chain.
 
     :param attestation_timeout:
         Maximum seconds to wait for attestation (per trade).
@@ -89,18 +105,27 @@ def check_and_retry_cctp_in_transit(
         len(in_transit_trades),
     )
 
-    # Rebroadcast saved receives before signing fresh ones, and reserve their
-    # nonces first. Approve and burn come first on a trade; a third transaction
-    # is the receive. A fresh receive signed ahead of a saved one would reuse
-    # its nonce, or wait behind it until the receipt timeout.
-    in_transit_trades.sort(key=lambda trade: len(trade.blockchain_transactions) <= 2)
-    for trade in in_transit_trades:
+    # A wallet synced after a restart starts at the nonce of a saved receive
+    # that never reached a node. Reserve those nonces before signing anything,
+    # and rebroadcast the saved receives first: a fresh receive with a later
+    # nonce cannot be mined ahead of them and would wait out its receipt timeout.
+    # The same holds between saved receives, so they go in nonce order.
+    needs_receive = [t for t in in_transit_trades if _get_saved_receive(t) is None]
+    has_receive = [t for t in in_transit_trades if _get_saved_receive(t) is not None]
+    has_receive.sort(key=lambda t: _get_saved_receive(t).nonce or 0)
+    in_transit_trades = has_receive + needs_receive
+
+    for trade in has_receive:
         dest_chain_id = trade.other_data.get("cctp_dest_chain_id")
-        if dest_chain_id is not None and len(trade.blockchain_transactions) > 2:
-            reserve_saved_transaction_nonces(
-                web3config.get_hot_wallet(ChainId(dest_chain_id)),
-                [trade.blockchain_transactions[-1]],
-            )
+        if dest_chain_id is None:
+            continue
+        try:
+            dest_wallet = web3config.get_hot_wallet(ChainId(dest_chain_id))
+        except KeyError:
+            # Without a connection nothing can be signed on that chain. The
+            # retry below logs the problem and goes on with the other trades.
+            continue
+        reserve_saved_transaction_nonce(dest_wallet, _get_saved_receive(trade))
 
     for trade in in_transit_trades:
         try:
@@ -133,7 +158,7 @@ def check_and_retry_cctp_in_transit(
                 continue
 
             # 3. Inspect blockchain_transactions for existing receive tx
-            has_receive_tx = len(trade.blockchain_transactions) > 2
+            has_receive_tx = _get_saved_receive(trade) is not None
             receive_already_confirmed = False
 
             if has_receive_tx:

@@ -332,17 +332,36 @@ checked for this plan. They pick the change up on their next image update.
   reservation alone, a fresh trade listed first waits out its 120-second receipt
   timeout and stays in transit, and the executor then refuses to start.
   `check_and_retry_cctp_in_transit()` now processes trades with a saved receive
-  first. `lagoon-reclaim-satellites` retries in-transit trades before it
+  first, in nonce order. `lagoon-reclaim-satellites` retries in-transit trades before it
   completes unrecorded burns, so it needs no reservation call of its own.
+- **The vault sweep reserves by the chain each saved transaction records**,
+  not by protocol. This covers claims and Lighter pool deposits with one rule.
+  Transactions with a recorded receipt are left out.
+- **The vault sweep also sends saved claims first, in nonce order.** Otherwise a
+  fresh claim waits out its receipt timeout behind them, and its unreconciled
+  payout stops the Lagoon treasury sync at startup. Found in the code review
+  with Codex CLI, model `gpt-6.1-sol`, on 24 December 2026.
+- **A saved transaction on a chain without a connection is skipped** in the
+  reservation pass. Nothing can be signed there, and one such trade must not
+  stop the sweep for the others.
 - **Reservation skips transactions signed by another key**, so a rotated
   asset-manager key does not push the new wallet's counter ahead.
 - **More hand-built test configurations needed the registry** than listed:
   `test_perform_test_trade_crosschain.py` and
   `test_vault_async_lagoon_erc_7540.py`.
 
-One further residual risk: if a saved transaction's nonce is more than one
-ahead of the chain, reserving it leaves a gap that a restart does not repair.
-The reservation is logged as a warning with both values.
+Further residual risks:
+
+- If a saved transaction's nonce is higher than the wallet's counter, reserving
+  it leaves a gap that a restart does not repair. The reservation is logged as a
+  warning with both values.
+- The nonce refresh at task start now reads every satellite chain signed for
+  since startup. If all providers of one of them fail, the live loop stops, even
+  when the task signs nothing there. See
+  [When a provider fails](../../docs/json-rpc.md#when-a-provider-fails).
+- If one saved receive reverted and another was never sent, the fresh receive
+  that replaces the first can wait out its timeout, and startup needs a second
+  attempt.
 
 ## Review record
 

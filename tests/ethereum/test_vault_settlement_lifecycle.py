@@ -17,9 +17,10 @@ from unittest.mock import MagicMock, patch
 import pytest
 from eth_account import Account
 from eth_defi.hotwallet import HotWallet
-
 from eth_defi.vault.deposit_redeem import AsyncVaultRequestStatus, DepositRedeemEventAnalysis, VaultFlowUnavailable, VaultRequestInvariantViolation
 from hexbytes import HexBytes
+from tradingstrategy.chain import ChainId
+from tradeexecutor.ethereum.web3config import Web3Config
 from tradeexecutor.ethereum.lagoon import vault as lagoon_vault
 from tradeexecutor.ethereum.vault.settlement_retry import check_and_resolve_vault_settlements
 from tradeexecutor.state.blockhain_transaction import BlockchainTransaction
@@ -818,17 +819,25 @@ def test_vault_settlement_retry_claimable(
     assert [call.args for call in mock_web3.eth.send_raw_transaction.call_args_list] == [(HexBytes(mock_tx.signed_bytes),)] * 2
 
 
-def test_vault_settlement_reserves_saved_claim_nonces(
+def test_vault_settlement_replays_saved_claims_first(
     vault_pair: TradingPairIdentifier,
     usdc_arbitrum: AssetIdentifier,
 ):
-    """A saved claim's nonce is reserved before the sweep signs anything.
+    """Saved claims keep their nonces and are sent before fresh claims.
 
-    1. Create two pending deposits. Only the second has a saved, unsent claim.
+    After a restart the wallet counter equals the nonce of a claim that was
+    signed and saved but never reached a node. A fresh claim for an earlier
+    trade would take that nonce, and one of the two claims could never be mined.
+    Signed with the next nonce but sent first, it would time out instead.
+
+    1. Create a deposit needing a fresh claim, one with a saved, unsent claim, and
+       one with a saved claim on a chain without a connection.
     2. Sweep with a wallet restarted at the saved claim's nonce.
-    3. Check the nonce is already reserved when the first trade is processed.
+    3. Check the unconnected chain does not stop the sweep, the saved claim goes
+       first and its nonce is already reserved.
     """
-    # 1. Create two pending deposits. Only the second has a saved, unsent claim.
+    # 1. Create a deposit needing a fresh claim, one with a saved, unsent claim, and
+    # one with a saved claim on a chain without a connection.
     state = State()
     ts = datetime.datetime(2025, 1, 1)
     state.portfolio.initialise_reserves(usdc_arbitrum)
@@ -836,33 +845,45 @@ def test_vault_settlement_reserves_saved_claim_nonces(
     reserve.quantity = Decimal(10_000)
     reserve.reserve_token_price = 1.0
     trades = []
-    for _ in range(2):
+    for _ in range(3):
         trade = _create_vault_buy_trade(state, vault_pair, usdc_arbitrum, Decimal(100), ts)
         state.start_execution(ts, trade)
         trade.mark_broadcasted(ts)
         trade.blockchain_transactions = [BlockchainTransaction(tx_hash="0xrequest")]
-        trade.other_data.update({"vault_chain_id": 42161, "vault_initial_tx_count": 1})
+        trade.other_data["vault_chain_id"] = 42161
         trade.vault_settlement_pending_at = ts
         trades.append(trade)
     wallet = HotWallet(Account.create())
     wallet.current_nonce = 7
-    trades[1].blockchain_transactions.append(
-        BlockchainTransaction(tx_hash="0xclaim", nonce=7, signed_bytes="0x01", from_address=wallet.address)
+    fresh, saved, unconnected = trades
+    saved.blockchain_transactions.append(
+        BlockchainTransaction(chain_id=42161, tx_hash="0xclaim", nonce=7, signed_bytes="0x01", from_address=wallet.address)
+    )
+    unconnected.other_data["vault_chain_id"] = 8453
+    unconnected.blockchain_transactions.append(
+        BlockchainTransaction(chain_id=8453, tx_hash="0xbaseclaim", nonce=3, signed_bytes="0x02", from_address=wallet.address)
     )
 
     # 2. Sweep with a wallet restarted at the saved claim's nonce.
     execution_model = MagicMock()
     execution_model.tx_builder.chain_id = 42161
     execution_model.tx_builder.hot_wallet = wallet
+    # The registry comes from the argument, not from the execution model
+    execution_model.web3config = None
+    web3config = Web3Config()
+    web3config.set_hot_wallet(ChainId.arbitrum, wallet)
+    # Resolving a trade needs a live vault. Replace it with a recorder of the
+    # counter each trade would sign with: only the ordering is under test.
     seen = []
     with patch(
         "tradeexecutor.ethereum.vault.settlement_retry._resolve_single_vault_trade",
         side_effect=lambda state, trade, *args: seen.append((trade.trade_id, wallet.current_nonce)),
     ):
-        check_and_resolve_vault_settlements(state, execution_model)
+        check_and_resolve_vault_settlements(state, execution_model, web3config=web3config)
 
-    # 3. Check the nonce is already reserved when the first trade is processed.
-    assert seen == [(trades[0].trade_id, 8), (trades[1].trade_id, 8)]
+    # 3. Check the unconnected chain does not stop the sweep, the saved claim goes
+    # first and its nonce is already reserved.
+    assert seen == [(unconnected.trade_id, 8), (saved.trade_id, 8), (fresh.trade_id, 8)]
 
 
 def test_vault_settlement_retry_repairs_legacy_missing_reserve_debit(

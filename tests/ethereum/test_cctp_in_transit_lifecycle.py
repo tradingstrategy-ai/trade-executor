@@ -383,17 +383,20 @@ def test_startup_retry_reserves_saved_receive_nonce(
     The chain does not know a transaction that was signed and saved but never
     reached a node, so a restarted wallet starts at that transaction's nonce.
 
-    1. Put two bridge trades to the same chain in transit.
-    2. Save an unsent signed receive on the second trade only.
+    Saved receives must also be sent in nonce order, or the later one waits out
+    its receipt timeout and the executor refuses to start.
+
+    1. Put three bridge trades to the same chain in transit.
+    2. Save unsent signed receives on the last two, the later nonce listed first.
     3. Retry with a freshly started wallet for the destination chain.
-    4. Check both trades resolve with consecutive nonces.
+    4. Check all trades resolve with consecutive nonces.
     """
     anvil = launch_anvil()
     try:
         web3 = create_multi_provider_web3(anvil.json_rpc_url)
         funded = HotWallet.create_for_testing(web3)
 
-        # 1. Put two bridge trades to the same chain in transit.
+        # 1. Put three bridge trades to the same chain in transit.
         state = State()
         ts = datetime.datetime(2025, 1, 1)
         state.portfolio.initialise_reserves(usdc_arbitrum)
@@ -401,7 +404,7 @@ def test_startup_retry_reserves_saved_receive_nonce(
         reserve.quantity = Decimal(10_000)
         reserve.reserve_token_price = 1.0
         trades = []
-        for number in (1, 2):
+        for number in (1, 2, 3):
             trade = _create_bridge_trade(state, cctp_pair, usdc_arbitrum, Decimal(500), ts)
             state.start_execution(ts, trade)
             trade.mark_broadcasted(ts)
@@ -411,31 +414,35 @@ def test_startup_retry_reserves_saved_receive_nonce(
             ]
             state.mark_bridge_in_transit(ts, trade)
             trades.append(trade)
-        fresh, saved = trades
+        fresh, saved_later, saved = trades
 
-        # 2. Save an unsent signed receive on the second trade only.
+        # 2. Save unsent signed receives on the last two, the later nonce listed first.
         crashed_wallet = HotWallet(funded.account)
         crashed_wallet.sync_nonce(web3)
         saved_nonce = crashed_wallet.current_nonce
-        saved.blockchain_transactions.append(
-            HotWalletTransactionBuilder(web3, crashed_wallet).sign_transaction(
-                get_message_transmitter_v2(web3),
-                prepare_receive_message(web3, b"\x03" * 32, b"\x04" * 32),
-                gas_limit=200_000,
+        for trade in (saved, saved_later):
+            trade.blockchain_transactions.append(
+                HotWalletTransactionBuilder(web3, crashed_wallet).sign_transaction(
+                    get_message_transmitter_v2(web3),
+                    prepare_receive_message(web3, b"\x03" * 32, b"\x04" * 32),
+                    gas_limit=200_000,
+                )
             )
-        )
 
         # 3. Retry with a freshly started wallet for the destination chain.
         web3config = Web3Config(connections={ChainId.arbitrum: web3, ChainId.base: web3})
         web3config.set_hot_wallet(ChainId.arbitrum, HotWallet(funded.account))
+        # Circle cannot attest a burn that never happened, so its API is mocked.
+        # The local chain has no CCTP contract: a call to an empty address succeeds.
         with patch("eth_defi.cctp.attestation.fetch_attestation", return_value=MagicMock(message=b"\x01" * 32, attestation=b"\x02" * 32)):
             resolved = check_and_retry_cctp_in_transit(state, MagicMock(), web3config, attestation_timeout=5.0)
 
-        # 4. Check both trades resolve with consecutive nonces.
-        assert {t.trade_id for t in resolved} == {fresh.trade_id, saved.trade_id}
+        # 4. Check all trades resolve with consecutive nonces.
+        assert {t.trade_id for t in resolved} == {t.trade_id for t in trades}
         assert saved.blockchain_transactions[2].nonce == saved_nonce
-        assert fresh.blockchain_transactions[2].nonce == saved_nonce + 1
-        assert web3config.get_hot_wallet(ChainId.base).current_nonce == saved_nonce + 2
+        assert saved_later.blockchain_transactions[2].nonce == saved_nonce + 1
+        assert fresh.blockchain_transactions[2].nonce == saved_nonce + 2
+        assert web3config.get_hot_wallet(ChainId.base).current_nonce == saved_nonce + 3
     finally:
         anvil.close()
 
