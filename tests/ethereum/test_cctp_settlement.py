@@ -4,8 +4,7 @@ Verifies that ``CctpBridgeRouting.settle_trade()`` correctly handles:
 
 - Attestation timeout (trade marked in-transit)
 - ``receiveMessage`` revert (trade marked in-transit)
-- Full success flow (burn + attestation + receive all succeed)
-- Nonce use of a bridge-back followed by another primary-chain transaction
+- Success of a bridge-back, followed by another primary-chain transaction
 
 State transition tests mock all web3 and eth_defi calls. The nonce tests sign
 and broadcast on a local Anvil chain, with only Circle's attestation mocked.
@@ -275,80 +274,6 @@ def test_settle_trade_receive_revert(
     assert trade.blockchain_transactions[2].tx_hash == "0xcccc000000000000000000000000000000000000000000000000000000000003"
 
 
-def test_settle_trade_success_flow(
-    bridge_state_and_trade: tuple[State, TradeExecution],
-):
-    """Verify the full success flow: burn confirmed, attestation received, receiveMessage succeeds.
-
-    1. Build routing with mocked web3config
-    2. Mock fetch_attestation to return a successful attestation
-    3. Mock the destination chain tx building and broadcast
-    4. Set the receive receipt status to 1 (success)
-    5. Call settle_trade
-    6. Assert the trade is marked success with 1:1 price
-    7. Assert a receiveMessage tx was appended and the trade has 3 txs total
-    """
-    state, trade = bridge_state_and_trade
-
-    mock_dest_web3 = MagicMock()
-    mock_dest_web3.eth.chain_id = 8453
-
-    mock_web3config = MagicMock(spec=Web3Config)
-    mock_web3config.get_connection.return_value = mock_dest_web3
-
-    routing = _make_routing(web3config=mock_web3config)
-
-    from hexbytes import HexBytes
-    receipts = {
-        HexBytes("0xbbbb000000000000000000000000000000000000000000000000000000000002"): {"status": 1, "blockNumber": 100},
-    }
-
-    mock_ts = datetime.datetime(2025, 1, 1, 0, 5)
-
-    mock_attestation = MagicMock()
-    mock_attestation.message = b"\x01" * 32
-    mock_attestation.attestation = b"\x02" * 32
-
-    mock_receive_tx = BlockchainTransaction()
-    mock_receive_tx.tx_hash = "0xdddd000000000000000000000000000000000000000000000000000000000004"
-    mock_receive_tx.function_selector = "receiveMessage"
-    mock_receive_tx.type = BlockchainTransactionType.hot_wallet
-    mock_receive_tx.signed_bytes = "0xcafe"
-
-    # 4. Set the receive receipt status to 1 (success)
-    mock_dest_web3.eth.wait_for_transaction_receipt.return_value = {
-        "status": 1, "blockNumber": 200, "blockHash": b"\x00" * 32,
-        "gasUsed": 100_000, "effectiveGasPrice": 1_000_000_000,
-    }
-
-    with (
-        patch("tradeexecutor.ethereum.cctp.routing.fetch_block_timestamp", return_value=mock_ts),
-        patch("eth_defi.cctp.attestation.fetch_attestation", return_value=mock_attestation),
-        patch("eth_defi.cctp.transfer._resolve_cctp_domain", return_value=3),
-        patch("eth_defi.cctp.transfer.get_message_transmitter_v2", return_value=MagicMock()),
-        patch("eth_defi.cctp.receive.prepare_receive_message", return_value=MagicMock()),
-        patch("tradeexecutor.ethereum.tx.HotWalletTransactionBuilder") as MockTxBuilder,
-    ):
-        mock_builder_instance = MagicMock()
-        mock_builder_instance.sign_transaction.return_value = mock_receive_tx
-        MockTxBuilder.return_value = mock_builder_instance
-
-        mock_web3 = MagicMock()
-
-        # 5. Call settle_trade
-        routing.settle_trade(mock_web3, state, trade, receipts)
-
-    # 6. Assert the trade is marked success with 1:1 price
-    assert trade.get_status() == TradeStatus.success
-    assert trade.executed_price == pytest.approx(1.0)
-    assert trade.executed_quantity == trade.planned_quantity
-    assert trade.executed_reserve == trade.planned_reserve
-
-    # 7. Assert a receiveMessage tx was appended and the trade has 3 txs total
-    assert len(trade.blockchain_transactions) == 3
-    assert trade.blockchain_transactions[2].tx_hash == "0xdddd000000000000000000000000000000000000000000000000000000000004"
-
-
 @pytest.fixture()
 def primary_web3() -> Web3:
     """Local chain standing in for Arbitrum, the primary chain."""
@@ -457,7 +382,11 @@ def test_primary_chain_trade_after_bridge_back(
     # 1. Settle a bridge-back, broadcasting receiveMessage on the primary chain.
     # The local chain has no CCTP contract: the call to an empty address succeeds.
     _settle_bridge_back(primary_web3, primary_wallet, bridge_back)
+    # USDC bridges 1:1, so the trade is booked at its planned amounts.
     assert trade.get_status() == TradeStatus.success
+    assert trade.executed_price == pytest.approx(1.0)
+    assert trade.executed_quantity == trade.planned_quantity
+    assert trade.executed_reserve == trade.planned_reserve
     assert trade.blockchain_transactions[2].nonce == start_nonce
 
     # 2. Sign the next primary-chain transaction as the following trade does.

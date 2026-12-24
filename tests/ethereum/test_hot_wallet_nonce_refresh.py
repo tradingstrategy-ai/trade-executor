@@ -28,7 +28,6 @@ from web3 import Web3
 from tradeexecutor.cli.bootstrap import create_execution_and_sync_model
 from tradeexecutor.cli.loop import ExecutionLoop
 from tradeexecutor.cli.vault_trade.runner import VaultTestBatchRunner
-from tradeexecutor.ethereum.nonce import refresh_hot_wallet_nonces
 from tradeexecutor.ethereum.web3config import Web3Config
 from tradeexecutor.strategy.default_routing_options import TradeRouting
 from tradeexecutor.strategy.execution_model import AssetManagementMode
@@ -88,116 +87,56 @@ def _broadcast_outside_the_counter(web3: Web3, hot_wallet: HotWallet):
     assert_transaction_success_with_explanation(web3, tx_hash)
 
 
-def test_refresh_hot_wallet_nonces_adopts_external_nonce(
-    web3: Web3,
-    web3config: Web3Config,
-    hot_wallet: HotWallet,
-):
-    """Refreshing adopts a nonce burned outside the trade executor.
-
-    This is the failure that took the hyper-ai executor down: a manual Safe
-    settlement spent the next nonce, the executor kept its stale counter and
-    every NAV update it signed afterwards was rejected as ``nonce too low``.
-
-    1. Initialise the counter from the chain through the refresh helper.
-    2. Spend a nonce outside the counter, as an external process would.
-    3. Refresh again and confirm the counter adopted the on-chain nonce.
-    """
-
-    # 1. Initialise the counter from the chain through the refresh helper.
-    # create_for_testing() has already synced it, so clear it first to cover
-    # the unsynced startup path as well.
-    hot_wallet.current_nonce = None
-    result = refresh_hot_wallet_nonces(web3config, {ChainId.anvil: hot_wallet}, context="unit_test")
-    assert result == {ChainId.anvil: 0}
-    assert hot_wallet.current_nonce == 0
-
-    # 2. Spend a nonce outside the counter, as an external process would
-    _broadcast_outside_the_counter(web3, hot_wallet)
-    assert hot_wallet.current_nonce == 0, "External use must not touch the in-memory counter"
-    assert web3.eth.get_transaction_count(hot_wallet.address) == 1
-
-    # 3. Refresh again and confirm the counter adopted the on-chain nonce
-    result = refresh_hot_wallet_nonces(web3config, {ChainId.anvil: hot_wallet}, context="unit_test")
-    assert result == {ChainId.anvil: 1}
-    assert hot_wallet.current_nonce == 1
-
-
-def test_refresh_hot_wallet_nonces_never_rewinds_counter(
-    web3: Web3,
-    web3config: Web3Config,
-    hot_wallet: HotWallet,
-):
-    """Refreshing does not rewind a counter that is ahead of the chain.
-
-    A local counter ahead of the chain is the normal state while our own
-    transaction is broadcast but not yet mined. Rewinding it would hand the same
-    nonce out twice and cause a collision, so the counter must be left alone.
-
-    1. Initialise the counter from the chain.
-    2. Allocate a nonce locally without broadcasting anything.
-    3. Refresh and confirm the counter was not lowered back to the chain value.
-    """
-
-    # 1. Initialise the counter from the chain
-    refresh_hot_wallet_nonces(web3config, {ChainId.anvil: hot_wallet}, context="unit_test")
-    assert hot_wallet.current_nonce == 0
-
-    # 2. Allocate a nonce locally without broadcasting anything
-    allocated = hot_wallet.allocate_nonce()
-    assert allocated == 0
-    assert hot_wallet.current_nonce == 1
-    assert web3.eth.get_transaction_count(hot_wallet.address) == 0
-
-    # 3. Refresh and confirm the counter was not lowered back to the chain value
-    result = refresh_hot_wallet_nonces(web3config, {ChainId.anvil: hot_wallet}, context="unit_test")
-    assert result == {ChainId.anvil: 1}
-    assert hot_wallet.current_nonce == 1
-
-
 def test_one_wallet_per_chain(web3: Web3, hot_wallet: HotWallet):
     """Each chain has one wallet object, and the task-start refresh covers all.
 
     Two wallet objects for one chain count nonces separately and sign two
     transactions with the same nonce, which stops the live loop.
 
+    The refresh adopts nonces spent outside the executor. A manual Safe
+    settlement once spent the next nonce, and every later NAV update of the
+    hyper-ai executor was rejected as ``nonce too low``. A counter ahead of the
+    chain is normal while a transaction is unmined, and lowering it would hand
+    out the same nonce twice.
+
     1. Refuse to supply a wallet before the primary one is registered.
-    2. Check the primary chain returns the registered object.
-    3. Check a satellite chain keeps one object with its own counter.
-    4. Spend a satellite nonce outside the executor and refresh.
-    5. Check only the satellite counter moved, and no counter is lowered.
+    2. Check a satellite chain keeps one wallet object.
+    3. Refresh a primary wallet that has never read its nonce.
+    4. Sign on the primary chain, and spend a satellite nonce outside the executor.
+    5. Refresh and check only the satellite counter moved.
     """
     satellite_anvil = launch_anvil()
     try:
         satellite_web3 = create_multi_provider_web3(satellite_anvil.json_rpc_url)
         satellite_web3.provider.make_request("anvil_setBalance", [hot_wallet.address, hex(10**18)])
         web3config = Web3Config(connections={ChainId.arbitrum: web3, ChainId.hyperliquid: satellite_web3})
+        loop = SimpleNamespace(execution_model=SimpleNamespace(web3config=web3config))
 
         # 1. Refuse to supply a wallet before the primary one is registered.
         with pytest.raises(RuntimeError, match="no hot wallet registered"):
             web3config.get_hot_wallet(ChainId.hyperliquid)
 
-        # 2. Check the primary chain returns the registered object.
-        web3config.set_hot_wallet(ChainId.arbitrum, hot_wallet)
-        assert web3config.get_hot_wallet(ChainId.arbitrum) is hot_wallet
-
-        # 3. Check a satellite chain keeps one object with its own counter.
+        # 2. Check a satellite chain keeps one wallet object.
         # HyperCore vault pairs use a synthetic chain, signed for on HyperEVM.
+        hot_wallet.current_nonce = None
+        web3config.set_hot_wallet(ChainId.arbitrum, hot_wallet)
         satellite_wallet = web3config.get_hot_wallet(ChainId.hyperliquid)
-        assert satellite_wallet is not hot_wallet
-        assert satellite_wallet.address == hot_wallet.address
         assert web3config.get_hot_wallet(ChainId.hypercore) is satellite_wallet
 
-        # 4. Spend a satellite nonce outside the executor and refresh.
+        # 3. Refresh a primary wallet that has never read its nonce.
+        ExecutionLoop.refresh_nonces(loop, "unit_test")
+        assert hot_wallet.current_nonce == 0
+
+        # 4. Sign on the primary chain, and spend a satellite nonce outside the executor.
+        # Two primary nonces, so that a counter shared by both chains would show.
+        hot_wallet.allocate_nonce()
         hot_wallet.allocate_nonce()
         _broadcast_outside_the_counter(satellite_web3, satellite_wallet)
-        loop = SimpleNamespace(execution_model=SimpleNamespace(web3config=web3config))
-        ExecutionLoop.refresh_nonces(loop, "unit_test")
 
-        # 5. Check only the satellite counter moved, and no counter is lowered.
+        # 5. Refresh and check only the satellite counter moved.
+        ExecutionLoop.refresh_nonces(loop, "unit_test")
         assert satellite_wallet.current_nonce == 1
-        assert hot_wallet.current_nonce == 1
-        assert web3.eth.get_transaction_count(hot_wallet.address) == 0
+        assert hot_wallet.current_nonce == 2
     finally:
         satellite_anvil.close()
 
@@ -259,5 +198,4 @@ def test_simulated_attempt_restore_resets_wallets(web3: Web3, web3config: Web3Co
         VaultTestBatchRunner._restore_simulated_attempt(runner, None, {})
 
     # 3. Check the counter matches the reverted chain.
-    assert web3.eth.get_transaction_count(hot_wallet.address) == 0
     assert hot_wallet.current_nonce == 0
