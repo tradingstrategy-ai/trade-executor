@@ -11,8 +11,10 @@ import datetime
 
 from eth_defi.compat import native_datetime_utc_now
 from eth_defi.provider.receipt import wait_for_transaction_receipt_robust
+from tradingstrategy.chain import ChainId
 
 from tradeexecutor.ethereum.cctp.routing import estimate_receive_message_gas
+from tradeexecutor.ethereum.nonce import reserve_saved_transaction_nonces
 from tradeexecutor.state.state import State
 from tradeexecutor.state.trade import TradeExecution, TradeStatus
 
@@ -66,9 +68,7 @@ def check_and_retry_cctp_in_transit(
     from eth_defi.cctp.attestation import fetch_attestation
     from eth_defi.cctp.receive import prepare_receive_message
     from eth_defi.cctp.transfer import _resolve_cctp_domain, get_message_transmitter_v2
-    from eth_defi.hotwallet import HotWallet
     from hexbytes import HexBytes
-    from tradingstrategy.chain import ChainId
 
     from tradeexecutor.ethereum.tx import HotWalletTransactionBuilder
 
@@ -88,6 +88,19 @@ def check_and_retry_cctp_in_transit(
         "Found %d CCTP in-transit trade(s) on startup, attempting retry",
         len(in_transit_trades),
     )
+
+    # Rebroadcast saved receives before signing fresh ones, and reserve their
+    # nonces first. Approve and burn come first on a trade; a third transaction
+    # is the receive. A fresh receive signed ahead of a saved one would reuse
+    # its nonce, or wait behind it until the receipt timeout.
+    in_transit_trades.sort(key=lambda trade: len(trade.blockchain_transactions) <= 2)
+    for trade in in_transit_trades:
+        dest_chain_id = trade.other_data.get("cctp_dest_chain_id")
+        if dest_chain_id is not None and len(trade.blockchain_transactions) > 2:
+            reserve_saved_transaction_nonces(
+                web3config.get_hot_wallet(ChainId(dest_chain_id)),
+                [trade.blockchain_transactions[-1]],
+            )
 
     for trade in in_transit_trades:
         try:
@@ -183,9 +196,8 @@ def check_and_retry_cctp_in_transit(
                     )
                     continue
 
-                # 5. Clone hot wallet and broadcast receiveMessage
-                dest_wallet = HotWallet(execution_model.tx_builder.hot_wallet.account)
-                dest_wallet.sync_nonce(dest_web3)
+                # 5. Broadcast receiveMessage
+                dest_wallet = web3config.get_hot_wallet(ChainId(dest_chain_id))
 
                 message_transmitter = get_message_transmitter_v2(dest_web3)
                 receive_fn = prepare_receive_message(

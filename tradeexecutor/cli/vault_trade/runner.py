@@ -2490,11 +2490,12 @@ class VaultTestBatchRunner:
         try:
             restore_simulated_snapshots(self.runtime.web3config, fork_snapshots)
 
-            # The next attempt begins on the source chain.  Generic destination
-            # routing creates and synchronises its own chain-specific wallet.
-            hot_wallet = self.runtime.execution_model.tx_builder.hot_wallet
-            hot_wallet.current_nonce = None
-            hot_wallet.sync_nonce(self.runtime.web3config.get_default())
+            # Wallets outlive an attempt, but the revert undid the transactions
+            # they counted. Lowering a counter is only safe on a reverted fork.
+            web3config = self.runtime.web3config
+            for chain_id, hot_wallet in web3config.hot_wallets.items():
+                hot_wallet.current_nonce = None
+                hot_wallet.sync_nonce(web3config.get_connection(chain_id))
         except BaseException as cleanup_error:
             if self.auto_simulated and is_simulated_infrastructure_failure(
                 cleanup_error

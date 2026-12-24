@@ -195,15 +195,14 @@ class GenericRouting(RoutingModel):
             trade_chain_id = normalise_custody_chain_id(trade_chain_id)
 
             if trade_chain_id != router_state.tx_builder.chain_id:
-                from eth_defi.hotwallet import HotWallet as EthHotWallet
                 from tradeexecutor.ethereum.tx import HotWalletTransactionBuilder
                 satellite_web3 = web3config.get_connection(ChainId(trade_chain_id))
                 original_tx_builder = router_state.tx_builder
 
-                # Create a separate HotWallet with its own nonce counter
-                # so the original wallet's nonce isn't corrupted
-                satellite_wallet = EthHotWallet(original_tx_builder.hot_wallet.account)
-                satellite_wallet.sync_nonce(satellite_web3)
+                # Each chain has its own nonce sequence, so the satellite signs
+                # with its own wallet. The registry returns the same object to
+                # every component signing for this chain.
+                satellite_wallet = web3config.get_hot_wallet(ChainId(trade_chain_id))
 
                 # For Lagoon vaults, wrap satellite chain transactions through
                 # the satellite's TradingStrategyModuleV0 guard

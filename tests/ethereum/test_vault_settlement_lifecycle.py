@@ -15,6 +15,8 @@ from decimal import Decimal
 from unittest.mock import MagicMock, patch
 
 import pytest
+from eth_account import Account
+from eth_defi.hotwallet import HotWallet
 
 from eth_defi.vault.deposit_redeem import AsyncVaultRequestStatus, DepositRedeemEventAnalysis, VaultFlowUnavailable, VaultRequestInvariantViolation
 from hexbytes import HexBytes
@@ -814,6 +816,53 @@ def test_vault_settlement_retry_claimable(
     # can fail and prevent the caller's usual end-of-sweep state save.
     assert mock_execution_model.sync_state_before_broadcast.call_count == (5 if checkpoint_fails else 3)
     assert [call.args for call in mock_web3.eth.send_raw_transaction.call_args_list] == [(HexBytes(mock_tx.signed_bytes),)] * 2
+
+
+def test_vault_settlement_reserves_saved_claim_nonces(
+    vault_pair: TradingPairIdentifier,
+    usdc_arbitrum: AssetIdentifier,
+):
+    """A saved claim's nonce is reserved before the sweep signs anything.
+
+    1. Create two pending deposits. Only the second has a saved, unsent claim.
+    2. Sweep with a wallet restarted at the saved claim's nonce.
+    3. Check the nonce is already reserved when the first trade is processed.
+    """
+    # 1. Create two pending deposits. Only the second has a saved, unsent claim.
+    state = State()
+    ts = datetime.datetime(2025, 1, 1)
+    state.portfolio.initialise_reserves(usdc_arbitrum)
+    reserve = state.portfolio.get_default_reserve_position()
+    reserve.quantity = Decimal(10_000)
+    reserve.reserve_token_price = 1.0
+    trades = []
+    for _ in range(2):
+        trade = _create_vault_buy_trade(state, vault_pair, usdc_arbitrum, Decimal(100), ts)
+        state.start_execution(ts, trade)
+        trade.mark_broadcasted(ts)
+        trade.blockchain_transactions = [BlockchainTransaction(tx_hash="0xrequest")]
+        trade.other_data.update({"vault_chain_id": 42161, "vault_initial_tx_count": 1})
+        trade.vault_settlement_pending_at = ts
+        trades.append(trade)
+    wallet = HotWallet(Account.create())
+    wallet.current_nonce = 7
+    trades[1].blockchain_transactions.append(
+        BlockchainTransaction(tx_hash="0xclaim", nonce=7, signed_bytes="0x01", from_address=wallet.address)
+    )
+
+    # 2. Sweep with a wallet restarted at the saved claim's nonce.
+    execution_model = MagicMock()
+    execution_model.tx_builder.chain_id = 42161
+    execution_model.tx_builder.hot_wallet = wallet
+    seen = []
+    with patch(
+        "tradeexecutor.ethereum.vault.settlement_retry._resolve_single_vault_trade",
+        side_effect=lambda state, trade, *args: seen.append((trade.trade_id, wallet.current_nonce)),
+    ):
+        check_and_resolve_vault_settlements(state, execution_model)
+
+    # 3. Check the nonce is already reserved when the first trade is processed.
+    assert seen == [(trades[0].trade_id, 8), (trades[1].trade_id, 8)]
 
 
 def test_vault_settlement_retry_repairs_legacy_missing_reserve_debit(

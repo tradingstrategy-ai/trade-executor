@@ -21,16 +21,59 @@ corrected before anything is signed, and so that the operator gets a warning in
 the logs telling them the key was used elsewhere.
 
 See :py:func:`refresh_hot_wallet_nonces`.
+
+Inside the process, each chain has one wallet object, owned by
+:py:class:`tradeexecutor.ethereum.web3config.Web3Config`. Transactions saved in
+the state and rebroadcast after a restart spend nonces no wallet has handed out;
+:py:func:`reserve_saved_transaction_nonces` accounts for those.
 """
 
 import logging
+
+from collections.abc import Iterable
 
 from eth_defi.hotwallet import HotWallet
 from tradingstrategy.chain import ChainId
 
 from tradeexecutor.ethereum.web3config import Web3Config
+from tradeexecutor.state.blockhain_transaction import BlockchainTransaction
 
 logger = logging.getLogger(__name__)
+
+
+def reserve_saved_transaction_nonces(
+    hot_wallet: HotWallet,
+    transactions: Iterable[BlockchainTransaction],
+) -> None:
+    """Stop a wallet from reusing the nonces of saved signed transactions.
+
+    After a restart the counter is read from the chain, which does not know
+    about a transaction that was signed and saved but never reached a node.
+    Recovery rebroadcasts its saved bytes, so signing anything else with the
+    same nonce makes one of the two permanently invalid.
+
+    Recovery sweeps for CCTP receives and vault claims call this for all their
+    saved transactions before signing anything new. The counter is only raised.
+    Transactions already mined have no effect, as the synced counter is past
+    them.
+
+    :param hot_wallet:
+        The wallet signing for the transactions' chain, with its nonce synced.
+    :param transactions:
+        Saved transactions on that chain. Unsigned records, and transactions
+        signed by another key, are ignored.
+    """
+    for tx in transactions:
+        if not tx.signed_bytes or tx.nonce is None:
+            continue
+        if tx.from_address and tx.from_address.lower() != hot_wallet.address.lower():
+            continue
+        if tx.nonce >= hot_wallet.current_nonce:
+            logger.warning(
+                "Reserving nonce %d of saved transaction %s: hot wallet %s counter was %d",
+                tx.nonce, tx.tx_hash, hot_wallet.address, hot_wallet.current_nonce,
+            )
+            hot_wallet.current_nonce = tx.nonce + 1
 
 
 def refresh_hot_wallet_nonces(
@@ -74,10 +117,8 @@ def refresh_hot_wallet_nonces(
 
     The only production caller is
     :py:meth:`tradeexecutor.cli.loop.ExecutionLoop.refresh_nonces`, which
-    resolves the persistent hot wallet from
-    :py:meth:`tradeexecutor.strategy.sync_model.SyncModel.get_hot_wallet` and the
-    chain from ``execution_model.tx_builder.chain_id``, then calls this function
-    with a single entry mapping.
+    passes :py:attr:`tradeexecutor.ethereum.web3config.Web3Config.hot_wallets`:
+    the primary wallet and every satellite wallet used so far.
 
     ``refresh_nonces()`` runs at the start of all three scheduled live tasks in
     :py:meth:`tradeexecutor.cli.loop.ExecutionLoop.run_live`, each passing its
@@ -158,22 +199,10 @@ def refresh_hot_wallet_nonces(
       broadcast, for example when
       :py:meth:`tradeexecutor.ethereum.vault.hypercore_routing.HypercoreVaultRouting.setup_trades`
       signs approve and deposit transactions per trade in a loop and a later
-      trade raises. Repairing that needs a separate, explicit reset that is
+      trade raises. This applies to satellite wallets too, as they live as
+      long as the process; a restart re-reads them. Repairing that needs a separate, explicit reset that is
       allowed to lower the counter, gated on having no unmined transactions of
       our own.
-
-    - **Satellite chain wallets are not covered.** Transactions on non-primary
-      chains use throwaway :py:class:`~eth_defi.hotwallet.HotWallet` objects
-      created and synced per trade in
-      :py:meth:`tradeexecutor.strategy.generic.generic_router.GenericRouting.setup_trades`,
-      which are discarded when the transaction builder is restored. There is no
-      registry of them to refresh. Related:
-      ``HypercoreVaultRouting.deployer`` is rebound to whichever wallet the
-      routing state last held and is never restored, so on a multichain
-      deployment it can end up pointing at a satellite wallet that this function
-      does not reach. The ``wallets`` argument is a mapping specifically so that
-      persistent per-chain wallets can be passed here without changing the
-      signature, should they be introduced.
 
     - **Pending transactions are invisible.** The nonce is read at the ``latest``
       block, not ``pending``, so our own broadcast but unmined transactions do

@@ -5,9 +5,10 @@ Verifies that ``CctpBridgeRouting.settle_trade()`` correctly handles:
 - Attestation timeout (trade marked in-transit)
 - ``receiveMessage`` revert (trade marked in-transit)
 - Full success flow (burn + attestation + receive all succeed)
+- Nonce use of a bridge-back followed by another primary-chain transaction
 
-All web3 and eth_defi calls are mocked — these tests exercise state
-transitions, not actual blockchain interaction.
+State transition tests mock all web3 and eth_defi calls. The nonce tests sign
+and broadcast on a local Anvil chain, with only Circle's attestation mocked.
 """
 
 import datetime
@@ -15,8 +16,16 @@ from decimal import Decimal
 from unittest.mock import MagicMock, patch
 
 import pytest
+from eth_defi.confirmation import check_nonce_mismatch
+from eth_defi.hotwallet import HotWallet
+from eth_defi.provider.anvil import launch_anvil
+from eth_defi.provider.multi_provider import create_multi_provider_web3
+from hexbytes import HexBytes
+from tradingstrategy.chain import ChainId
+from web3 import Web3
 
 from tradeexecutor.ethereum.cctp.routing import CctpBridgeRouting
+from tradeexecutor.ethereum.tx import HotWalletTransactionBuilder
 from tradeexecutor.ethereum.web3config import Web3Config
 from tradeexecutor.state.blockhain_transaction import (
     BlockchainTransaction,
@@ -138,20 +147,14 @@ def bridge_state_and_trade(
 
 
 def _make_routing(web3config: Web3Config | None = None) -> CctpBridgeRouting:
-    """Build a CctpBridgeRouting with a mock web3config and fake hot wallet."""
+    """Build a CctpBridgeRouting with a mock web3config."""
     if web3config is None:
         web3config = MagicMock(spec=Web3Config)
 
-    routing = CctpBridgeRouting(
+    return CctpBridgeRouting(
         web3config=web3config,
         attestation_timeout=5.0,
     )
-
-    mock_hw = MagicMock()
-    mock_hw.account = MagicMock()
-    routing._hot_wallet = mock_hw
-
-    return routing
 
 
 def test_settle_trade_attestation_timeout(
@@ -252,12 +255,8 @@ def test_settle_trade_receive_revert(
         patch("eth_defi.cctp.transfer._resolve_cctp_domain", return_value=3),
         patch("eth_defi.cctp.transfer.get_message_transmitter_v2", return_value=MagicMock()),
         patch("eth_defi.cctp.receive.prepare_receive_message", return_value=MagicMock()),
-        patch("eth_defi.hotwallet.HotWallet") as MockHW,
         patch("tradeexecutor.ethereum.tx.HotWalletTransactionBuilder") as MockTxBuilder,
     ):
-        mock_hw_instance = MagicMock()
-        MockHW.return_value = mock_hw_instance
-
         mock_builder_instance = MagicMock()
         mock_builder_instance.sign_transaction.return_value = mock_receive_tx
         MockTxBuilder.return_value = mock_builder_instance
@@ -328,12 +327,8 @@ def test_settle_trade_success_flow(
         patch("eth_defi.cctp.transfer._resolve_cctp_domain", return_value=3),
         patch("eth_defi.cctp.transfer.get_message_transmitter_v2", return_value=MagicMock()),
         patch("eth_defi.cctp.receive.prepare_receive_message", return_value=MagicMock()),
-        patch("eth_defi.hotwallet.HotWallet") as MockHW,
         patch("tradeexecutor.ethereum.tx.HotWalletTransactionBuilder") as MockTxBuilder,
     ):
-        mock_hw_instance = MagicMock()
-        MockHW.return_value = mock_hw_instance
-
         mock_builder_instance = MagicMock()
         mock_builder_instance.sign_transaction.return_value = mock_receive_tx
         MockTxBuilder.return_value = mock_builder_instance
@@ -352,3 +347,163 @@ def test_settle_trade_success_flow(
     # 7. Assert a receiveMessage tx was appended and the trade has 3 txs total
     assert len(trade.blockchain_transactions) == 3
     assert trade.blockchain_transactions[2].tx_hash == "0xdddd000000000000000000000000000000000000000000000000000000000004"
+
+
+@pytest.fixture()
+def primary_web3() -> Web3:
+    """Local chain standing in for Arbitrum, the primary chain."""
+    anvil = launch_anvil()
+    try:
+        yield create_multi_provider_web3(anvil.json_rpc_url)
+    finally:
+        anvil.close()
+
+
+@pytest.fixture()
+def primary_wallet(primary_web3: Web3) -> HotWallet:
+    """The executor's long-lived primary wallet."""
+    wallet = HotWallet.create_for_testing(primary_web3)
+    wallet.sync_nonce(primary_web3)
+    return wallet
+
+
+@pytest.fixture()
+def bridge_back(
+    cctp_pair: TradingPairIdentifier,
+    usdc_arbitrum: AssetIdentifier,
+) -> tuple[State, TradeExecution]:
+    """State with a broadcasted bridge-back from Base to Arbitrum."""
+    state = State()
+    ts = datetime.datetime(2025, 1, 1)
+    state.portfolio.initialise_reserves(usdc_arbitrum)
+    reserve = state.portfolio.get_default_reserve_position()
+    reserve.quantity = Decimal(10_000)
+    reserve.reserve_token_price = 1.0
+
+    bridge_out = _create_broadcasted_bridge_trade(state, cctp_pair, usdc_arbitrum, Decimal(500), ts)
+    state.mark_trade_success(
+        ts,
+        bridge_out,
+        executed_price=1.0,
+        executed_amount=bridge_out.planned_quantity,
+        executed_reserve=bridge_out.planned_reserve,
+        lp_fees=0,
+        native_token_price=0,
+    )
+
+    _, trade, _ = state.create_trade(
+        strategy_cycle_at=ts,
+        pair=cctp_pair,
+        quantity=Decimal(-500),
+        reserve=None,
+        assumed_price=1.0,
+        trade_type=TradeType.rebalance,
+        reserve_currency=usdc_arbitrum,
+        reserve_currency_price=1.0,
+        position=state.portfolio.get_bridge_position_for_chain(8453),
+        closing=True,
+    )
+    trade.blockchain_transactions = list(bridge_out.blockchain_transactions)
+    state.start_execution(ts, trade)
+    trade.mark_broadcasted(ts)
+    return state, trade
+
+
+def _settle_bridge_back(
+    primary_web3: Web3,
+    primary_wallet: HotWallet,
+    bridge_back: tuple[State, TradeExecution],
+) -> None:
+    """Settle a bridge-back with real signing on the destination chain."""
+    state, trade = bridge_back
+    web3config = Web3Config(
+        connections={ChainId.arbitrum: primary_web3},
+        default_chain_id=ChainId.arbitrum,
+    )
+    web3config.set_hot_wallet(ChainId.arbitrum, primary_wallet)
+    receipts = {HexBytes(trade.blockchain_transactions[1].tx_hash): {"status": 1, "blockNumber": 100}}
+
+    with (
+        patch("tradeexecutor.ethereum.cctp.routing.fetch_block_timestamp", return_value=datetime.datetime(2025, 1, 1, 0, 5)),
+        patch("eth_defi.cctp.attestation.fetch_attestation", return_value=MagicMock(message=b"\x01" * 32, attestation=b"\x02" * 32)),
+    ):
+        _make_routing(web3config).settle_trade(MagicMock(), state, trade, receipts)
+
+
+@pytest.mark.timeout(120)
+def test_primary_chain_trade_after_bridge_back(
+    primary_web3: Web3,
+    primary_wallet: HotWallet,
+    bridge_back: tuple[State, TradeExecution],
+):
+    """The trade after a bridge-back does not reuse the receive's nonce.
+
+    Reproduces the ECO executor crash of 2026-12-18, where ``receiveMessage``
+    and the next Arbitrum trade were both signed with nonce 87 and the live
+    loop stopped with ``NonceMismatch``.
+    https://github.com/tradingstrategy-ai/strategies/issues/143
+
+    1. Settle a bridge-back, broadcasting ``receiveMessage`` on the primary chain.
+    2. Sign the next primary-chain transaction as the following trade does.
+    3. Run the executor's pre-broadcast nonce check on it.
+    """
+    state, trade = bridge_back
+    start_nonce = primary_wallet.current_nonce
+
+    # 1. Settle a bridge-back, broadcasting receiveMessage on the primary chain.
+    # The local chain has no CCTP contract: the call to an empty address succeeds.
+    _settle_bridge_back(primary_web3, primary_wallet, bridge_back)
+    assert trade.get_status() == TradeStatus.success
+    assert trade.blockchain_transactions[2].nonce == start_nonce
+
+    # 2. Sign the next primary-chain transaction as the following trade does.
+    erc20 = primary_web3.eth.contract(
+        address=USDC_ARBITRUM_ADDRESS,
+        abi=[{
+            "type": "function",
+            "name": "approve",
+            "stateMutability": "nonpayable",
+            "inputs": [{"name": "spender", "type": "address"}, {"name": "value", "type": "uint256"}],
+            "outputs": [{"name": "", "type": "bool"}],
+        }],
+    )
+    next_tx = HotWalletTransactionBuilder(primary_web3, primary_wallet).sign_transaction(
+        erc20,
+        erc20.functions.approve(primary_wallet.address, 1),
+        gas_limit=100_000,
+    )
+    assert next_tx.nonce == start_nonce + 1
+
+    # 3. Run the executor's pre-broadcast nonce check on it.
+    check_nonce_mismatch(primary_web3, [next_tx.get_tx_object()])
+
+
+@pytest.mark.timeout(120)
+def test_unsent_receive_keeps_its_nonce(
+    primary_web3: Web3,
+    primary_wallet: HotWallet,
+    bridge_back: tuple[State, TradeExecution],
+):
+    """A receive that fails to broadcast stays saved and its nonce stays used.
+
+    An RPC error does not prove that no node accepted the transaction, so the
+    startup retry must be able to rebroadcast the same bytes.
+
+    1. Settle a bridge-back while the node refuses the transaction.
+    2. Check the trade is in transit with its signed receive.
+    3. Check the wallet does not hand the nonce out again.
+    """
+    state, trade = bridge_back
+    start_nonce = primary_wallet.current_nonce
+
+    # 1. Settle a bridge-back while the node refuses the transaction.
+    with patch.object(primary_web3.eth, "send_raw_transaction", side_effect=ConnectionError("node down")):
+        _settle_bridge_back(primary_web3, primary_wallet, bridge_back)
+
+    # 2. Check the trade is in transit with its signed receive.
+    assert trade.get_status() == TradeStatus.cctp_in_transit
+    assert trade.blockchain_transactions[2].nonce == start_nonce
+    assert trade.blockchain_transactions[2].signed_bytes
+
+    # 3. Check the wallet does not hand the nonce out again.
+    assert primary_wallet.current_nonce == start_nonce + 1
