@@ -9,20 +9,30 @@ black-box CLI test checks framework wiring.
 """
 
 from pathlib import Path
+import datetime
 from decimal import Decimal
 from types import SimpleNamespace
+from unittest.mock import Mock
 import json
 from collections.abc import Iterator
 
 import pandas as pd
 import pytest
 from duckdb import connect
+from eth_defi.compat import native_datetime_utc_now
+from tradingstrategy.candle import CandleSampleUnavailable
+from tradingstrategy.chain import ChainId
+from tradingstrategy.liquidity import LiquidityDataUnavailable
 
+from tradeexecutor.ethereum.vault.hypercore_vault import create_hypercore_vault_pair
+from tradeexecutor.state.identifier import AssetIdentifier
 from tradeexecutor.state.trade import TradeExecution
+from tradeexecutor.strategy.alpha_model import AlphaModel
 from tradeexecutor.strategy.bootstrap import import_strategy_file
 from tradeexecutor.strategy.run_state import RunState
 from tradeexecutor.utils.timer import timed_task
 from tradeexecutor.strategy.execution_context import ExecutionContext, ExecutionMode
+from tradeexecutor.strategy.pandas_trader.position_manager import PositionManager
 from tradeexecutor.strategy.pandas_trader.strategy_input import StrategyInput
 from tradeexecutor.strategy.parameters import StrategyParameters
 from tradeexecutor.strategy.recorder import DecisionRecorder, record_decision
@@ -33,6 +43,8 @@ from tradeexecutor.strategy.recorder.serialisation import (
     to_json_value,
 )
 from tradeexecutor.strategy.recorder.storage import RecorderStorage
+from tradeexecutor.strategy.redemption import RedemptionBlockReason, RedemptionCheckResult, RedemptionCheckStage
+from tradeexecutor.strategy.tvl_size_risk import USDTVLSizeRiskModel
 
 
 class _Pair:
@@ -276,6 +288,111 @@ def test_strategy_input_recorder_uses_zstd_for_persisted_history(tmp_path: Path)
     reopened.close()
 
 
+def test_recorder_keeps_sizing_reads_and_redemption_checks_in_order(tmp_path: Path) -> None:
+    """Keep pricing evidence even when a decision emits no trades.
+
+    Two reads of the same vault can report different constraints within a
+    decision. Reconciliation needs both results and the original call order.
+
+    1. Size a position and check two withdrawal stages with and without recording.
+    2. Read back the live observations and compare them with the pricing results.
+    """
+    # 1. Size a position and check two withdrawal stages with and without recording.
+    path = tmp_path / "sizing.duckdb"
+    recorder = DecisionRecorder(path, "hyper-ai", "fixture", strategy_file="fixture.py")
+    strategy_input = _make_input(tmp_path / "hyper-ai.json", recorder)
+    expiry = datetime.datetime(2026, 1, 2)
+    quote = AssetIdentifier(ChainId.hypercore.value, "0xb88339cb7199b77e23db6e890353e22632ba630f", "USDC", 6)
+    pair = create_hypercore_vault_pair(quote=quote, vault_address="0x1111111111111111111111111111111111111111")
+    # Supply fixed portfolio values while using the executor's actual sizing
+    # and reduction calculations.
+    position = SimpleNamespace(
+        pair=pair, position_id=7, last_pricing_at=datetime.datetime(2025, 12, 31),
+        get_value=lambda: 1000.0, get_vault_settlement_pending_value=lambda: 300.0,
+        has_pending_vault_settlement=lambda: False,
+        get_current_price=lambda: 1.0, get_available_trading_quantity=lambda: Decimal("1000"),
+    )
+    stage = RedemptionCheckStage.carry_forward
+    limited = RedemptionCheckResult(stage=stage, max_withdrawable=1200.0, max_redemption=700.0)
+    blocked = RedemptionCheckResult(
+        stage=stage, can_redeem=False, reason_code=RedemptionBlockReason.user_lockup_not_expired,
+        max_withdrawable=0.0, max_redemption=0.0, user_lockup_expires_at=expiry,
+    )
+    unrestricted = RedemptionCheckResult(stage=stage, max_withdrawable=1200.0, max_redemption=1000.0)
+    readings = []
+
+    @record_decision
+    def decide_trades(input: StrategyInput) -> list[TradeExecution]:
+        """Read the real TVL and alpha model paths against fixed venue replies."""
+        # Fix venue responses to exercise repeated checks and missing TVL
+        # without calling a live API or relying on current vault conditions.
+        pricing = Mock()
+        pricing.get_usd_tvl.side_effect = [20_000.0, LiquidityDataUnavailable("fixture")]
+        pricing.get_buy_price.side_effect = CandleSampleUnavailable("fixture")
+        pricing.check_redemption.side_effect = [limited, unrestricted, blocked]
+        manager = PositionManager.__new__(PositionManager)
+        manager.pricing_model = pricing
+        manager.recorder = input.recorder
+        alpha = AlphaModel(input.timestamp.to_pydatetime(warn=False))
+        manager.timestamp = alpha.timestamp
+        sizer = USDTVLSizeRiskModel(
+            pricing, per_position_cap=0.2, missing_tvl_placeholder_usd=5000.0, recorder=input.recorder,
+        )
+        alpha.update_old_weights(SimpleNamespace(open_positions={7: position}), ignore_credit=False, recorder=input.recorder)
+        size = sizer.get_acceptable_size_for_position(alpha.timestamp, pair, asked_value=4000.0, check_price=True)
+        fallback = sizer.get_tvl(alpha.timestamp, pair)
+        capped_close = manager.can_fully_redeem_hypercore_position(position, caller="slot_selection")
+        full_close = manager.can_fully_redeem_hypercore_position(position, caller="slot_selection")
+        # A pending holding must keep its slot without a new venue lookup.
+        pending = SimpleNamespace(**(vars(position) | {"has_pending_vault_settlement": lambda: True}))
+        pending_close = manager.can_fully_redeem_hypercore_position(pending, caller="slot_selection")
+        denied = alpha._check_redemption_for_position(manager, position, stage=stage)
+        readings.append((
+            alpha.signals[pair.internal_id].old_value, size.accepted_size, fallback,
+            capped_close, full_close, pending_close, denied,
+            pricing.get_usd_tvl.call_count, pricing.check_redemption.call_count,
+        ))
+        return []
+
+    assert decide_trades(_make_input(tmp_path / "hyper-ai.json")) == []
+    started_at = native_datetime_utc_now()
+    assert decide_trades(strategy_input) == []
+    completed_at = native_datetime_utc_now()
+    assert readings == [(1300.0, 0.0, 5000.0, False, True, False, blocked, 2, 3)] * 2
+    recorder.close()
+
+    # 2. Read back the live observations and compare them with the pricing results.
+    with connect(str(path), read_only=True) as connection:
+        (raw,) = connection.execute("SELECT observations FROM decisions").fetchone()
+    observations = decode_json_value(json.loads(raw))
+    assert [row["sequence"] for row in observations] == list(range(8))
+    assert all(row["pair_key"] == pair.pool_address for row in observations)
+    equity, tvl, cap, placeholder, partial, full, skipped, denied = observations
+    assert equity["name"] == "sizing_position_equity"
+    assert equity["value"] == {"equity_usd": 1300.0, "valuation_at": position.last_pricing_at}
+    assert equity["state_refs"] == [{"position_id": 7}]
+    assert tvl["value"] == pytest.approx(20_000.0)
+    assert tvl["source_at"] is None
+    assert started_at <= tvl["observed_at"] <= completed_at
+    assert cap["name"] == "sizing_pool_cap"
+    assert cap["value"] == {"tvl_usd": 0.0, "cap_pct": 0.2}
+    assert placeholder["value"] == pytest.approx(5000.0)
+    assert placeholder["provenance"] == "configured_placeholder"
+    assert partial["value"]["max_withdrawable"] == pytest.approx(1200.0)
+    assert partial["value"]["max_redemption"] == pytest.approx(700.0)
+    assert partial["value"]["user_lockup_expires_at"] is None
+    assert partial["value"]["caller"] == "slot_selection"
+    assert partial["value"]["redemption_cap_bound"] is True
+    assert partial["value"]["treat_as_full_close"] is False
+    assert full["value"]["treat_as_full_close"] is True
+    assert skipped["value"] == {"caller": "slot_selection", "stage": stage.value, "skipped": "pending_settlement"}
+    assert denied["state_refs"] == [{"position_id": 7}]
+    assert denied["value"]["stage"] == stage.value
+    assert denied["value"]["can_redeem"] is False
+    assert denied["value"]["max_withdrawable"] == 0
+    assert denied["value"]["user_lockup_expires_at"] == expiry
+
+
 @pytest.mark.timeout(300)
 def test_strategy_input_recorder_persists_callback_failure(tmp_path: Path) -> None:
     """Persist a strategy exception as a failed decision for later diagnosis.
@@ -285,7 +402,7 @@ def test_strategy_input_recorder_persists_callback_failure(tmp_path: Path) -> No
 
     1. Invoke a decorated live decision that records before raising an exception.
     2. Confirm the decorator re-raises the original callback exception.
-    3. Reopen the file and verify the terminal status and error type.
+    3. Retry the same slot and reopen the file to verify independent results.
     """
     # 1. Invoke a decorated live decision that records before raising an exception.
     path = tmp_path / "failed-record.duckdb"
@@ -304,14 +421,25 @@ def test_strategy_input_recorder_persists_callback_failure(tmp_path: Path) -> No
     # 2. Confirm the decorator re-raises the original callback exception.
     with pytest.raises(ValueError, match="fixture failure"):
         decide_trades(_make_input(tmp_path / "hyper-ai.json", recorder))
-    recorder.close()
+    # 3. Retry the same slot and reopen the file to verify independent results.
+    @record_decision
+    def retry(input: StrategyInput) -> list[TradeExecution]:
+        """Complete the same decision slot with a fresh invocation."""
+        return []
 
-    # 3. Reopen the file and verify the terminal status and error type.
+    assert retry(_make_input(tmp_path / "hyper-ai.json", recorder)) == []
+    recorder.close()
     connection = connect(str(path))
-    status, error = connection.execute("SELECT status, error FROM decisions").fetchone()
+    failed, completed = connection.execute(
+        "SELECT invocation_id, status, error, observations FROM decisions ORDER BY started_at"
+    ).fetchall()
     connection.close()
-    assert status == "failed"
-    assert json.loads(error)["type"] == "ValueError"
+    assert failed[0] != completed[0]
+    assert failed[1] == "failed"
+    assert json.loads(failed[2])["type"] == "ValueError"
+    assert json.loads(failed[3])[0]["name"] == "before_failure"
+    assert completed[1] == "completed"
+    assert json.loads(completed[3]) == []
 
 
 @pytest.mark.timeout(300)
