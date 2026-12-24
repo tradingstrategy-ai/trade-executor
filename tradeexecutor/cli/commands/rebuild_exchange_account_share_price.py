@@ -21,6 +21,7 @@ from typer import Option
 from . import shared_options
 from .app import app
 from tradeexecutor.cli.bootstrap import backup_state, create_state_store, prepare_executor_id
+from tradeexecutor.cli.state_lock import with_state_lock
 from tradeexecutor.strategy.position_internal_share_price_repair import (
     SharePriceRepair,
     SharePriceRepairError,
@@ -55,6 +56,7 @@ def _print_repair(repair: SharePriceRepair) -> None:
 
 
 @app.command()
+@with_state_lock(read_only=lambda options: options["dry_run"])
 def rebuild_exchange_account_share_price(
     id: str = shared_options.id,
     strategy_file: Optional[Path] = shared_options.optional_strategy_file,
@@ -93,6 +95,10 @@ def rebuild_exchange_account_share_price(
 
     Refuses to write unless a replay of each position's history reproduces
     its stored share-price state and every stored statistics sample.
+
+    A writing invocation exclusively owns the state file through cleanup. If
+    another writer owns it, the command exits with status 1 before loading
+    state. Stop the daemon first. The --dry-run preview takes no lock.
     """
     id = prepare_executor_id(id, strategy_file)
     if not state_file:
