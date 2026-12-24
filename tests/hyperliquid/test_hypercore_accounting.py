@@ -153,7 +153,7 @@ def test_correct_accounts_marks_hypercore_equity_without_vault_flow() -> None:
     next_balance_update_id = state.portfolio.next_balance_update_id
 
     with (
-        patch("tradeexecutor.strategy.trading_strategy_universe.translate_trading_pair", return_value=pair),
+        patch("tradeexecutor.cli.commands.correct_accounts.translate_trading_pair", return_value=pair),
         patch("tradeexecutor.strategy.account_correction.translate_trading_pair", return_value=pair),
         patch("eth_defi.hyperliquid.session.create_hyperliquid_session", return_value=MagicMock()),
         patch(
@@ -1201,7 +1201,7 @@ def test_correct_accounts_closes_phantom_position_from_untracked_withdrawal() ->
     web3.eth.chain_id = 999
 
     with (
-        patch("tradeexecutor.strategy.trading_strategy_universe.translate_trading_pair", return_value=pair),
+        patch("tradeexecutor.cli.commands.correct_accounts.translate_trading_pair", return_value=pair),
         patch("tradeexecutor.strategy.account_correction.translate_trading_pair", return_value=pair),
         patch("eth_defi.hyperliquid.session.create_hyperliquid_session", return_value=MagicMock()),
         patch(
@@ -1307,7 +1307,7 @@ def test_correct_accounts_closes_phantom_position_already_valued_at_zero() -> No
     web3.eth.chain_id = 999
 
     with (
-        patch("tradeexecutor.strategy.trading_strategy_universe.translate_trading_pair", return_value=pair),
+        patch("tradeexecutor.cli.commands.correct_accounts.translate_trading_pair", return_value=pair),
         patch("tradeexecutor.strategy.account_correction.translate_trading_pair", return_value=pair),
         patch("eth_defi.hyperliquid.session.create_hyperliquid_session", return_value=MagicMock()),
         patch(
