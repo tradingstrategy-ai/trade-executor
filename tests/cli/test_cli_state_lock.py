@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 from unittest.mock import Mock
 
+import click
 import pytest
 from typer.testing import CliRunner
 
@@ -84,9 +85,11 @@ def test_cli_state_writer_conflicts(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         for arguments in invocations:
             result = runner.invoke(app, arguments)
             assert result.exit_code == 1, (arguments, result.output, result.exception)
-            assert "Stop the other executor or maintenance command" in result.output
-            # Typer may wrap long paths inside its Rich error panel.
-            compact_output = "".join(result.output.split()).replace("│", "")
+            # Typer colours the error on GitHub Actions, and the colour codes split
+            # paths. It may also wrap long paths inside its Rich error panel.
+            output = click.unstyle(result.output)
+            assert "Stop the other executor or maintenance command" in output
+            compact_output = "".join(output.split()).replace("│", "")
             assert str(path) in compact_output
             assert str(path) + ".lock" in compact_output
             assert path.read_bytes() == original
@@ -225,5 +228,5 @@ def test_cli_non_writing_modes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
         ]:
             result = runner.invoke(app, [command, *common, *extra])
             assert result.exit_code == 1, result.output
-            assert "Stop the other executor" in result.output
+            assert "Stop the other executor" in click.unstyle(result.output)
         assert setup.call_count == 3
