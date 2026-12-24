@@ -27,8 +27,6 @@ Perform test trade:
 import datetime
 import logging
 
-from eth_defi.compat import native_datetime_utc_now
-
 import pandas as pd
 import pandas_ta
 from eth_defi.token import USDC_NATIVE_TOKEN, WRAPPED_NATIVE_TOKEN
@@ -165,6 +163,14 @@ PREFERRED_STABLECOIN = USDC_NATIVE_TOKEN[Parameters.chain_id.value].lower()
 
 VOL_PAIR = (ChainId.base, "uniswap-v3", "WETH", "USDC", 0.0005)
 
+#: Last moment of market data this strategy loads in live mode.
+#:
+#: The strategy is only used in tests. DEX market data stopped on 10 December
+#: 2026, so a window of ``Parameters.required_history_period`` that ends today
+#: contains no candles and the loader raises ``NoJSONLData``. A fixed end keeps
+#: the tests independent of the date they are run on.
+LIVE_DATA_END_AT = datetime.datetime(2026, 12, 1)
+
 
 
 def create_trading_universe(
@@ -208,10 +214,10 @@ def create_trading_universe(
 
     # Get TVL data for prefilteirng
     if execution_context.live_trading:
-        # For live trading, we take TVL data from ~around the start of the strategy until today
+        # For live trading, we take TVL data from ~around the start of the strategy until the pinned end
         tvl_time_bucket = TimeBucket.d1
         start = datetime.datetime(2024, 2, 1)
-        end = tvl_time_bucket.floor(pd.Timestamp(native_datetime_utc_now() - tvl_time_bucket.to_timedelta()))
+        end = tvl_time_bucket.floor(pd.Timestamp(LIVE_DATA_END_AT))
     else:
         start = Parameters.backtest_start
         end = Parameters.backtest_end
@@ -292,6 +298,7 @@ def create_trading_universe(
         liquidity_time_bucket=liquidity_time_bucket,
         preloaded_tvl_df=tvl_df,
         lending_reserves=LENDING_RESERVES,
+        end_at=LIVE_DATA_END_AT if execution_context.live_trading else None,
     )
 
     reserve_asset = PREFERRED_STABLECOIN
@@ -301,7 +308,7 @@ def create_trading_universe(
         dataset,
         reserve_asset=reserve_asset,
         forward_fill=True,  # We got very gappy data from low liquid DEX coins
-        forward_fill_until=timestamp,
+        forward_fill_until=LIVE_DATA_END_AT if execution_context.live_trading else timestamp,
     )
 
     # Tag benchmark/routing pairs tokens so they can be separated from the rest of the tokens
