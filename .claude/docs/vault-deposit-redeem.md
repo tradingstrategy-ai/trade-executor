@@ -864,6 +864,41 @@ another withdrawal. Public batch payouts use the existing indexed completion
 hook. Ambiguous receiver/date aggregates halt; the restriction and the risk
 that an outside dust request can force a halt remain intentional.
 
+### Public batch payouts
+
+Anyone can call Upshift's `processAllClaimsByDate()` once a withdrawal matures,
+so the vault may pay the Safe without a claim from the executor. Some
+multi-asset versions, such as Wildcat's wildUSD, emit no `WithdrawalProcessed`
+event for that payment. Once a request reads as consumed, the settlement
+resolver calls eth-defi's `fetch_completed_redemption_tx_hash()`. For a
+multi-asset vault it finds the payout from the token transfers; legacy vaults
+keep the event search. The lookup needs `HYPERSYNC_API_KEY` and has no RPC
+fallback. Its outcomes reach the executor differently:
+
+- It returns the payout transaction. The resolver analyses the receipt and
+  books the trade.
+- It raises `VaultFlowUnavailable` when no payout is proven: Hypersync has no
+  server for the chain or is behind, or the payout was not recognised. The
+  resolver logs a warning. Valuation then refuses the request with
+  `Consumed Upshift claim awaits payout receipt recovery` and the executor
+  stops. Any other exception, such as an expired Hypersync key or an
+  incomplete stream, takes the same path.
+- It raises `AssertionError` when the evidence is ambiguous, such as two
+  matching payouts, or when `HYPERSYNC_API_KEY` is not set. The resolver
+  re-raises it at once.
+- It returns `None` only when a stale read showed an unpaid request as
+  consumed. The resolver logs `Unexpected NONE status` and the trade stays
+  pending.
+
+The final error is always the one from valuation, so read the resolver's
+warning before it. `indexer is behind chain` means the payout is newer than
+the Hypersync index, which can happen when a sweep runs within a block or two
+of the payout: restart the executor. `consumed by block N, but no indexed
+transaction proves its payout` means a recognition defect. Fix it in eth-defi.
+Do not search for a payout event here or infer the proceeds from a balance
+change. The [Wildcat variant](../../deps/web3-ethereum-defi/eth_defi/abi/upshift/README.md#wildcat-variant)
+section describes the evidence eth-defi accepts.
+
 `strategies/test_only/upshift.py` and `tests/erc_4626/test_upshift_cli.py` cover
 real Lagoon-guarded execution on the shared Ethereum midnight fork, both public
 test-trade commands, and pending-state reload. The standalone command also uses
