@@ -60,6 +60,48 @@ returned trades, and `fail()` before re-raising a callback exception. When
 recording. Recorder errors are intentionally fatal; the executor also closes
 the recorder when a strategy run exits through an exception.
 
+### Reconcile vault decisions
+
+Pass the active recorder to `USDTVLSizeRiskModel` and
+`AlphaModel.update_old_weights()` to capture sizing inputs. Strategies that
+reserve an allocation slot for a HyperCore holding can use
+`PositionManager.can_fully_redeem_hypercore_position()` to check the full exit
+and record the assessment in one call. The alpha model records its own
+withdrawal checks during rebalancing.
+
+| Observation | Evidence recorded |
+| --- | --- |
+| `sizing_pool_tvl` | Pool liquidity in USD returned to the size risk model. A configured fallback is labelled `configured_placeholder`. |
+| `sizing_pool_cap` | Effective liquidity in USD and the fractional cap used to size a position. A missing buy price can reduce usable liquidity to zero. |
+| `sizing_position_equity` | Opening value in USD used by the alpha model, linked to the position and its valuation time. The old value can include committed pending settlement capital. |
+| `vault_redemption_check` | Eligibility, reason, maximum withdrawable amount and effective redemption cap in USD, and known lock-up expiries in UTC. Caller and stage distinguish slot selection, alpha-model pinning and sell sizing. |
+
+`decision_at` is the scheduled slot. `started_at` is when the recorder began
+the invocation. The recorder assigns `observed_at` as it receives each value.
+The live HyperCore TVL lookup sums follower equity. The response has no source
+timestamp for that sum, so `source_at` remains null. Repeated reads retain their
+sequence. A skipped withdrawal check records the reason when pending settlement
+bypasses pricing. A missing limit and a confirmed zero limit have different
+meanings.
+
+#### HyperCore withdrawal amounts
+
+Join the invocation's `output_trade_ids` to trades in the same executor state.
+The recorder finishes before the router prepares the trade. Use the existing
+trade and transaction records to follow execution.
+
+| Amount | Evidence |
+| --- | --- |
+| Planned | `TradeExecution.get_planned_reserve()`, in USDC. |
+| Adjusted request | `trade.other_data["hypercore_first_stage_requested_raw"]`, with `hypercore_capped_withdrawal_raw` as a fallback for older records. For an unchanged partial sell, the phase-one transaction note can supply the prepared amount. Convert raw units with `raw_to_usdc()`. When a retry updates the request, use transaction history to distinguish attempts. |
+| Executed | `executed_reserve` and trade status. A prepared request establishes an amount, and settlement establishes the proceeds. |
+| Accepted residual | `trade.other_data["hypercore_accepted_residual_writeoff_usd"]`, in USD when the executor accepted and wrote off the residual. Keep the separately observed remainder and second-stage status available as supporting evidence. |
+
+Local dust cleanup stores its write-off only in `position.other_data`.
+Use `hypercore_accepted_residual_writeoff_at` and
+`hypercore_accepted_residual_writeoff_reason` to distinguish a later cleanup
+from the withdrawal being reconciled.
+
 ## Stored data
 
 The file has three native DuckDB tables:
