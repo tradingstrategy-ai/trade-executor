@@ -160,6 +160,24 @@ trade-executor. Do not restore accepted-token selection, a deposit-asset overrid
 or a separate pricing path for it. The `vault-test-trade --deposit-asset`
 option has been removed; diagnostics use denomination-token units too.
 
+Anyone can call Upshift's `processAllClaimsByDate()` once a withdrawal matures,
+so the vault may pay the Safe without a claim from the executor. Some vault
+versions emit no `WithdrawalProcessed` event for that payment. eth-defi's
+`fetch_completed_redemption_tx_hash()` finds and validates the payout from the
+token transfers. Its three outcomes reach the executor differently:
+
+- It returns `None` while the request is still unpaid. The trade stays pending.
+- It raises `VaultFlowUnavailable` when the request is consumed and no payout
+  is proven: Hypersync is missing or behind, or the payout was not recognised.
+  The settlement resolver logs a warning. Valuation then refuses the consumed
+  request and the executor stops.
+- It raises `AssertionError` when the evidence is ambiguous, such as two
+  matching payouts. The resolver re-raises it at once.
+
+Fix a recognition defect in eth-defi. Do not search for a payout event here or
+infer the proceeds from a balance change. The Wildcat section of
+`eth_defi/abi/upshift/README.md` describes the evidence eth-defi accepts.
+
 Use focused tests at these boundaries: actual guarded requests and payouts,
 descriptor resolution and failure before broadcast, pending-state reload,
 valuation and reserve accounting, and the existing backtest timing overrides.
