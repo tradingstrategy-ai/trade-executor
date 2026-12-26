@@ -191,6 +191,13 @@ adapters and formerly authorised snapshots. This does not rewrite historical
 fee/queue terms. Deployment descriptors carry the same current cap to Guard.
 Live reads, market choice and contract calls stay in eth-defi. Ordinary successful redemption
 always takes precedence and pays no recovery penalty.
+
+Morpho V2's ERC-4626 maximum does not advertise an owner's withdrawal
+capacity. Live pricing leaves the general limit unknown and checks the sized
+redemption through the manager before AlphaModel budgets its proceeds.
+A request that would require staged recovery is excluded from that rebalance.
+The authorised manual vault trade route still supports the staged request.
+
 The adapter constructs each direct request once, then preflights that exact
 request. Recovery inspects the failed request without repeating construction or
 balance/admission checks. Finishing a paid ticket uses the same direct preflight

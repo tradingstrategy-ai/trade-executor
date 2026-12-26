@@ -1,3 +1,4 @@
+- Check the exact Morpho V2 redemption before using its proceeds in a rebalance. Its advisory zero share limit no longer pins the position at allocation time (2026-12-26).
 - Recognise Upshift batch payouts that emit no `WithdrawalProcessed` event, as Wildcat's wildUSD vault does. A batch paid on 21 December 2026 kept ECO from restarting on 24 December ([web3-ethereum-defi #1927](https://github.com/tradingstrategy-ai/web3-ethereum-defi/pull/1927)) (2026-12-24).
 - Sign with one hot wallet per chain across routing, CCTP receives, vault claims and `lagoon-reclaim-satellites`, and reserve nonces of saved transactions before replaying them. Fixes `NonceMismatch` when a trade on the primary chain follows a CCTP bridge-back (2026-12-24).
 - Cap live HyperCore vault buys at 95% of the deposit limit implied by the leader’s 5% minimum share and recheck the amount before funding (2026-12-21).

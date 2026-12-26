@@ -92,6 +92,10 @@ class IncompatibleDepositAsset(Exception):
         self.accepted_assets = accepted_assets or []
 
 
+#: Share-balance tolerance shared by routing and the exact redemption preflight.
+VAULT_REDEMPTION_SHARE_EPSILON = 0.025
+
+
 def reconcile_vault_redemption_amount(
     planned_amount: Decimal,
     onchain_balance: Decimal,
@@ -328,7 +332,7 @@ class VaultRouting(RoutingModel):
         self,
         reserve_token_address: JSONHexAddress,
         epsilon=Decimal(1e-6),
-        redeem_epsilon=0.025,
+        redeem_epsilon=VAULT_REDEMPTION_SHARE_EPSILON,
         simulate_redemption_with_liquidity: bool = False,
     ):
         super().__init__(

@@ -2750,9 +2750,9 @@ class AlphaModel:
         :param frozen_pairs: Pairs excluded from trading.
         :param individual_rebalance_min_threshold: General per-order USD threshold.
         :param sell_rebalance_min_threshold: Optional sell-specific USD threshold.
-        :return: Whether any otherwise eligible exit was refused by the minimum check.
+        :return: Whether a sized check reduced proposed sell funding.
         """
-        refused_sale = False
+        sale_funding_reduced = False
         for signal in self.iterate_signals():
             position = current_positions.get(signal.pair.internal_id)
             if (
@@ -2777,9 +2777,31 @@ class AlphaModel:
                 if self._is_full_close_target(signal)
                 else -Decimal(signal.position_adjust_quantity)
             )
-            if shares > 0 and self._skip_vault_signal_below_minimum(signal, position_manager, shares, is_buy=False):
-                refused_sale = True
-        return refused_sale
+            if shares <= 0:
+                continue
+            if self._skip_vault_signal_below_minimum(signal, position_manager, shares, is_buy=False):
+                sale_funding_reduced = True
+                continue
+            result = position_manager.pricing_model.check_vault_redemption_amount(self.timestamp, position.pair, shares)
+            if result is None:
+                continue
+            position_manager.record_vault_redemption_check(
+                position, caller="alpha_model_sized_exit", stage=result.stage, result=result,
+            )
+            if not result.can_redeem:
+                redemption_results[signal.pair.internal_id] = result
+                self._mark_signal_cannot_redeem(signal, result, current_value=position.get_value())
+                signal.position_adjust_usd = 0.0
+                signal.position_adjust_quantity = 0.0
+                signal.position_adjust_ignored = True
+                sale_funding_reduced = True
+            elif result.max_redemption is not None and result.max_redemption < float(shares):
+                # The sized ERC-4626 check uses share units. Budget only the
+                # reconciled proceeds even if routing must close the position.
+                signal.position_adjust_usd *= result.max_redemption / float(shares)
+                signal.position_adjust_quantity = -result.max_redemption
+                sale_funding_reduced = True
+        return sale_funding_reduced
 
     def _prepare_hypercore_sell_signals(
         self,
@@ -3364,9 +3386,9 @@ class AlphaModel:
         current_positions, redemption_results, reduction_plans = self._prepare_hypercore_sell_signals(position_manager)
         frozen_pairs = {p.pair for p in position_manager.state.portfolio.frozen_positions.values()}
         self._gate_vault_buys_before_cash_checks(position_manager, frozen_pairs, individual_rebalance_min_threshold)
-        refused_vault_sale = False
+        vault_sale_funding_reduced = False
         if execution_context is None or execution_context.mode.is_live_trading():
-            refused_vault_sale = self._gate_vault_sells_before_cash_checks(
+            vault_sale_funding_reduced = self._gate_vault_sells_before_cash_checks(
                 position_manager,
                 current_positions,
                 redemption_results,
@@ -3469,7 +3491,7 @@ class AlphaModel:
                 for s in self.iterate_signals()
             ), "cap_buys_to_sync_cash supports only unleveraged, non-flipping spot/vault buys"
 
-        if cap_buys_to_sync_cash or refused_vault_sale:
+        if cap_buys_to_sync_cash or vault_sale_funding_reduced:
             # Even in a cycle with only synchronous sells, a refused exit
             # cannot fund a purchase. Reuse the cash reconciliation on the
             # remaining reserve-linear buys instead of resizing per venue.

@@ -7,7 +7,9 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from eth_defi.erc_4626.vault_protocol.morpho.vault_v2 import MorphoV2Vault
 from eth_defi.token import TokenDetails
+from eth_defi.vault.deposit_redeem import VaultFlowUnavailable
 from requests.exceptions import ConnectionError
 
 from tradeexecutor.backtest.backtest_pricing import BacktestPricing
@@ -17,7 +19,7 @@ from tradeexecutor.strategy.alpha_model import AlphaModel, TradingPairSignal
 from tradeexecutor.strategy.execution_context import ExecutionContext, ExecutionMode
 from tradeexecutor.strategy.generic.generic_pricing_model import GenericPricing
 from tradeexecutor.strategy.pandas_trader.position_manager import PositionManager
-from tradeexecutor.strategy.redemption import VaultTradeMinimumReason
+from tradeexecutor.strategy.redemption import RedemptionBlockReason, RedemptionCheckResult, VaultTradeMinimumReason
 from tradeexecutor.testing.unit_test_trader import UnitTestTrader
 from tradeexecutor.testing.vault_protocol_universe import create_vault_protocol_universe
 
@@ -119,6 +121,8 @@ def test_vault_rebalance_floors_use_cash_capped_adjustments(monkeypatch: pytest.
     3. Let the capped top-up through if its deposit minimum is unknown.
     4. Verify historical mode performs no live minimum read.
     5. End at equality and verify each planned amount reaches its own floor.
+    6. Refuse an exact redemption and exclude its sale proceeds.
+    7. Cap buys using the reconciled proceeds of a slightly smaller redemption.
     """
     # 1. Two existing positions and $700 cash. The intended $1,000 top-up
     # depends on a $400 sale. Use local prices and mock the adapter reads
@@ -216,8 +220,85 @@ def test_vault_rebalance_floors_use_cash_capped_adjustments(monkeypatch: pytest.
     # 5. Start a new decision against the same executed portfolio. At equality
     # both the complete exit and the $1,000 top-up can be planned.
     sell_minimum.return_value = Decimal(200)
-    sell, buy = make_alpha().generate_rebalance_trades_and_triggers(manager, execution_context=live)
+    equality_manager = PositionManager(ts, universe, deepcopy(state), historical_prices)
+    sell, buy = make_alpha().generate_rebalance_trades_and_triggers(equality_manager, execution_context=live)
     assert sell.closing
     assert sell.planned_quantity == Decimal(-200)
     assert buy.position_id == buy_position.position_id
     assert buy.get_planned_reserve() == Decimal(1000)
+
+    # 6. A refused exact redemption also removes its proceeds before buy sizing.
+    refused = RedemptionCheckResult(can_redeem=False, reason_code=RedemptionBlockReason.redemption_preflight_refused)
+    exact_check = Mock(return_value=refused)
+    monkeypatch.setattr(historical_prices, "check_vault_redemption_amount", exact_check)
+    manager = PositionManager(ts, universe, deepcopy(state), historical_prices)
+    buy_minimum.return_value = Decimal(0)
+    top_up, = make_alpha().generate_rebalance_trades_and_triggers(manager, execution_context=live)
+    assert top_up.is_buy() and top_up.get_planned_reserve() == Decimal(700)
+    exact_check.assert_called_once_with(ts, sell_pair, Decimal(200))
+
+    # 7. A rounded-down close can only fund buys with its reconciled proceeds.
+    exact_check.return_value = RedemptionCheckResult(max_redemption=197)
+    alpha = make_alpha()
+    alpha.signals[buy_pair.internal_id].position_adjust_usd = 1100.0
+    alpha.signals[buy_pair.internal_id].position_adjust_quantity = 1100.0
+    manager = PositionManager(ts, universe, deepcopy(state), historical_prices)
+    sell, top_up = alpha.generate_rebalance_trades_and_triggers(manager, execution_context=live)
+    assert sell.closing
+    assert alpha.signals[sell_pair.internal_id].position_adjust_usd == pytest.approx(-394)
+    assert float(top_up.get_planned_reserve()) == pytest.approx(1094)
+
+
+def test_advisory_zero_uses_exact_redemption(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let an advisory zero reach the sized preflight and preserve real limits.
+
+    A false refusal pins the holding before execution. Use mocks to control
+    onchain balances and adapter responses without moving any assets.
+
+    1. Check the same zero with Morpho V2, ordinary and queued adapters.
+    2. Simulate an allowed partial amount, a blocked larger amount and an unavailable read.
+    """
+    # 1. Check the same zero with Morpho V2, ordinary and queued adapters.
+    pair = next(create_vault_protocol_universe().iterate_pairs())
+    owner = "0x" + "9" * 40
+    web3 = SimpleNamespace(eth=SimpleNamespace(block_number=123))
+    pricing = VaultPricing(web3, owner_address_resolver=lambda pair: owner)
+    manager = Mock()
+    manager.has_synchronous_redemption.return_value = True
+    manager.can_create_redemption_request.return_value = True
+    morpho = Mock(spec=MorphoV2Vault)
+    morpho.get_deposit_manager.return_value = manager
+    morpho.share_token.fetch_balance_of.return_value = Decimal(20)
+    ordinary = Mock()
+    ordinary.get_deposit_manager.return_value = manager
+    ordinary.vault_contract.functions.maxRedeem.return_value.call.return_value = 0
+    ordinary.share_token.convert_to_decimals.return_value = Decimal(0)
+    monkeypatch.setattr(pricing, "get_vault", lambda pair: ordinary)
+    assert not pricing.check_redemption(None, pair).can_redeem
+    assert pricing.check_vault_redemption_amount(None, pair, Decimal(1)) is None
+    manager.has_synchronous_redemption.return_value = False
+    assert pricing.get_max_redemption(None, pair) is None
+    manager.has_synchronous_redemption.return_value = True
+    monkeypatch.setattr(pricing, "get_vault", lambda pair: morpho)
+    availability = pricing.check_redemption(None, pair)
+    assert availability.can_redeem and availability.max_redemption is None
+
+    # 2. Simulate an allowed partial amount, a blocked larger amount and an unavailable read.
+    manager.create_redemption_request.return_value = SimpleNamespace(requires_settlement=False)
+    assert pricing.check_vault_redemption_amount(None, pair, Decimal("1.25")).can_redeem
+    manager.create_redemption_request.assert_called_once_with(owner=owner, shares=Decimal("1.25"))
+    # Routing clips a small share-balance shortfall before making the request.
+    morpho.share_token.fetch_balance_of.return_value = Decimal("19.75")
+    clipped = pricing.check_vault_redemption_amount(None, pair, Decimal(20))
+    assert clipped.can_redeem and clipped.max_redemption == 19.75
+    manager.create_redemption_request.assert_called_with(owner=owner, shares=Decimal("19.75"))
+    manager.create_redemption_request.return_value.requires_settlement = True
+    staged = pricing.check_vault_redemption_amount(None, pair, Decimal(20))
+    assert not staged.can_redeem and staged.reason_code is RedemptionBlockReason.redemption_requires_settlement
+    manager.create_redemption_request.side_effect = VaultFlowUnavailable("Insufficient route liquidity")
+    blocked = pricing.check_vault_redemption_amount(None, pair, Decimal(20))
+    assert not blocked.can_redeem and blocked.reason_code is RedemptionBlockReason.redemption_preflight_refused
+    manager.create_redemption_request.side_effect = ConnectionError("provider URL with credentials")
+    unknown = pricing.check_vault_redemption_amount(None, pair, Decimal(20))
+    assert not unknown.can_redeem and unknown.reason_code is RedemptionBlockReason.redemption_preflight_unavailable
+    assert "credentials" not in unknown.message

@@ -17,6 +17,7 @@ from tradingstrategy.vault import VaultProtocolRules
 from tradeexecutor.strategy.vault_protocol import atoma, autopool, d2, ipor, morpho
 
 if TYPE_CHECKING:
+    from eth_defi.erc_4626.vault import ERC4626Vault
     from tradeexecutor.state.identifier import TradingPairIdentifier
 
 
@@ -62,6 +63,18 @@ def get_vault_test_trade_time_skip_seconds(pair: TradingPairIdentifier, requeste
         if rules.simulation_max_holding_seconds is not None:
             return min(requested_seconds, rules.simulation_max_holding_seconds)
     return requested_seconds
+
+
+def has_advisory_redemption_max(vault: ERC4626Vault) -> bool:
+    """Expose unadvertised owner maxima to live vault pricing.
+
+    :py:meth:`~tradeexecutor.ethereum.vault.vault_live_pricing.VaultPricing.get_max_redemption`
+    uses this to defer capacity to the exact request preflight.
+
+    :param vault: Resolved ERC-4626 adapter.
+    :return: Whether the owner maximum is advisory for this adapter.
+    """
+    return morpho.has_advisory_redemption_max(vault)
 
 
 def redemption_recovery_fee_limit(chain_id: int, address: str) -> int | None:
