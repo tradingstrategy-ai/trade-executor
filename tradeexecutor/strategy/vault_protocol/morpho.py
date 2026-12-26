@@ -57,8 +57,13 @@ https://github.com/morpho-org/morpho-blue/blob/main/src/Morpho.sol.
 This is execution authorisation for these reviewed identities only. It does
 not establish permissionless access, change strategy universe construction,
 queue historical backtest redemptions or support the distinct VaultMorpho
-protocol. Unreviewed vaults retain their existing behaviour.
+protocol. The separate advisory-max capability below applies to all Morpho V2
+vaults, including vaults without reviewed recovery permissions.
 """
+
+from eth_defi.erc_4626.vault import ERC4626Vault
+from eth_defi.erc_4626.vault_protocol.morpho.vault_v2 import MorphoV2Vault
+
 
 #: Maximum permitted configured recovery penalty in basis points (1 bp = 0.01%).
 #: Keep names beside identities so a maintainer can locate the case study above.
@@ -66,3 +71,12 @@ REDEMPTION_RECOVERY_MAX_FEE_BPS: dict[tuple[int, str], int] = {
     (1, "0x36cfe1568461e499391ef0a555300f1ae2da2439"): 1,  # Api3 dCOMP USDC.
     (1, "0xc92a37fd0250f4eecf092960a2f70a1334217528"): 1,  # Purinta USDC.
 }
+
+
+def has_advisory_redemption_max(vault: ERC4626Vault) -> bool:
+    """Identify adapters whose owner-specific maximum does not measure capacity.
+
+    Live vault pricing defers decisions for these adapters to the exact
+    redemption request preflight. Morpho V1 supplies a meaningful maximum.
+    """
+    return isinstance(vault, MorphoV2Vault)
