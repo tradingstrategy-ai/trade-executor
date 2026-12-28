@@ -1,5 +1,6 @@
 """Real-time TVL fetching on Base."""
 
+import datetime
 import os
 
 import pandas as pd
@@ -17,6 +18,11 @@ from tradeexecutor.strategy.trading_strategy_universe import TradingStrategyUniv
 from tradeexecutor.strategy.universe_model import UniverseOptions
 from tradingstrategy.chain import ChainId
 from tradingstrategy.timebucket import TimeBucket
+
+
+#: Candle history available for constructing the universe. The TVL calls
+#: still read the live chain. See the pinned window in PR #1766.
+CANDLE_DATA_END_AT = datetime.datetime(2026, 12, 1)
 
 
 pytestmark = pytest.mark.skipif(not os.environ.get("JSON_RPC_BASE") or not os.environ.get("TRADING_STRATEGY_API_KEY"), reason="Set JSON_RPC_BASE and TRADING_STRATEGY_API_KEY environment variables to run this test")
@@ -47,7 +53,7 @@ def strategy_universe(
         execution_context=unit_test_trading_execution_context,
         time_bucket=TimeBucket.d1,
         pairs=pairs,
-        universe_options=UniverseOptions(history_period=pd.Timedelta("14d")),
+        universe_options=UniverseOptions(history_period=pd.Timedelta("14d"), end_at=CANDLE_DATA_END_AT),
     )
 
     usdc = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"

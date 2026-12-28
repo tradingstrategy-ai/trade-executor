@@ -235,6 +235,15 @@ class GenericPricing(PricingModel):
         route = self.route(pair)
         return route.check_deposit(ts, pair, stage=stage)
 
+    def check_vault_redemption_amount(
+        self,
+        ts: datetime.datetime | None,
+        pair: TradingPairIdentifier,
+        shares: Decimal,
+    ) -> RedemptionCheckResult | None:
+        """Check the sized redemption through the vault's pricing route."""
+        return self.route(pair).check_vault_redemption_amount(ts, pair, shares)
+
     def check_vault_trade_minimum(
         self,
         pair: TradingPairIdentifier,

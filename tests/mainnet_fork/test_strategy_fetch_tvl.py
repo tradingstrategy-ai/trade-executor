@@ -3,6 +3,7 @@
 - Run decide_trades() with some pairs from Ethereum mainnet
 """
 
+import datetime
 import os
 
 import pandas as pd
@@ -21,6 +22,11 @@ from tradingstrategy.timebucket import TimeBucket
 
 
 CI = os.environ.get("CI") == "true"
+
+
+#: Candle history available for constructing the universe. The TVL calls
+#: still read the live chain. See the pinned window in PR #1766.
+CANDLE_DATA_END_AT = datetime.datetime(2026, 12, 1)
 
 
 pytestmark = pytest.mark.skipif(not os.environ.get("JSON_RPC_ETHEREUM") or not os.environ.get("TRADING_STRATEGY_API_KEY"), reason="Set JSON_RPC_ETHEREUM and TRADING_STRATEGY_API_KEY environment variables to run this test")
@@ -53,7 +59,7 @@ def strategy_universe(
         execution_context=unit_test_trading_execution_context,
         time_bucket=TimeBucket.d1,
         pairs=pairs,
-        universe_options=UniverseOptions(history_period=pd.Timedelta("14d")),
+        universe_options=UniverseOptions(history_period=pd.Timedelta("14d"), end_at=CANDLE_DATA_END_AT),
     )
 
     usdc = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
@@ -76,7 +82,7 @@ def strategy_universe_broken(
         execution_context=unit_test_trading_execution_context,
         time_bucket=TimeBucket.d1,
         pairs=pairs,
-        universe_options=UniverseOptions(history_period=pd.Timedelta("14d")),
+        universe_options=UniverseOptions(history_period=pd.Timedelta("14d"), end_at=CANDLE_DATA_END_AT),
     )
 
     weth = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"

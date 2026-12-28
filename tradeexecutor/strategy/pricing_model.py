@@ -342,6 +342,19 @@ class PricingModel(abc.ABC):
         """
         return self.check_redemption(ts, pair).can_redeem
 
+    def check_vault_redemption_amount(
+        self,
+        ts: datetime.datetime | None,
+        pair: TradingPairIdentifier,
+        shares: Decimal,
+    ) -> RedemptionCheckResult | None:
+        """Check exact share proceeds before a live vault sale can fund buys.
+
+        The base model has no extra check. Routes with an unadvertised maximum
+        can ask their adapter whether this many shares can redeem synchronously.
+        """
+        return None
+
     def check_vault_trade_minimum(
         self,
         pair: TradingPairIdentifier,

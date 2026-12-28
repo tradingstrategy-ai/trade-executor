@@ -15,9 +15,12 @@ from web3 import Web3
 from web3.exceptions import Web3Exception
 
 from tradeexecutor.ethereum.lagoon.custody import LagoonGuardContext, UnresolvedLagoonCustody
-from tradeexecutor.ethereum.vault.vault_routing import get_vault_for_pair
+from tradeexecutor.ethereum.vault.vault_routing import (
+    VAULT_REDEMPTION_SHARE_EPSILON, get_vault_for_pair, reconcile_vault_redemption_amount,
+)
 from tradeexecutor.state.identifier import TradingPairIdentifier
 from tradeexecutor.state.types import USDollarAmount
+from tradeexecutor.strategy.vault_protocol import has_advisory_redemption_max
 from tradeexecutor.strategy.vault_closure import (
     ADAPTER_PREFLIGHT_SOURCE,
     DepositAdmissionChecks,
@@ -253,10 +256,61 @@ class VaultPricing(PricingModel):
             # requested for redemption.
             return None
 
+        if has_advisory_redemption_max(vault):
+            return None
+
         web3 = self.get_web3_for_pair(pair)
         block_number = web3.eth.block_number
         raw_amount = vault.vault_contract.functions.maxRedeem(owner).call(block_identifier=block_number)
         return vault.share_token.convert_to_decimals(raw_amount)
+
+    def check_vault_redemption_amount(
+        self,
+        ts: datetime.datetime | None,
+        pair: TradingPairIdentifier,
+        shares: Decimal,
+    ) -> RedemptionCheckResult | None:
+        """Ask the adapter for an exact immediate exit when capacity is unpublished.
+
+        The alpha model calls this before including sale proceeds in its buy
+        budget. Routing still builds and checks any final request independently.
+        """
+        vault = self.get_vault(pair)
+        if not has_advisory_redemption_max(vault):
+            return None
+        owner = self.get_owner_address(pair)
+        result = RedemptionCheckResult(
+            timestamp=ts, stage=RedemptionCheckStage.sell_rebalance,
+            pair_ticker=pair.get_ticker(), vault_address=pair.pool_address, safe_address=owner,
+        )
+        if owner is None:
+            return replace(
+                result, can_redeem=False, reason_code=RedemptionBlockReason.safe_address_unavailable,
+                message="Cannot resolve share owner for the exact redemption preflight",
+            )
+
+        try:
+            balance = vault.share_token.fetch_balance_of(owner)
+            checked_shares = reconcile_vault_redemption_amount(shares, balance, epsilon=VAULT_REDEMPTION_SHARE_EPSILON)
+            request = vault.get_deposit_manager().create_redemption_request(owner=owner, shares=checked_shares)
+        except (VaultFlowUnavailable, AssertionError) as error:
+            return replace(
+                result, can_redeem=False, reason_code=RedemptionBlockReason.redemption_preflight_refused,
+                message=str(error),
+            )
+        except (Web3Exception, RequestException, OSError, ValueError) as error:
+            return replace(
+                result, can_redeem=False, reason_code=RedemptionBlockReason.redemption_preflight_unavailable,
+                message=f"Exact redemption preflight unavailable ({type(error).__name__})",
+            )
+        if request.requires_settlement:
+            return replace(
+                result, can_redeem=False, reason_code=RedemptionBlockReason.redemption_requires_settlement,
+                message="Immediate proceeds unavailable. This request requires staged recovery.",
+            )
+        if checked_shares < shares:
+            return replace(result, max_redemption=float(checked_shares))
+        return result
 
     def _check_redemption_request_availability(
         self,

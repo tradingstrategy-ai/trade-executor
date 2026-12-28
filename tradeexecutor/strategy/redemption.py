@@ -36,6 +36,9 @@ class RedemptionBlockReason(enum.Enum):
     user_equity_fetch_failed = "user_equity_fetch_failed"
     user_lockup_not_expired = "user_lockup_not_expired"
     vault_max_withdrawable_zero = "vault_max_withdrawable_zero"
+    redemption_preflight_refused = "redemption_preflight_refused"
+    redemption_preflight_unavailable = "redemption_preflight_unavailable"
+    redemption_requires_settlement = "redemption_requires_settlement"
     #: Redemptions are shut because the vault's periodic redemption window is closed
     #: (distinct from a zero withdrawable cap), e.g. a backtest window override or an
     #: epoch-gated vault between windows.
@@ -199,8 +202,9 @@ class RedemptionCheckResult:
     user_lockup_expires_at: datetime.datetime | None = None
     #: Raw vault-side max withdrawable amount used in the decision.
     max_withdrawable: USDollarAmount | None = None
-    #: Final max redeemable amount exposed to callers.
-    max_redemption: USDollarAmount | None = None
+    #: Final redeemable amount in the route's units. ERC-4626 reports shares and
+    #: HyperCore reports USD.
+    max_redemption: float | None = None
     #: Compact raw API payloads used for the decision.
     raw_api_data: RedemptionApiSnapshot | None = None
     #: Pair and position metadata used for the decision.

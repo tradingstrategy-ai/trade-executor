@@ -44,6 +44,7 @@ def test_yield_vault_admission_keeps_releases_available() -> None:
     pricing.assessment = assessment
     adjust = Mock(return_value=['trade intent'])
     manager = YieldManager(SimpleNamespace(pricing_model=pricing, adjust_position=adjust,
+        uses_live_deposit_admission=lambda pair: False,
         state=SimpleNamespace(portfolio=SimpleNamespace(get_frozen_position=lambda p: None))),
         YieldRuleset(position_allocation=.95, buffer_pct=.01, cash_change_tolerance_usd=5,
             weights=[rule]))

@@ -420,7 +420,7 @@ def test_unreadable_guard_refuses_without_claiming_a_mismatch(caplog: pytest.Log
     """
     # 1. Return an open venue and an unreadable guard.
     pair = _vault_pair(1, PPLUS)
-    pricing = _AdmissionPricing(admission={1: DepositAdmission(venue=_preflight(), guard=_guard(GuardAdmissionOutcome.unknown, reason="Guard read failed: timeout"))})
+    pricing = _AdmissionPricing(admission={1: DepositAdmission(venue=_preflight(), guard=_guard(GuardAdmissionOutcome.unknown, reason="Guard read failed: SYNTHETIC_RPC_SECRET"))})
     recorder = MagicMock()
     with caplog.at_level(logging.WARNING):
         result = _manager(pricing, recorder=recorder).check_vault_deposit(pair)
@@ -428,6 +428,9 @@ def test_unreadable_guard_refuses_without_claiming_a_mismatch(caplog: pytest.Log
     # 2. Refuse as unknown and record the unverifiable guard.
     assert (result.can_deposit, result.reason_code) == (False, DepositBlockReason.unknown)
     assert "Cannot verify guard permission" in caplog.text
+    assert "SYNTHETIC_RPC_SECRET" not in result.to_json()
+    assert "SYNTHETIC_RPC_SECRET" not in caplog.text
+    assert "SYNTHETIC_RPC_SECRET" not in repr(recorder.record.call_args)
     assert [call.args[1] for call in recorder.record.call_args_list] == ["vault_guard_unknown"]
 
 
