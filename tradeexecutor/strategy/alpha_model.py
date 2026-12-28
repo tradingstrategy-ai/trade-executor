@@ -3395,15 +3395,16 @@ class AlphaModel:
             len(self.signals),
         )
 
-        current_positions, redemption_results, reduction_plans = self._prepare_hypercore_sell_signals(position_manager)
-        frozen_pairs = {p.pair for p in position_manager.state.portfolio.frozen_positions.values()}
         if execution_context is None or execution_context.mode.is_live_trading():
             for signal in self.iterate_signals():
                 if signal.pair.is_vault() and signal.position_adjust_usd > 0 and self._is_full_close_target(signal):
-                    # Tiny positive adjustments must not emit a full exit or consume buy funding.
-                    signal.position_adjust_usd = 0.0
-                    signal.position_adjust_quantity = 0.0
-                    signal.position_adjust_ignored = True
+                    # The target weight defines the executable intent. Send
+                    # the full exit through sizing, cash and gas checks.
+                    position = self._get_current_position_for_signal(position_manager, signal)
+                    signal.position_adjust_usd = -float(position.get_value()) if position else 0.0
+                    signal.position_adjust_quantity = -float(position.get_available_trading_quantity()) if position else 0.0
+        current_positions, redemption_results, reduction_plans = self._prepare_hypercore_sell_signals(position_manager)
+        frozen_pairs = {p.pair for p in position_manager.state.portfolio.frozen_positions.values()}
         self._gate_vault_buys_before_cash_checks(position_manager, frozen_pairs, individual_rebalance_min_threshold)
         vault_sale_funding_reduced = False
         if execution_context is None or execution_context.mode.is_live_trading():

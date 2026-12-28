@@ -259,13 +259,16 @@ def test_vault_rebalance_floors_use_cash_capped_adjustments(monkeypatch: pytest.
     assert alpha.signals[sell_pair.internal_id].position_adjust_usd == pytest.approx(-394)
     assert float(top_up.get_planned_reserve()) == pytest.approx(1094)
 
-    # 8. A positive adjustment with a tiny target must not fall through to a close.
+    # 8. A positive adjustment with a close target still checks the full exit.
+    exact_check.reset_mock()
+    exact_check.return_value = refused
     alpha = make_alpha()
     alpha.signals[sell_pair.internal_id].position_adjust_usd = 100.0
     alpha.signals[sell_pair.internal_id].position_adjust_quantity = 50.0
     manager = PositionManager(ts, universe, deepcopy(state), historical_prices)
     trades = alpha.generate_rebalance_trades_and_triggers(manager, execution_context=live)
     assert all(t.pair != sell_pair for t in trades)
+    exact_check.assert_called_once_with(ts, sell_pair, Decimal(200))
 
 
 def test_advisory_zero_uses_exact_redemption(monkeypatch: pytest.MonkeyPatch) -> None:
