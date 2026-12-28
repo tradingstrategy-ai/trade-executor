@@ -2,6 +2,7 @@
 
 import datetime
 from copy import deepcopy
+from dataclasses import replace
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -122,7 +123,8 @@ def test_vault_rebalance_floors_use_cash_capped_adjustments(monkeypatch: pytest.
     4. Verify historical mode performs no live minimum read.
     5. End at equality and verify each planned amount reaches its own floor.
     6. Refuse an exact redemption and exclude its sale proceeds.
-    7. Cap buys using the reconciled proceeds of a slightly smaller redemption.
+    7. Cap buys and emitted sale proceeds after custody reconciliation.
+    8. Keep a positive live vault adjustment from bypassing the sell gate.
     """
     # 1. Two existing positions and $700 cash. The intended $1,000 top-up
     # depends on a $400 sale. Use local prices and mock the adapter reads
@@ -237,16 +239,33 @@ def test_vault_rebalance_floors_use_cash_capped_adjustments(monkeypatch: pytest.
     assert top_up.is_buy() and top_up.get_planned_reserve() == Decimal(700)
     exact_check.assert_called_once_with(ts, sell_pair, Decimal(200))
 
-    # 7. A rounded-down close can only fund buys with its reconciled proceeds.
+    # 7. An executable floor can still leave the sized preflight to clip shares.
+    sell_minimum.return_value = Decimal(197)
+    original_sell_quote = historical_prices.get_sell_price
+
+    def aligned_sell_quote(ts, pair, quantity):
+        quote = original_sell_quote(ts, pair, quantity)
+        return replace(quote, price=2.0, mid_price=2.0) if pair == sell_pair else quote
+
+    monkeypatch.setattr(historical_prices, "get_sell_price", aligned_sell_quote)
     exact_check.return_value = RedemptionCheckResult(max_redemption=197)
     alpha = make_alpha()
     alpha.signals[buy_pair.internal_id].position_adjust_usd = 1100.0
     alpha.signals[buy_pair.internal_id].position_adjust_quantity = 1100.0
     manager = PositionManager(ts, universe, deepcopy(state), historical_prices)
     sell, top_up = alpha.generate_rebalance_trades_and_triggers(manager, execution_context=live)
-    assert sell.closing
+    assert sell.closing and sell.planned_quantity == Decimal(-200)
+    assert sell.planned_reserve == Decimal(394)
     assert alpha.signals[sell_pair.internal_id].position_adjust_usd == pytest.approx(-394)
     assert float(top_up.get_planned_reserve()) == pytest.approx(1094)
+
+    # 8. A positive adjustment with a tiny target must not fall through to a close.
+    alpha = make_alpha()
+    alpha.signals[sell_pair.internal_id].position_adjust_usd = 100.0
+    alpha.signals[sell_pair.internal_id].position_adjust_quantity = 50.0
+    manager = PositionManager(ts, universe, deepcopy(state), historical_prices)
+    trades = alpha.generate_rebalance_trades_and_triggers(manager, execution_context=live)
+    assert all(t.pair != sell_pair for t in trades)
 
 
 def test_advisory_zero_uses_exact_redemption(monkeypatch: pytest.MonkeyPatch) -> None:

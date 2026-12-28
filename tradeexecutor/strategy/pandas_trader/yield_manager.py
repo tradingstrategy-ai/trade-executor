@@ -24,6 +24,7 @@ from tradeexecutor.state.types import USDollarAmount, Percent
 from tradeexecutor.strategy.execution_context import ExecutionMode
 from tradeexecutor.strategy.pandas_trader.position_manager import PositionManager
 from tradeexecutor.strategy.tvl_size_risk import BaseTVLSizeRiskModel
+from tradeexecutor.strategy.redemption import DepositCheckStage
 from tradeexecutor.strategy.vault_closure import can_interact_with_vault
 from eth_defi.compat import native_datetime_utc_now
 
@@ -411,6 +412,16 @@ class YieldManager:
                         ):
                             logger.info("Skipping yield deposit into unavailable venue %s", pair)
                             continue
+                        if dollar_delta > 0 and self.position_manager.uses_live_deposit_admission(pair):
+                            # Yield trades are planned after AlphaModel's sized gate.
+                            check = self.position_manager.check_vault_deposit(
+                                pair, amount=Decimal(dollar_delta), stage=DepositCheckStage.buy_rebalance,
+                            )
+                            if not check.can_deposit or (
+                                check.requires_deposit_limit and (check.max_deposit is None or dollar_delta > check.max_deposit)
+                            ):
+                                logger.info("Skipping yield deposit that exceeds current admission for %s", pair)
+                                continue
                         trades += self.position_manager.adjust_position(
                             pair=pair,
                             dollar_delta=dollar_delta,

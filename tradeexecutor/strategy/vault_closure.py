@@ -759,7 +759,9 @@ def deposit_check_from_guard_admission(
         result.can_deposit = False
         result.reason_code = DepositBlockReason.unknown
         result.evidence_status = VaultClosureOutcome.unknown
-        result.message = f"Guard {guard.guard_address} verdict unknown: {guard.reason}"
+        # Unknown verdicts can carry provider exception text with credentials.
+        result.evidence_reason = None
+        result.message = f"Guard {guard.guard_address} verdict could not be verified"
     elif guard.scope is GuardEvidenceScope.partial:
         result.evidence_status = VaultClosureOutcome.unknown
         result.message = f"Guard {guard.guard_address} accepts the approval; the deposit request was not built"

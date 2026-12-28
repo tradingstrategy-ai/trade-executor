@@ -2796,6 +2796,7 @@ class AlphaModel:
                 signal.position_adjust_ignored = True
                 sale_funding_reduced = True
             elif result.max_redemption is not None and result.max_redemption < float(shares):
+                signal.other_data["reconciled_redemption_shares"] = str(result.max_redemption)
                 # The sized ERC-4626 check uses share units. Budget only the
                 # reconciled proceeds even if routing must close the position.
                 signal.position_adjust_usd *= result.max_redemption / float(shares)
@@ -2980,6 +2981,17 @@ class AlphaModel:
                         TradeType.rebalance,
                         notes=f"Closing position, because the signal weight is below close position weight threshold: {signal}"
                     )
+                    if (
+                        position_rebalance_trades
+                        and "reconciled_redemption_shares" in signal.other_data
+                    ):
+                        close_trade, = position_rebalance_trades
+                        planned_shares = abs(close_trade.planned_quantity)
+                        redeemable_shares = Decimal(signal.other_data["reconciled_redemption_shares"])
+                        if 0 < redeemable_shares < planned_shares:
+                            # Keep the ledger close quantity for reconciliation.
+                            # Cash and bridge planners use the reduced reserve.
+                            close_trade.planned_reserve *= redeemable_shares / planned_shares
                     signal.position_id = current_position.position_id
                     signal.flags.add(TradingPairSignalFlags.closed)
                     signal.flags.add(TradingPairSignalFlags.close_position_weight_limit)
@@ -3385,6 +3397,13 @@ class AlphaModel:
 
         current_positions, redemption_results, reduction_plans = self._prepare_hypercore_sell_signals(position_manager)
         frozen_pairs = {p.pair for p in position_manager.state.portfolio.frozen_positions.values()}
+        if execution_context is None or execution_context.mode.is_live_trading():
+            for signal in self.iterate_signals():
+                if signal.pair.is_vault() and signal.position_adjust_usd > 0 and self._is_full_close_target(signal):
+                    # Tiny positive adjustments must not emit a full exit or consume buy funding.
+                    signal.position_adjust_usd = 0.0
+                    signal.position_adjust_quantity = 0.0
+                    signal.position_adjust_ignored = True
         self._gate_vault_buys_before_cash_checks(position_manager, frozen_pairs, individual_rebalance_min_threshold)
         vault_sale_funding_reduced = False
         if execution_context is None or execution_context.mode.is_live_trading():

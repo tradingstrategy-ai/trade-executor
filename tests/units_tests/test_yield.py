@@ -1,6 +1,7 @@
 """Test yield manager calculations."""
 import datetime
 import random
+from dataclasses import replace
 from decimal import Decimal
 
 import numpy as np
@@ -8,6 +9,7 @@ import pytest
 
 from tradeexecutor.state.portfolio import Portfolio
 from tradeexecutor.strategy.execution_context import ExecutionMode
+from tradeexecutor.strategy.redemption import DepositCheckResult
 from tradingstrategy.alternative_data.vault import load_multiple_vaults
 from tradingstrategy.candle import GroupedCandleUniverse
 from tradingstrategy.chain import ChainId
@@ -467,3 +469,44 @@ def test_yield_safe_sweeps_reserve_withholding_pending_redemptions(
     assert all(t.is_buy() for t in result.trades)
     swept = sum(float(t.planned_reserve) for t in result.trades)
     assert swept == pytest.approx(result.available_for_yield, rel=0.01)
+
+
+def test_yield_sweep_checks_the_sized_live_deposit(
+    synthetic_universe: TradingStrategyUniverse,
+    state: State,
+    pricing_model: BacktestPricing,
+    routing_model: BacktestRoutingModel,
+    rules: YieldRuleset,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A permitted entry probe cannot approve a larger sweep.
+
+    1. Give the yield manager one EVM venue which passes the strategy probe.
+    2. Refuse the sized sweep and check that reserve cash stays available.
+    """
+    # 1. Give the yield manager one EVM venue which passes the strategy probe.
+    timestamp = datetime.datetime(2021, 6, 1)
+    manager = PositionManager(
+        timestamp, synthetic_universe, state, pricing_model,
+        routing_model=routing_model, live_deposit_admission=True,
+    )
+    venue = replace(rules.weights[0], max_concentration=1.0)
+    rules = replace(rules, weights=[venue], entry_eligibility=lambda pair: True)
+    calls = []
+
+    def refuse_deposit(pair, *, amount, stage):
+        calls.append((pair, amount))
+        return DepositCheckResult(can_deposit=False)
+
+    monkeypatch.setattr(manager, "check_vault_deposit", refuse_deposit)
+    input = YieldDecisionInput(
+        execution_mode=ExecutionMode.real_trading, cycle=1, timestamp=timestamp,
+        total_equity=state.portfolio.get_total_equity(), directional_trades=[], pending_redemptions=0.0,
+    )
+
+    # 2. Refuse the sized sweep and check that reserve cash stays available.
+    result = YieldManager(manager, rules).calculate_yield_management_safe(input)
+    assert result.trades == []
+    assert len(calls) == 1
+    assert calls[0][0] == venue.pair
+    assert calls[0][1] == pytest.approx(Decimal("9500"))
