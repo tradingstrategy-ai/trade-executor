@@ -126,6 +126,9 @@ and [integration workflow](../../deps/web3-ethereum-defi/.claude/docs/vault-inte
    pool purchase. Pool buy amounts include the idle contribution; deposit only
    the shortfall, and do not sign zero-value transactions for idle-only buys.
    Round the total budget to USDC units before splitting the funding sources.
+   A mint Lighter refuses leaves its USDC there: the trade is repaired without a
+   reserve credit and the idle balance is refreshed. See
+   [refused mints](../../docs/lagoon-lighter-deployment.md#pool-purchase-tolerance-and-refused-mints).
    Pending pool operations defer decisions, NAV publication and statistics while
    the daemon continues running its settlement sweep. A queued investor exit
    with insufficient hub cash must defer settlement without blocking the trades

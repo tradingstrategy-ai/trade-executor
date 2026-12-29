@@ -12,7 +12,7 @@ from tradeexecutor.ethereum.lighter.lighter_pool_valuation import LighterPoolPri
 from tradeexecutor.exchange_account.lighter import LIGHTER_PROTOCOL
 from tradeexecutor.state.lighter import LighterIdleCollateral
 from tradeexecutor.state.state import State
-from tradeexecutor.state.trade import TradeStatus
+from tradeexecutor.state.trade import TradeExecution, TradeStatus
 
 
 def collateral_snapshot(account: dict) -> tuple:
@@ -31,6 +31,7 @@ def refresh_lighter_idle_collateral(
     session: LighterSession,
     account_index: int,
     safe_address: str,
+    resolving: TradeExecution | None = None,
 ) -> None:
     """Observe cash and held shares together before publishing portfolio NAV.
 
@@ -38,6 +39,11 @@ def refresh_lighter_idle_collateral(
     The API cannot provide an Ethereum-block-pinned snapshot. Read the account
     again after valuation and refuse a changing snapshot instead of mixing two
     sequencer states. No private API credentials are used.
+
+    :param resolving:
+        Unfinished trade the caller is about to repair. It does not block the
+        observation, and the caller must keep the observation invalid until
+        the repair is done.
     """
     now = native_datetime_utc_now()
     observation = LighterIdleCollateral(1, safe_address, account_index, Decimal(0), now, valid=False)
@@ -65,7 +71,7 @@ def refresh_lighter_idle_collateral(
     ):
         raise VaultRequestInvariantViolation("Dedicated Lighter pool collateral cannot share exchange-account valuation")
     for position in positions:
-        if any(t.get_status() not in {TradeStatus.success, TradeStatus.repaired, TradeStatus.planned, TradeStatus.expired} for t in position.trades.values()):
+        if any(t is not resolving and t.get_status() not in {TradeStatus.success, TradeStatus.repaired, TradeStatus.planned, TradeStatus.expired} for t in position.trades.values()):
             raise VaultRequestInvariantViolation("Reconcile pending Lighter pool operations before posting NAV")
     holdings = {int(row["public_pool_index"]): int(row["shares_amount"]) for row in account["shares"] if row["shares_amount"]}
     recorded = {p.pair.get_lighter_pool_index(): int(p.get_quantity()) for p in positions if p.get_quantity()}

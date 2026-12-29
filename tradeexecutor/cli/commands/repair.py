@@ -21,6 +21,7 @@ from ...ethereum.vault.hypercore_withdrawal_recovery import clear_rejected_first
 from ...ethereum.velvet.execution import VelvetExecution
 from ...ethereum.velvet.vault import VelvetVaultSyncModel
 from ...ethereum.velvet.velvet_enso_routing import VelvetEnsoRouting
+from ...ethereum.lighter.lighter_pool_routing import recover_refused_lighter_pool_mints
 from ...ethereum.lighter.transfer_verification import reconcile_verified_lighter_transfers, recover_unmined_lighter_deposits
 from ...exchange_account.lighter_operator import load_lighter_signers
 from ...state.repair import repair_trades, repair_tx_not_generated, repair_zero_quantity
@@ -85,6 +86,9 @@ def repair(
 
     - If a transaction has been broadcast and can now be confirmed,
       confirm this trade
+
+    - If Lighter refused a pool purchase after its USDC was deposited, check
+      the Lighter account, undo the purchase and keep the USDC as idle collateral
 
     - For an unfinished broadcast trade without a HyperCore capital-at-risk
       marker, inspect its recorded transactions before attempting rebroadcast
@@ -183,6 +187,14 @@ def repair(
             interactive=not auto_approve,
             save=lambda: store.sync(state),
         )
+        recovered_mints = recover_refused_lighter_pool_mints(
+            state,
+            sync_model.lighter_pool_account,
+            interactive=not auto_approve,
+            save=lambda: store.sync(state),
+        )
+        if recovered_mints:
+            logger.info("Repaired refused Lighter pool buy(s) %s", [trade.trade_id for trade in recovered_mints])
 
     reconciled_transfers = reconcile_verified_lighter_transfers(
         state,

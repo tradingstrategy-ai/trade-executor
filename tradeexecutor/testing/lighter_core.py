@@ -573,7 +573,8 @@ class FakeLighterCore:
             shares = int(payload["ShareAmount"])
             cost = shares * pool.get_share_value()
             if cost > account.get_equity().available_balance:
-                return {"code": 21700, "message": "insufficient collateral"}
+                # Observed on mainnet on 2026-12-29.
+                return {"code": 21301, "message": "not enough collateral"}
             account.collateral -= cost
             pool.equity += cost
             pool.total_shares += shares
