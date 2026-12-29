@@ -262,6 +262,48 @@ For example, a 5 USDC buy with the 1 USDC activation balance needs 4 USDC from
 the Safe. A sell withdraws all collateral, separating returned idle cash from
 the pool's realised profit.
 
+### Pool purchase tolerance and refused mints
+
+A mint signs a number of shares, not a USDC amount. If the pool's share value
+rises before Lighter executes the mint, the same shares cost more than was
+budgeted. The executor therefore sizes the mint with 0.5% less than the budget,
+`DEFAULT_LIGHTER_POOL_DEPOSIT_TOLERANCE` in `lighter_pool_routing.py`. What the
+mint does not spend stays on Lighter as idle collateral and helps fund a later buy.
+
+A buy the pool cannot take, because it is closed, too full or its shares cost
+more than the budget, expires before any money moves. If Lighter refuses the
+mint for lack of collateral, or the pool fills up after the deposit, the
+executor checks that the account's shares and collateral are unchanged, marks
+the trade repaired, keeps its USDC as idle collateral and continues with the
+batch. Any other rejection, or an account that does not match, still halts.
+
+`repair` and `correct-accounts` resolve a refused mint saved by an older
+release in the same way. Neither needs the Lighter API key. `correct-accounts`
+then stops if other trades are still planned or pending, so run `repair` first.
+
+Each purchase saves its figures in `trade.other_data["lighter_pool"]` and logs them:
+
+| Record | Read it for |
+|---|---|
+| `mint_sizing` | The budget, the reduced budget, the signed shares, the share value used for sizing and the highest share value the account could afford |
+| `mint_result` | `share_value_drift`, how far the paid share value was above the one used for sizing, and the unspent budget |
+| `mint_rejection` | Lighter's code and message, or the reason the mint was not made, and the USDC the mint needed at the share value read afterwards |
+
+To judge the tolerance, compare `share_value_drift` with it over several
+purchases. List the records of a running executor with:
+
+```shell
+curl -sS --compressed http://127.0.0.1:<port>/state | jq -c '
+  [.portfolio.open_positions[], .portfolio.frozen_positions[], .portfolio.closed_positions[]] | .[] | .trades[]
+  | select(.other_data.lighter_pool.mint_sizing or .other_data.lighter_pool.mint_rejection)
+  | {trade_id, pool: .pair.base.token_symbol,
+     sizing: .other_data.lighter_pool.mint_sizing,
+     result: .other_data.lighter_pool.mint_result,
+     rejection: .other_data.lighter_pool.mint_rejection}'
+```
+
+### Pool valuation and account checks
+
 Pool positions are valued at quantity × USDC per raw share from current pool
 state, net of the operator's estimated fee on positive profit; during a
 pending exit the burned shares are valued at the collateral they released.

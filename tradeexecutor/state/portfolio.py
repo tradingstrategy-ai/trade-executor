@@ -693,7 +693,12 @@ class Portfolio:
                     # when we execute the trade
                     position = None
 
-        portfolio_value = self.calculate_total_equity()
+        if trade_type == TradeType.repair and self.has_incomplete_lighter_valuation():
+            # An unresolved Lighter pool trade must not block the counter-trade
+            # that repairs it or another trade. The value is informational.
+            portfolio_value = None
+        else:
+            portfolio_value = self.calculate_total_equity()
 
         if flags:
             if TradeFlag.ignore_open in flags:

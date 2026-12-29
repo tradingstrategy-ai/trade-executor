@@ -27,14 +27,19 @@ that times out both leave a pending trade that the shared settlement sweep
 resumes, see
 :py:func:`tradeexecutor.ethereum.vault.settlement_retry.check_and_resolve_vault_settlements`.
 A crash before that checkpoint leaves a ``started`` trade with nothing moved,
-which ``repair`` handles like any other unbroadcast trade. Rejections,
-identity mismatches, ambiguous withdrawal history and a second trade while
-one is unresolved raise
+which ``repair`` handles like any other unbroadcast trade. Rejected burns and
+withdrawals, identity mismatches, ambiguous withdrawal history and a second
+trade while one is unresolved raise
 :py:class:`~eth_defi.vault.deposit_redeem.VaultRequestInvariantViolation`,
 which the sweep propagates instead of retrying.
 
+A mint that Lighter refuses for lack of collateral, or that can no longer be
+made once the deposit is credited, does not halt. After a check of the
+account, :py:func:`resolve_refused_lighter_pool_mint` marks the trade repaired
+and its USDC stays on Lighter as idle collateral for a later buy.
+
 The Safe-owned Lighter master account is dedicated to this executor: one
-writer per account and API key. A buy spends its total investment budget,
+writer per account and API key. A buy's budget is its total investment,
 using accounted idle collateral before depositing the shortfall from the Safe;
 a sell withdraws all available collateral, separating idle cash from pool PnL. See
 ``docs/plans/arbitrum-multi-vault-live-plan.md`` and
@@ -50,6 +55,7 @@ from dataclasses import dataclass
 from decimal import ROUND_DOWN, Decimal
 from typing import Callable
 
+import requests
 from eth_defi.abi import get_deployed_contract
 from eth_defi.compat import native_datetime_utc_now
 from eth_defi.lighter.api import LIGHTER_COLLATERAL_TOLERANCE
@@ -58,10 +64,11 @@ from eth_defi.lighter.execution import (
     LighterOperation,
     LighterOperationStage,
     LighterPoolExecutor,
+    LighterPoolState,
     fetch_execution_account,
     fetch_pool_state,
     fetch_withdrawals,
-    prepare_pool_deposit,
+    prepare_pool_amount,
     prepare_pool_redemption,
     prepare_secure_withdrawal,
     wait_for_claimable_withdrawal,
@@ -82,7 +89,7 @@ from tradeexecutor.ethereum.lighter.lighter_pool import (
     create_lighter_pool_session,
     create_lighter_pool_signer,
 )
-from tradeexecutor.ethereum.lighter.lighter_pool_valuation import check_lighter_pool_deposit
+from tradeexecutor.ethereum.lighter.lighter_pool_valuation import check_lighter_pool_deposit, get_lighter_pool_mint_capacity
 from tradeexecutor.ethereum.lighter.idle_collateral import refresh_lighter_idle_collateral
 from tradeexecutor.ethereum.lighter.lighter_routing import (
     DEFAULT_LIGHTER_DEPOSIT_TIMEOUT_SECONDS,
@@ -95,6 +102,8 @@ from tradeexecutor.ethereum.lighter.lighter_routing import (
 from tradeexecutor.ethereum.tx import TransactionBuilder
 from tradeexecutor.exchange_account.lighter_operator import LighterOperatorRecord
 from tradeexecutor.state.blockhain_transaction import BlockchainTransaction
+from tradeexecutor.state.identifier import AssetIdentifier
+from tradeexecutor.state.repair import RepairAborted, repair_rejected_lighter_pool_mint
 from tradeexecutor.state.state import State
 from tradeexecutor.state.trade import TradeExecution, TradeStatus
 from tradeexecutor.strategy.routing import RoutingModel, RoutingState
@@ -120,6 +129,32 @@ DEFAULT_LIGHTER_POOL_POLL_SECONDS = 5.0
 #: execution time of the buy, so a resumed sell needs no Lighter read to wait.
 LIGHTER_POOL_EXIT_LOCKUP = LIGHTER_POOL_LOCKUP + datetime.timedelta(seconds=30)
 
+#: Fraction of a pool purchase budget left unspent when sizing the mint.
+#:
+#: A mint signs a number of shares, not a USDC amount, so a rise in the pool's
+#: share value before the sequencer executes it makes the mint cost more. On
+#: 2026-12-29 trade #119 of the DeFi Ecosystem vault left 0.0035% spare, and
+#: Lighter refused it with "not enough collateral".
+#:
+#: Judge the value from live trades: ``share_value_drift`` in the saved
+#: ``mint_result`` is how far the share value moved between sizing and
+#: execution. See ``docs/lagoon-lighter-deployment.md``.
+DEFAULT_LIGHTER_POOL_DEPOSIT_TOLERANCE = Decimal("0.005")
+
+#: Highest accepted tolerance, to catch a percentage passed as a fraction.
+MAX_LIGHTER_POOL_DEPOSIT_TOLERANCE = Decimal("0.05")
+
+#: Lighter response codes that prove a mint was refused without executing.
+#:
+#: Upstream marks every unsuccessful response as rejected, including an
+#: invalid nonce, so add a code only after it has been observed and understood.
+#: 21301 is "not enough collateral".
+LIGHTER_SKIPPABLE_MINT_REJECTION_CODES = frozenset({21301})
+
+
+class LighterMintNotPossible(Exception):
+    """The pool cannot take a funded purchase; nothing was signed."""
+
 
 class LighterPoolPhase(enum.StrEnum):
     """Last durably established step of a pool trade."""
@@ -132,6 +167,8 @@ class LighterPoolPhase(enum.StrEnum):
     deposit_mined = "deposit_mined"
     #: Buy: Lighter credited the collateral; mint next.
     collateral_credited = "collateral_credited"
+    #: Buy: the mint was refused; the USDC stays on Lighter and the trade is repaired.
+    mint_rejected = "mint_rejected"
     #: Sell: burn next, or reconcile the saved burn.
     burn = "burn"
     #: Sell: shares burned; wait for collateral to become available.
@@ -213,6 +250,9 @@ class LighterPoolRouting(RoutingModel):
         Bound for burned collateral to become available.
     :param poll_interval:
         Lighter polling interval.
+    :param deposit_tolerance:
+        Fraction of each purchase budget left unspent when sizing the mint,
+        see :py:data:`DEFAULT_LIGHTER_POOL_DEPOSIT_TOLERANCE`.
     """
 
     def __init__(
@@ -227,8 +267,11 @@ class LighterPoolRouting(RoutingModel):
         collateral_timeout: float = DEFAULT_LIGHTER_POOL_COLLATERAL_TIMEOUT_SECONDS,
         poll_interval: float = DEFAULT_LIGHTER_POOL_POLL_SECONDS,
         hypersync_api_key: str | None = None,
+        deposit_tolerance: Decimal = DEFAULT_LIGHTER_POOL_DEPOSIT_TOLERANCE,
     ):
         super().__init__({}, reserve_token_address.lower())
+        assert deposit_tolerance.is_finite() and 0 <= deposit_tolerance <= MAX_LIGHTER_POOL_DEPOSIT_TOLERANCE, f"Lighter pool deposit tolerance must be a fraction from 0 to {MAX_LIGHTER_POOL_DEPOSIT_TOLERANCE}, got {deposit_tolerance}"
+        self.deposit_tolerance = deposit_tolerance
         self.key_management = key_management or LighterKeyManagement()
         self.session = session
         self.hypersync_api_key = hypersync_api_key
@@ -252,7 +295,7 @@ class LighterPoolRouting(RoutingModel):
         return "Lighter pool trades share one Safe-owned account and API-key nonce"
 
     def check_trade_before_execution(self, trade: TradeExecution) -> str | None:
-        """Expire a pool buy before cash is reserved if the pool is closed or full.
+        """Expire a pool buy before cash is reserved if the pool cannot take it.
 
         :param trade:
             Planned trade.
@@ -262,8 +305,7 @@ class LighterPoolRouting(RoutingModel):
         if not trade.is_buy():
             return None
         pool = fetch_pool_state(self.get_session(), trade.pair.get_lighter_pool_index())
-        _reason, message = check_lighter_pool_deposit(pool)
-        return message
+        return check_lighter_pool_mint(pool, trade.planned_reserve, trade.reserve_currency, self.deposit_tolerance)
 
     def setup_trades(
         self,
@@ -350,7 +392,7 @@ class LighterPoolRouting(RoutingModel):
         :param tx_builder:
             Ethereum satellite transaction builder.
         :return:
-            ``True`` when every phase completed, ``False`` when a bounded wait timed out.
+            ``True`` when no phase remains, ``False`` when a bounded wait timed out.
         """
         ctx = self.create_context(tx_builder)
         data = trade.other_data.get(LIGHTER_POOL_TRADE_DATA)
@@ -400,10 +442,10 @@ class LighterPoolRouting(RoutingModel):
         finally:
             signer.close()
         self.checkpoint_state()
-        return data["phase"] == LighterPoolPhase.complete
+        return data["phase"] in {LighterPoolPhase.complete, LighterPoolPhase.mint_rejected}
 
     def finalise_trade(self, state: State, trade: TradeExecution) -> None:
-        """Mark a completed pool trade successful, or pending if a wait remains.
+        """Mark a completed pool trade successful, a refused mint repaired, or the trade pending.
 
         :param state:
             Strategy state.
@@ -413,6 +455,13 @@ class LighterPoolRouting(RoutingModel):
         data = get_lighter_pool_trade_data(trade)
         assert data is not None, f"Lighter pool trade #{trade.trade_id} has no lifecycle evidence"
         now = native_datetime_utc_now()
+        if data["phase"] == LighterPoolPhase.mint_rejected:
+            try:
+                resolve_refused_lighter_pool_mint(state, trade, self.get_session(), data["account_index"], data["safe_address"], self.checkpoint_state)
+            except (TimeoutError, requests.RequestException) as error:
+                # Nothing was changed: the shared sweep tries again.
+                logger.warning("Lighter pool trade #%d waits for an account read before its refused mint is repaired: %s", trade.trade_id, type(error).__name__)
+            return
         if data["phase"] != LighterPoolPhase.complete:
             self._mark_pending(state, trade, data)
             logger.info("Lighter pool trade #%d remains pending in phase %s", trade.trade_id, data["phase"])
@@ -534,16 +583,78 @@ class LighterPoolRouting(RoutingModel):
         if data["phase"] == LighterPoolPhase.collateral_credited:
 
             def prepare(executor: LighterPoolExecutor) -> LighterOperation:
+                # Check, size and sign from one observation of the pool, which may
+                # have filled up or closed while the deposit was credited.
                 _, equity = fetch_execution_account(ctx.session, ctx.operator.account_index)
-                return prepare_pool_deposit(executor, pool_index, min(trade.planned_reserve, equity.available_balance))
+                pool = fetch_pool_state(ctx.session, pool_index)
+                budget = min(trade.planned_reserve, equity.available_balance)
+                refusal = check_lighter_pool_mint(pool, budget, trade.reserve_currency, self.deposit_tolerance)
+                if refusal is not None:
+                    raise LighterMintNotPossible(refusal)
+                sized = calculate_lighter_pool_mint_budget(budget, trade.reserve_currency, self.deposit_tolerance)
+                shares = prepare_pool_amount(pool, sized, available_collateral=equity.available_balance)
+                operation = executor.prepare("mint_shares", shares, pool_index)
+                # Saved by the checkpoint submit() makes before posting.
+                data["mint_sizing"] = {
+                    "observed_at": native_datetime_utc_now().isoformat(),
+                    "tolerance": str(self.deposit_tolerance),
+                    "budget_usdc": str(budget),
+                    "sized_usdc": str(sized),
+                    "available_balance": str(equity.available_balance),
+                    "shares": str(shares),
+                    "sizing_share_value": str(pool.share_value),
+                    "affordable_share_value": str(equity.available_balance / shares),
+                    "pool_equity_usdc": str(pool.equity),
+                    "pool_total_shares": str(pool.total_shares),
+                }
+                logger.info("Lighter pool trade #%d mint sizing for pool %d: %s", trade.trade_id, pool_index, data["mint_sizing"])
+                return operation
 
-            operation = self._run_operation(ctx, data, "mint", signer, prepare)
+            try:
+                operation = self._run_operation(ctx, data, "mint", signer, prepare)
+            except LighterMintNotPossible as error:
+                # An earlier prepared mint was never sent; drop it so that it
+                # cannot be mistaken for the reason of the refusal.
+                data["operations"].pop("mint", None)
+                self._save_mint_rejection(trade, ctx, data, str(error))
+                return
+            except VaultRequestInvariantViolation:
+                if not is_refused_lighter_pool_mint(trade):
+                    raise
+                self._save_mint_rejection(trade, ctx, data)
+                return
             expected = int(data["shares_before"]) + operation.amount
             wait_for_pool_shares(ctx.session, ctx.operator.account_index, pool_index, expected, timeout=self.operation_timeout)
             data["executed_shares"] = str(operation.amount)
             _, equity = fetch_execution_account(ctx.session, ctx.operator.account_index)
             data["invested_usdc"] = str(Decimal(data["collateral_before"]) + Decimal(data["deposit_usdc"]) - equity.collateral)
+            self._record_mint_result(trade, ctx, data, equity.collateral)
             data["phase"] = LighterPoolPhase.complete.value
+
+    def _record_mint_result(self, trade: TradeExecution, ctx: LighterPoolContext, data: dict, collateral: Decimal) -> None:
+        """Save and log what the mint cost, to judge the deposit tolerance later.
+
+        Diagnostic only. A mint prepared by a release without sizing records
+        gets no drift: the sizing price cannot be recovered afterwards.
+        """
+        invested = Decimal(data["invested_usdc"])
+        result = {
+            "paid_share_value": str(invested / Decimal(data["executed_shares"])),
+            "collateral_after_usdc": str(collateral),
+            "pool_share_value_after": _fetch_share_value_for_diagnostics(ctx.session, data["pool_index"]),
+        }
+        sizing = data.get("mint_sizing")
+        if sizing is not None:
+            result["share_value_drift"] = str(Decimal(result["paid_share_value"]) / Decimal(sizing["sizing_share_value"]) - 1)
+            result["budget_unspent_usdc"] = str(Decimal(sizing["budget_usdc"]) - invested)
+        data["mint_result"] = result
+        logger.info("Lighter pool trade #%d mint result for pool %d: %s", trade.trade_id, data["pool_index"], result)
+
+    def _save_mint_rejection(self, trade: TradeExecution, ctx: LighterPoolContext, data: dict, reason: str | None = None) -> None:
+        """Save the refusal and its evidence in one checkpoint, so a restart can resolve it."""
+        data["mint_rejection"] = _create_mint_rejection(trade, ctx.session, reason)
+        data["phase"] = LighterPoolPhase.mint_rejected.value
+        self.checkpoint_state()
 
     # ----- Sell -----
 
@@ -760,7 +871,7 @@ class LighterPoolRouting(RoutingModel):
             Sell trade about to burn.
         """
         position = state.portfolio.get_position_by_id(trade.position_id)
-        bought_at = max((t.executed_at for t in position.trades.values() if t.is_buy() and t.is_success()), default=None)
+        bought_at = max((t.executed_at for t in position.trades.values() if t.is_buy() and t.is_success() and not t.is_repaired()), default=None)
         if bought_at is None:
             return
         unlock_at = bought_at + LIGHTER_POOL_EXIT_LOCKUP
@@ -823,11 +934,289 @@ class LighterPoolRouting(RoutingModel):
         :param tx_builder:
             Ethereum satellite transaction builder.
         :return:
-            ``True`` if the trade completed now.
+            ``True`` if the trade completed now, or its refused mint was repaired.
         """
-        completed = self.advance_trade(state, trade, tx_builder)
+        self.advance_trade(state, trade, tx_builder)
         self.finalise_trade(state, trade)
-        return completed
+        return trade.get_status() in {TradeStatus.success, TradeStatus.repaired}
+
+
+def calculate_lighter_pool_mint_budget(budget: Decimal, reserve: AssetIdentifier, tolerance: Decimal = DEFAULT_LIGHTER_POOL_DEPOSIT_TOLERANCE) -> Decimal:
+    """Reduce a purchase budget so the mint stays affordable if the share value rises.
+
+    :param budget:
+        USDC available for the purchase.
+    :param reserve:
+        Reserve currency, for its token units.
+    :param tolerance:
+        Fraction to leave unspent.
+    :return:
+        USDC to size the mint with, rounded down to whole token units.
+    """
+    return reserve.convert_to_decimal(reserve.convert_to_raw_amount(budget * (1 - tolerance)))
+
+
+def check_lighter_pool_mint(pool: LighterPoolState, budget: Decimal, reserve: AssetIdentifier, tolerance: Decimal = DEFAULT_LIGHTER_POOL_DEPOSIT_TOLERANCE) -> str | None:
+    """Check whether a pool can take a purchase of a given budget.
+
+    Upstream asserts the same conditions when it prepares the mint, which is
+    after the deposit has moved USDC to Lighter.
+
+    :param pool:
+        Current pool observation.
+    :param budget:
+        USDC budget before the tolerance.
+    :param reserve:
+        Reserve currency.
+    :param tolerance:
+        See :py:func:`calculate_lighter_pool_mint_budget`.
+    :return:
+        Why the mint cannot be made, or ``None``.
+    """
+    _reason, message = check_lighter_pool_deposit(pool)
+    if message is not None:
+        return message
+    if pool.share_value <= 0:
+        return f"Lighter pool {pool.pool_index} has no positive share value"
+    sized = calculate_lighter_pool_mint_budget(budget, reserve, tolerance)
+    shares = int(sized / pool.share_value)
+    if shares == 0:
+        return f"Budget of {budget} USDC, {sized} after the deposit tolerance, buys no whole share of Lighter pool {pool.pool_index} at {pool.share_value} USDC"
+    capacity = get_lighter_pool_mint_capacity(pool)
+    if shares > capacity:
+        return f"Buying {shares} shares of Lighter pool {pool.pool_index} exceeds its remaining capacity of {capacity} shares"
+    return None
+
+
+def get_saved_lighter_mint(data: dict) -> LighterOperation | None:
+    """Return the mint operation saved in a pool trade's evidence, if any."""
+    saved = data["operations"].get("mint")
+    return LighterOperation.from_dict(json.loads(saved)) if saved else None
+
+
+def is_refused_lighter_pool_mint(trade: TradeExecution) -> bool:
+    """Classify a pool buy as refused from its saved evidence.
+
+    This reads no live data: :py:func:`resolve_refused_lighter_pool_mint`
+    checks the account before it changes anything.
+
+    :param trade:
+        Any trade.
+    :return:
+        ``True`` if the buy is unresolved and Lighter refused its mint, or the
+        router found that it could not be made.
+    """
+    data = get_lighter_pool_trade_data(trade)
+    if data is None or not trade.is_buy() or trade.get_status() in {TradeStatus.success, TradeStatus.repaired, TradeStatus.expired}:
+        return False
+    mint = get_saved_lighter_mint(data)
+    if mint is None:
+        return data["phase"] == LighterPoolPhase.mint_rejected and "mint_rejection" in data
+    return mint.stage == LighterOperationStage.rejected and (mint.receipt or {}).get("code") in LIGHTER_SKIPPABLE_MINT_REJECTION_CODES
+
+
+def find_refused_lighter_pool_mints(state: State) -> list[TradeExecution]:
+    """Find pool buys :py:func:`recover_refused_lighter_pool_mints` can resolve."""
+    return [trade for trade in state.portfolio.get_all_trades() if trade.pair.is_lighter_pool() and is_refused_lighter_pool_mint(trade)]
+
+
+def resolve_refused_lighter_pool_mint(
+    state: State,
+    trade: TradeExecution,
+    session: LighterSession,
+    account_index: int,
+    safe_address: str,
+    save: Callable[[], None],
+) -> None:
+    """Repair a pool buy whose mint was refused, and count its USDC as idle collateral.
+
+    Shared by live execution, the settlement sweep, ``repair`` and
+    ``correct-accounts``.
+
+    The new collateral balance is read before the trade is repaired, because a
+    repair without it would leave the USDC out of the net asset value. A failed
+    read leaves the trade pending for the next attempt.
+
+    :param state:
+        State owning the trade.
+    :param trade:
+        Refused pool buy.
+    :param session:
+        Public Lighter API session.
+    :param account_index:
+        The configured pool account.
+    :param safe_address:
+        The Ethereum Safe owning the account.
+    :param save:
+        Persists the state.
+    :raise VaultRequestInvariantViolation:
+        The account does not prove that the mint left it unchanged. The trade
+        stays unresolved and the collateral observation invalid.
+    """
+    _verify_refused_mint_custody(state, trade, session, account_index, safe_address)
+    data = get_lighter_pool_trade_data(trade)
+    rejection = data.get("mint_rejection") or _create_mint_rejection(trade, session)
+    note = f"Lighter mint skipped: {rejection['message']}. The USDC stays on Lighter as idle collateral."
+
+    refresh_lighter_idle_collateral(state, session, account_index, safe_address, resolving=trade)
+    (observation,) = state.portfolio.lighter_idle_collateral.values()
+    # Until the trade is repaired, its USDC would count twice.
+    observation.valid = False
+    if abs(observation.amount - Decimal(data["collateral_credited"])) > LIGHTER_COLLATERAL_TOLERANCE:
+        # The account changed after the custody check above.
+        raise VaultRequestInvariantViolation(f"Refused Lighter pool buy #{trade.trade_id} cannot be repaired: collateral changed to {observation.amount} USDC during the repair")
+
+    data["mint_rejection"] = rejection
+    # The deposited USDC and the consumed idle cash are both on Lighter.
+    repair_rejected_lighter_pool_mint(state, trade, note)
+    observation.valid = True
+    logger.warning("Lighter pool trade #%d skipped, its USDC stays on Lighter. Sizing: %s, rejection: %s", trade.trade_id, data.get("mint_sizing"), rejection)
+    save()
+
+
+def recover_refused_lighter_pool_mints(
+    state: State,
+    account: tuple[int, str] | None,
+    *,
+    interactive: bool,
+    save: Callable[[], None],
+) -> list[TradeExecution]:
+    """Resolve saved refused mints from ``repair`` and ``correct-accounts``.
+
+    Needs only public account data, no Lighter API key.
+
+    :param state:
+        State to repair.
+    :param account:
+        Lighter account index and its Safe, from the deployment metadata.
+    :param interactive:
+        Ask before each repair.
+    :param save:
+        Persists the state.
+    :return:
+        Resolved trades.
+    :raise RepairAborted:
+        The operator declined.
+    :raise VaultRequestInvariantViolation:
+        The account does not match the saved evidence.
+    """
+    trades = find_refused_lighter_pool_mints(state)
+    if not trades:
+        return []
+    if account is None:
+        raise RuntimeError("Missing public Lighter pool account metadata; cannot check the refused pool buy")
+    account_index, safe_address = account
+    session = create_lighter_pool_session()
+    for trade in trades:
+        data = get_lighter_pool_trade_data(trade)
+        mint = get_saved_lighter_mint(data)
+        reason = mint.receipt if mint is not None else data["mint_rejection"]["message"]
+        print(
+            f"Lighter refused the mint of pool buy #{trade.trade_id}, {trade.pair.get_ticker()}: {reason}\n"
+            f"Pool {data['pool_index']}, account {data['account_index']}, {data['shares_before']} shares held before, {data['collateral_credited']} USDC of collateral"
+        )
+        if interactive and input("Mark the buy as repaired and keep its USDC on Lighter as idle collateral [y/n]? ").lower() != "y":
+            raise RepairAborted()
+    for trade in trades:
+        resolve_refused_lighter_pool_mint(state, trade, session, account_index, safe_address, save)
+    return trades
+
+
+def _verify_refused_mint_custody(state: State, trade: TradeExecution, session: LighterSession, account_index: int, safe_address: str) -> None:
+    """Prove from the live account that a refused mint moved nothing.
+
+    The saved evidence names no API key independently of the signed operation,
+    so the key itself is not checked.
+
+    :raise VaultRequestInvariantViolation:
+        On the first check that fails.
+    """
+
+    def require(condition: bool, message: str) -> None:
+        if not condition:
+            raise VaultRequestInvariantViolation(f"Refused Lighter pool buy #{trade.trade_id} cannot be repaired: {message}")
+
+    require(is_refused_lighter_pool_mint(trade), "its saved evidence does not show a refused mint")
+    data = get_lighter_pool_trade_data(trade)
+    pool_index = data["pool_index"]
+    require(data["account_index"] == account_index and data["safe_address"].lower() == safe_address.lower(), f"it belongs to account {data['account_index']} and Safe {data['safe_address']}, configured are {account_index} and {safe_address}")
+    require(pool_index == trade.pair.get_lighter_pool_index(), "its saved pool is not the traded pool")
+    mint = get_saved_lighter_mint(data)
+    if mint is not None:
+        require(mint.kind == "mint_shares" and mint.pool_index == pool_index and mint.identity.account_index == account_index, "its saved operation is not a mint of this pool and account")
+
+    unresolved = [
+        other.trade_id for other in state.portfolio.get_all_trades()
+        if other is not trade and other.pair.is_lighter_pool() and other.is_vault_settlement_in_flight()
+    ]
+    require(not unresolved, f"pool trades {unresolved} on the same account are unresolved")
+
+    # A refunded allocation would count the same USDC twice.
+    allocated = trade.bridge_currency_allocated if trade.bridge_currency_allocated is not None else trade.reserve_currency_allocated
+    deposited = Decimal(data["deposit_usdc"])
+    idle = Decimal(trade.other_data.get("lighter_idle_allocated", "0"))
+    require(bool(trade.other_data.get("retain_reserve_allocation_on_failure")), "its funding is not marked as retained")
+    require(allocated is not None and allocated == deposited and allocated + idle == trade.planned_reserve, f"its funding does not add up: allocated {allocated}, deposited {deposited}, idle {idle}, planned {trade.planned_reserve}")
+
+    credited = Decimal(data["collateral_credited"])
+    expected = Decimal(data["collateral_before"]) + deposited
+    require(abs(credited - expected) <= LIGHTER_COLLATERAL_TOLERANCE, f"{credited} USDC was credited, expected {expected}")
+    account, equity = fetch_execution_account(session, account_index)
+    require(str(account.get("l1_address", "")).lower() == safe_address.lower(), "the Lighter account does not belong to the Safe")
+    held = _get_held_shares(account, pool_index)
+    require(held == int(data["shares_before"]), f"the account holds {held} shares, {data['shares_before']} before the mint")
+    require(abs(equity.collateral - credited) <= LIGHTER_COLLATERAL_TOLERANCE, f"collateral is {equity.collateral} USDC, {credited} before the mint")
+
+
+def _create_mint_rejection(trade: TradeExecution, session: LighterSession, reason: str | None = None) -> dict:
+    """Describe a refused mint for later diagnosis.
+
+    The funding figures are copied because the repair zeroes the trade's own.
+
+    :param trade:
+        Refused pool buy.
+    :param session:
+        Lighter API session.
+    :param reason:
+        The router's own finding, or ``None`` when Lighter rejected the
+        operation saved on the trade.
+    :return:
+        JSON-serialisable record.
+    """
+    data = get_lighter_pool_trade_data(trade)
+    rejection = {
+        "observed_at": native_datetime_utc_now().isoformat(),
+        "code": None,
+        "message": reason,
+        "planned_reserve": str(trade.planned_reserve),
+        "deposit_usdc": data["deposit_usdc"],
+        "idle_allocated": trade.other_data.get("lighter_idle_allocated", "0"),
+        "collateral_credited": data["collateral_credited"],
+        "shares_before": data["shares_before"],
+    }
+    if reason is None:
+        mint = get_saved_lighter_mint(data)
+        share_value = _fetch_share_value_for_diagnostics(session, data["pool_index"])
+        rejection |= {
+            "code": mint.receipt["code"],
+            "message": mint.receipt.get("message", "no message"),
+            "shares": str(mint.amount),
+            # Read after the refusal, not the value Lighter executed against.
+            "pool_share_value_after": share_value,
+            "required_usdc": str(mint.amount * Decimal(share_value)) if share_value is not None else None,
+        }
+    return rejection
+
+
+def _fetch_share_value_for_diagnostics(session: LighterSession, pool_index: int) -> str | None:
+    """Read a pool's share value for a saved record, or ``None`` if the read fails."""
+    try:
+        return str(fetch_pool_state(session, pool_index).share_value)
+    except Exception as error:
+        # The record is diagnostic: a failed read must not stop the trade.
+        # Provider errors can contain URLs, so log only the type.
+        logger.warning("Could not read the share value of Lighter pool %d: %s", pool_index, type(error).__name__)
+        return None
 
 
 def _get_held_shares(account: dict, pool_index: int) -> int:

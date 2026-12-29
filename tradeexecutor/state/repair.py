@@ -512,6 +512,10 @@ def repair_trade(portfolio: Portfolio, t: TradeExecution) -> TradeExecution:
         raise RepairAborted(
             f"HyperCore trade #{t.trade_id} has capital at risk; reconcile its live custody before changing reserves",
         )
+    if _is_unresolved_lighter_pool_buy(t):
+        raise RepairAborted(
+            f"Lighter pool buy #{t.trade_id} may have moved USDC out of the Safe; it cannot be returned to reserves without checking the Lighter account",
+        )
 
     return _repair_trade_accounting(portfolio, t)
 
@@ -659,6 +663,74 @@ def repair_rejected_hypercore_deposit(
         state.pending_data_availability_slot = None
         state.cycle += 1
         trade.add_note(f"Partially executed HyperCore decision slot {slot} consumed; do not replay its other trades")
+    return counter_trade
+
+
+def _is_unresolved_lighter_pool_buy(trade: TradeExecution) -> bool:
+    """May an unfinished Lighter pool buy have moved its USDC to Lighter?"""
+    return (
+        trade.pair.is_lighter_pool()
+        and trade.is_buy()
+        and trade.get_status() not in (TradeStatus.success, TradeStatus.repaired)
+        # The signed deposit is saved with a pending trade before the marker is set.
+        and (trade.get_status() == TradeStatus.vault_settlement_pending or bool(trade.other_data.get("retain_reserve_allocation_on_failure")))
+    )
+
+
+def repair_rejected_lighter_pool_mint(state: State, trade: TradeExecution, note: str) -> TradeExecution:
+    """Undo a Lighter pool buy whose USDC reached Lighter but bought no shares.
+
+    The USDC stays on Lighter, so nothing is credited to the reserves or to the
+    bridge position that funded the buy: their capital left the Safe, and the
+    caller counts it as idle collateral instead.
+
+    The caller proves custody first, see
+    :py:func:`tradeexecutor.ethereum.lighter.lighter_pool_routing.resolve_refused_lighter_pool_mint`.
+
+    :param state:
+        State holding the trade. Modified in place; the caller saves it.
+    :param trade:
+        Pool buy that is pending settlement, or failed with its funding retained.
+    :param note:
+        Evidence for the repair, saved on the trade.
+    :return:
+        The counter-trade.
+    :raise RepairAborted:
+        The position is frozen and another of its trades is unresolved.
+    """
+    assert trade.pair.is_lighter_pool() and trade.is_buy(), f"Not a Lighter pool buy: {trade}"
+    assert trade.get_status() in (TradeStatus.vault_settlement_pending, TradeStatus.failed), f"Expected a pending or failed buy: {trade}"
+    portfolio = state.portfolio
+    position = portfolio.get_position_by_id(trade.position_id)
+    if position.is_frozen() and any(
+        other is not trade
+        and not other.is_success()
+        and other.get_status() != TradeStatus.expired
+        and not _is_unfunded_planned_trade(other)
+        for other in position.trades.values()
+    ):
+        raise RepairAborted("Reconcile other unfinished trades before unfreezing the refused pool buy's position")
+
+    counter_trade = _repair_trade_accounting(portfolio, trade, reserve_credit=Decimal(0))
+    if trade.bridge_currency_allocated is not None:
+        trade.bridge_currency_allocated = Decimal(0)
+    if trade.reserve_currency_allocated is not None:
+        trade.reserve_currency_allocated = Decimal(0)
+    trade.vault_settlement_pending_at = None
+    trade.other_data.pop("retain_reserve_allocation_on_failure", None)
+    trade.add_note(note)
+
+    now = native_datetime_utc_now()
+    if position.get_quantity() == 0:
+        # A later buy of the same pool in this batch would otherwise execute
+        # against the position closed below. The next cycle plans it again.
+        for other in position.trades.values():
+            if _is_unfunded_planned_trade(other):
+                other.mark_expired(now)
+    if position.position_id in portfolio.frozen_positions:
+        unfreeze_position(portfolio, position, allow_unfunded_plans=True)
+    if position.position_id in portfolio.open_positions and position.get_quantity() == 0:
+        portfolio.close_position(position, now)
     return counter_trade
 
 
@@ -1051,7 +1123,8 @@ def repair_trades(
         for trade in trades_to_be_repaired
         if has_unresolved_hypercore_accounting(trade)
     ]
-    protected_position_ids = {trade.position_id for trade in at_risk_hypercore_trades}
+    unresolved_pool_buys = [trade for trade in trades_to_be_repaired if _is_unresolved_lighter_pool_buy(trade)]
+    protected_position_ids = {trade.position_id for trade in at_risk_hypercore_trades + unresolved_pool_buys}
     repairable_trades = [
         trade
         for trade in trades_to_be_repaired
@@ -1078,17 +1151,23 @@ def repair_trades(
             "changing their accounting.",
             trade_ids,
         )
-        if not repairable_trades:
-            # Do not reach the unfreeze loop when every repair candidate is
-            # protected. In interactive mode there is no safe mutation for the
-            # operator to confirm, and silently unfreezing another position
-            # would make ``repair`` stateful despite showing no prompt.
-            return RepairResult(
-                frozen_positions,
-                [],
-                trades_to_be_repaired,
-                [],
-            )
+    if unresolved_pool_buys:
+        logger.error(
+            "Deferring state repair for Lighter pool buy(s) %s: their USDC may have left the Safe. "
+            "Their positions remain frozen until the Lighter account is reconciled.",
+            [trade.trade_id for trade in unresolved_pool_buys],
+        )
+    if protected_position_ids and not repairable_trades:
+        # Do not reach the unfreeze loop when every repair candidate is
+        # protected. In interactive mode there is no safe mutation for the
+        # operator to confirm, and silently unfreezing another position
+        # would make ``repair`` stateful despite showing no prompt.
+        return RepairResult(
+            frozen_positions,
+            [],
+            trades_to_be_repaired,
+            [],
+        )
 
     if interactive:
 
@@ -1108,7 +1187,7 @@ def repair_trades(
     for p in frozen_positions:
         if p.position_id in protected_position_ids:
             logger.warning(
-                "Leaving position %s frozen because its HyperCore trade still needs live reconciliation",
+                "Leaving position %s frozen because its HyperCore trade or Lighter pool buy still needs live reconciliation",
                 p,
             )
             continue

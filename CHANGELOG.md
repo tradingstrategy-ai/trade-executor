@@ -1,3 +1,4 @@
+- Size Lighter pool purchases 0.5% below their budget and record the share values used. Skip a purchase Lighter refuses for lack of collateral instead of halting, keep its USDC as idle collateral, and resolve a saved refusal with `repair` or `correct-accounts`. Include idle Lighter collateral in the `total_equity` statistic (2026-12-29).
 - Check the exact Morpho V2 redemption before using its proceeds in a rebalance. Its advisory zero share limit no longer pins the position at allocation time (2026-12-26).
 - Check the amount of live EVM cash sweeps before planning vault deposits and omit provider error text from unknown guard verdicts (2026-12-28).
 - Recognise Upshift batch payouts that emit no `WithdrawalProcessed` event, as Wildcat's wildUSD vault does. A batch paid on 21 December 2026 kept ECO from restarting on 24 December ([web3-ethereum-defi #1927](https://github.com/tradingstrategy-ai/web3-ethereum-defi/pull/1927)) (2026-12-24).

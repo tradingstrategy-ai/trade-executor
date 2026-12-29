@@ -16,6 +16,7 @@ from tradeexecutor.cli.bootstrap import configure_lighter_pool_nav
 from tradeexecutor.ethereum.address_sync_model import AddressSyncModel
 from tradeexecutor.ethereum.lagoon.vault import LagoonVaultSyncModel
 from tradeexecutor.ethereum.lighter.idle_collateral import refresh_lighter_idle_collateral
+from tradeexecutor.ethereum.lighter.lighter_pool_routing import find_refused_lighter_pool_mints
 from tradeexecutor.exchange_account.lighter import create_executor_lighter_session
 from tradeexecutor.ethereum.multichain_balance import filter_onchain_assets
 from tradeexecutor.ethereum.web3config import Web3Config
@@ -127,6 +128,9 @@ def check_pool_accounts(state: State, sync_model: SyncModel, universe: TradingSt
     account = getattr(sync_model, "lighter_pool_account", None)
     if not required and account is None:
         return True, pd.DataFrame()
+    refused = [trade.trade_id for trade in find_refused_lighter_pool_mints(state)]
+    if refused:
+        return False, pd.DataFrame([{"Position": "Lighter pool account", "Status": f"Lighter refused the mint of pool buy(s) {refused}; stop the executor and run repair or correct-accounts"}])
     rows = []
     try:
         if account is None:

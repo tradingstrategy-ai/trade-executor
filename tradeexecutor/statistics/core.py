@@ -168,7 +168,9 @@ def calculate_statistics(
     # cash nor position equity, but it is still ours - without it the equity
     # curve dips at every deposit request and jumps back at settlement.
     vault_settlement_pending_value = portfolio.get_vault_settlement_pending_value()
-    total_equity = open_position_equity + free_cash + vault_settlement_pending_value
+    # Lighter USDC left over from a pool buy, or from a refused one, is ours too.
+    lighter_idle_collateral_value = portfolio.get_lighter_idle_collateral_value()
+    total_equity = open_position_equity + free_cash + vault_settlement_pending_value + lighter_idle_collateral_value
     net_asset_value = portfolio.get_net_asset_value()
 
     # May not available for non-live execution and non-vault strategies

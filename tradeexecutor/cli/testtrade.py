@@ -250,6 +250,15 @@ def _get_cctp_custody_address(
     return fallback_address
 
 
+def _refuse_skipped_purchase(trade: TradeExecution) -> None:
+    """Stop a test trade whose purchase the venue refused.
+
+    ``is_success()`` accepts a repaired trade, but it bought nothing to close.
+    """
+    if trade.is_repaired():
+        raise RuntimeError(f"The purchase of {trade.pair.get_ticker()} was refused by the venue and skipped. {trade.notes}")
+
+
 def _record_satellite_redemption_balance(
     *,
     web3config,
@@ -547,6 +556,7 @@ def _make_cross_chain_test_trade(
             if pending_exit.get_status() == TradeStatus.vault_settlement_pending:
                 logger.info("Satellite trade #%d remains pending; rerun close-only later. No new request was created.", pending_exit.trade_id)
                 return
+            _refuse_skipped_purchase(pending_exit)
             assert pending_exit.is_success(), f"Resumed satellite trade failed: {pending_exit.get_revert_reason()}"
             if pending_exit.is_buy():
                 logger.info("Pending satellite deposit #%d completed; rerun close-only to exit.", pending_exit.trade_id)
@@ -735,6 +745,7 @@ def _make_cross_chain_test_trade(
         # second stage; the request tx succeeds but the trade stays pending.
         if _settle_satellite_async_trade(satellite_buy_trade):
             return
+        _refuse_skipped_purchase(satellite_buy_trade)
         assert satellite_buy_trade.is_success(), \
             f"Satellite open failed: {satellite_buy_trade.get_revert_reason()}"
 

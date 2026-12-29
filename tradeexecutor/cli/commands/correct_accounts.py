@@ -39,6 +39,7 @@ from tradeexecutor.ethereum.vault.hypercore_transit_recovery import (
 from tradeexecutor.exchange_account.derive import DeriveNetwork
 from tradeexecutor.exchange_account.lighter import is_lighter_exchange_account_pair
 from tradeexecutor.exchange_account.lighter_cleanup import check_lighter_vault_accounts, close_undeclared_lighter_positions
+from tradeexecutor.ethereum.lighter.lighter_pool_routing import find_refused_lighter_pool_mints, recover_refused_lighter_pool_mints
 from tradeexecutor.ethereum.lighter.transfer_verification import reconcile_verified_lighter_transfers
 from tradeexecutor.exchange_account.lighter_operator import load_lighter_signers
 from tradeexecutor.exchange_account.sync_model import ExchangeAccountSyncModel
@@ -637,6 +638,13 @@ def _recover_hypercore_transit_balances(
     return executed_action_kinds
 
 
+def _refuse_pending_routed_trades(state: State) -> None:
+    """Stop before corrections while a routed trade's outcome is unknown."""
+    pending = [(t.trade_id, t.get_status().value) for t in pending_account_trades(state)]
+    if pending:
+        raise UncleanState(f"Pending routed trades {pending}; use existing recovery, such as the repair command, before correct-accounts")
+
+
 @app.command()
 @shared_options.with_json_rpc_options()
 @with_state_lock(read_only=lambda options: options["dry_run"])
@@ -736,6 +744,10 @@ def correct_accounts(
     funds. The settlement and consumed decision slot are saved together only
     after final account checks; dry-run previews the same in-memory result.
 
+    A Lighter pool purchase that Lighter refused after its USDC was deposited
+    is repaired first, once the Lighter account proves that nothing moved. That
+    repair is saved even if other pending trades then stop the command.
+
     An old state file is automatically backed up.
 
     A writing invocation exclusively owns the state file through cleanup. If
@@ -816,10 +828,9 @@ def correct_accounts(
     preflight_store = create_state_store(Path(state_file))
     preflight_state = preflight_store.load()
     multichain = configure_account_check(sync_model, web3config, resolve_deployment_file(id, state_file), preflight_state)
-    pending_routed = pending_account_trades(preflight_state)
-    if pending_routed:
-        pending_description = [(t.trade_id, t.get_status().value) for t in pending_routed]
-        raise UncleanState(f"Pending routed trades {pending_description}; use existing recovery before correct-accounts")
+    has_refused_mints = bool(find_refused_lighter_pool_mints(preflight_state))
+    if not has_refused_mints:
+        _refuse_pending_routed_trades(preflight_state)
     if multichain and (transfer_away or process_redemption):
         raise RuntimeError("Multichain correct-accounts refuses --transfer-away and --process-redemption; use separate recovery/lagoon-settle commands")
 
@@ -840,6 +851,17 @@ def correct_accounts(
         raise RuntimeError("Interrupted HyperCore reconciliation requires an atomic state save and no redemption processing")
     if any(trade.is_sell() for trade in at_risk_trades) and hypercore_withdrawal_evidence is None:
         raise RuntimeError("Interrupted HyperCore withdrawal requires --hypercore-withdrawal-evidence; see docs/hyper-ai-withdrawal-recovery.md")
+    if has_refused_mints:
+        # Only find_refused_lighter_pool_mints() got these past the refusal
+        # above, so check again once they are repaired.
+        recovered_mints = recover_refused_lighter_pool_mints(
+            state,
+            getattr(sync_model, "lighter_pool_account", None),
+            interactive=not (unit_testing or dry_run),
+            save=(lambda: None) if dry_run or skip_save else (lambda: store.sync(state)),
+        )
+        logger.info("%s refused Lighter pool buy(s) %s", "Would repair" if dry_run else "Repaired", [t.trade_id for t in recovered_mints])
+        _refuse_pending_routed_trades(state)
     if hypercore_withdrawal_evidence is not None and not at_risk_trades:
         evidence = json.loads(hypercore_withdrawal_evidence.read_text())
         trade = state.portfolio.get_trade_by_id(evidence["trade_id"])
@@ -859,7 +881,7 @@ def correct_accounts(
             hypersync_api_key=hypersync_api_key,
         )
         if reconciled_transfers:
-            if not dry_run:
+            if not (dry_run or skip_save):
                 store.sync(state)
             logger.info(
                 "Reconciled %d verified Lighter transfer(s)%s",
@@ -1421,6 +1443,8 @@ def correct_accounts(
         logger.info("Dry run found %d accounting correction(s)", len(corrections))
         for correction in corrections:
             logger.info("  Would apply: %s", correction)
+        if not pool_report.empty:
+            logger.info("Lighter pool observations:\n%s", pool_report.to_string(index=False))
         logger.info("Dry run complete: no transactions broadcast and no state written")
         if lighter_account_problem:
             web3config.close()
