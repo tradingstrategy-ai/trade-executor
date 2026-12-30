@@ -1557,7 +1557,7 @@ def pick_grid_search_result(results: List[GridSearchResult], **kwargs) -> Option
             fast_ema_candle_count=2)
         assert sample.summary.total_positions == 2
 
-    :param result:
+    :param results:
         Output from :py:func:`perform_grid_search`
 
     :param kwargs:
@@ -1596,7 +1596,7 @@ def pick_best_grid_search_result(
             key=lambda r: r.metrics.loc["Max Drawdown"].iloc[0])
         assert sample is not None
 
-    :param result:
+    :param results:
         Output from :py:func:`perform_grid_search`
 
     :param key:
