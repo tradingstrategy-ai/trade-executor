@@ -469,6 +469,7 @@ def test_vault_settlement_retry_recovers_operator_direct_payout(
     assert position.is_closed()
     manager.finish_redemption.assert_not_called()
     assert trade.blockchain_transactions[-1].other["vault_settlement_action"] == "direct payout"
+    assert trade.blockchain_transactions[-1].tx_hash == "0x" + "22" * 32
     assert trade.blockchain_transactions[-1].block_number == 123
     assert trade.blockchain_transactions[-1].realised_gas_units_consumed == 2
     assert trade.blockchain_transactions[-1].realised_gas_price == 1
