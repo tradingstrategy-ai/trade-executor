@@ -55,6 +55,7 @@ from tradeexecutor.ethereum.vault.vault_routing import (
 from tradeexecutor.state.blockhain_transaction import BlockchainTransaction
 from tradeexecutor.state.state import State
 from tradeexecutor.state.trade import TradeExecution, TradeStatus
+from tradeexecutor.utils.hex import hexbytes_to_hex_str
 
 logger = logging.getLogger(__name__)
 
@@ -288,7 +289,12 @@ def _create_recovered_claim_transaction(
     trade: TradeExecution,
     func: ContractFunction | None,
 ) -> BlockchainTransaction:
-    """Create a minimal state transaction for an already-confirmed claim."""
+    """Create a minimal state transaction for an already-confirmed claim.
+
+    Store the hash with its ``0x`` prefix, like every other transaction in the
+    state. ``HexBytes.hex()`` omits it, and one bare hash is enough for the
+    website to reject the whole strategy state.
+    """
     tx = web3.eth.get_transaction(tx_hash)
     recovered_tx = BlockchainTransaction(
         chain_id=vault_chain_id,
@@ -297,7 +303,7 @@ def _create_recovered_claim_transaction(
         function_selector=func.fn_name if func is not None else None,
         transaction_args=func.args if func is not None else None,
         args=func.args if func is not None else None,
-        tx_hash=tx_hash.hex(),
+        tx_hash=hexbytes_to_hex_str(tx_hash),
         nonce=tx["nonce"],
         details={"recovered": True},
         notes=f"Recovered vault {action_label} for trade #{trade.trade_id}",
@@ -720,7 +726,7 @@ def _resolve_single_vault_trade(
                 "Recovered already-confirmed vault %s for trade #%d from tx %s",
                 action_label,
                 trade.trade_id,
-                recovered_tx_hash.hex(),
+                hexbytes_to_hex_str(recovered_tx_hash),
             )
 
         # STEP C: Sign and broadcast claim/reclaim
