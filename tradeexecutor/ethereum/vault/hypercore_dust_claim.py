@@ -875,7 +875,7 @@ def run_hypercore_dust_claim(
     pending = [trade.trade_id for trade in pending_account_trades(context.state)]
     if pending:
         # Their USDC could arrive during a claim and be credited twice
-        raise RuntimeError(f"Refusing Hypercore dust claim while trades {pending} are pending; run repair first")
+        raise RuntimeError(f"Refusing Hypercore dust claim while trades {pending} are pending; finish or repair them first")
 
     _confirm_claims(auto_approve=auto_approve or unit_testing)
 
