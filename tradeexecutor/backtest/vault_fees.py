@@ -1,4 +1,7 @@
-"""Withdrawal-time externalised vault fees, derived from the existing trade ledger."""
+"""Withdrawal-time externalised vault fees, derived from the existing trade ledger.
+
+Used by backtests, and by the live CCTP bridge planner to forecast HyperCore payouts.
+"""
 
 import datetime
 from decimal import Decimal
@@ -15,7 +18,7 @@ SECONDS_IN_YEAR = Decimal("31557600")
 
 
 def externalised_rates(pair: TradingPairIdentifier) -> tuple[Decimal, Decimal] | None:
-    """Resolve the rates shared by backtest quotes, valuation and withdrawals.
+    """Resolve the rates shared by backtests and the live CCTP bridge planner.
 
     Prefer the attached metadata and pinned protocol evidence for older bundles,
     falling back to persisted pair fields after state reload. Internalised fees
@@ -73,6 +76,9 @@ def remaining_basis(position: TradingPosition, timestamp: datetime.datetime) -> 
     basis proportionally. Pending requests leave basis intact until settlement,
     so the existing ledger also supports quotes and restart without another balance.
 
+    Trades that moved no shares are skipped, because a repaired trade counts as
+    successful but can lack a price. A buy that added shares must have a price.
+
     :param position:
         Position with its complete successful acquisition/reduction ledger.
     :param timestamp:
@@ -84,6 +90,8 @@ def remaining_basis(position: TradingPosition, timestamp: datetime.datetime) -> 
     quantity = principal = exposure = Decimal(0)
     for trade in sorted(position.get_successful_trades(), key=lambda t: t.executed_at):
         shares = abs(trade.get_position_quantity())
+        if shares == 0:
+            continue
         if trade.is_buy():
             # executed_price includes an entry charge; mid-price is the invested share value.
             price = trade.executed_price / (1 + (trade.pair.base.get_buy_tax() or 0))
@@ -106,8 +114,8 @@ def calculate_vault_fees(position: TradingPosition, timestamp: datetime.datetime
                          snapshot: dict[str, str | int] | None = None) -> dict[str, str | int] | None:
     """Calculate net withdrawal and its fee components in denomination units.
 
-    Vault operators may deduct externalised fees before withdrawal. This simulator
-    currently collects them only on withdrawal. Future work may model management
+    Vault operators may deduct externalised fees before withdrawal. This calculation
+    charges them only on withdrawal. Future work may model management
     fee deductions weekly or monthly; periodic collection is not simulated here.
     Constant snapshot rates, principal-based management and proportional cost basis
     are simulation assumptions, not protocol-specific high-water-mark accounting.

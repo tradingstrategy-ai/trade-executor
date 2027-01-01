@@ -1041,7 +1041,11 @@ class TradeExecution:
         return self.planned_quantity > 0
 
     def is_success(self) -> bool:
-        """This trade was succcessfully completed."""
+        """This trade is finished and needs no further execution.
+
+        Also true for a repaired trade, which did not change the position and can
+        have ``executed_price`` set to ``None``. See :py:meth:`is_repaired`.
+        """
         return self.executed_at is not None
 
     def is_test(self) -> bool:
@@ -1052,9 +1056,9 @@ class TradeExecution:
         return TradeFlag.test_trade in self.flags
 
     def is_failed(self) -> bool:
-        """This trade was succcessfully completed.
+        """This trade failed and has not been repaired.
 
-        See also :py:meth:`is_missing_transaction_generation`.
+        See also :py:meth:`is_missing_blockchain_transactions`.
         """
         return (self.failed_at is not None) and (self.repaired_at is None)
 
@@ -1429,6 +1433,8 @@ class TradeExecution:
         """Get the planned or executed quantity of the base token.
 
         - Positive for buy, negative for sell.
+
+        - Zero for a repaired trade and for its counter-trade
 
         - Return executed quantity if the trade has been done
 

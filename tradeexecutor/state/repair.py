@@ -1,4 +1,4 @@
-"""Maanually repair broken states.
+"""Manually repair broken states.
 
 - Recover from failed trades
 
@@ -734,18 +734,11 @@ def repair_rejected_lighter_pool_mint(state: State, trade: TradeExecution, note:
     return counter_trade
 
 
-def _repair_trade_accounting(
-    portfolio: Portfolio,
-    t: TradeExecution,
-    *,
-    reserve_credit: Decimal | None = None,
-) -> TradeExecution:
-    """Make the counter-trade of a trade that moved nothing, and return its capital.
+def _mark_trade_repaired(portfolio: Portfolio, t: TradeExecution) -> TradeExecution:
+    """Mark a trade that did not change its position as repaired, and add its counter-trade.
 
-    :param portfolio:
-        Portfolio holding the trade.
-    :param t:
-        Trade to repair.
+    Leaves ``executed_price`` as it was, usually ``None``.
+
     :return:
         The counter-trade.
     """
@@ -753,7 +746,7 @@ def _repair_trade_accounting(
 
     c = make_counter_trade(portfolio, p, t)
     now = native_datetime_utc_now()
-    t.repaired_at = t.executed_at = native_datetime_utc_now()
+    t.repaired_at = t.executed_at = now
     t.executed_quantity = 0
     t.executed_reserve = 0
     assert c.trade_id
@@ -764,6 +757,27 @@ def _repair_trade_accounting(
     assert t.get_value() == 0
     assert t.get_position_quantity() == 0
     assert t.planned_quantity != 0
+    return c
+
+
+def _repair_trade_accounting(
+    portfolio: Portfolio,
+    t: TradeExecution,
+    *,
+    reserve_credit: Decimal | None = None,
+) -> TradeExecution:
+    """Make the counter-trade of a trade that did not change its position, and return its capital.
+
+    :param portfolio:
+        Portfolio holding the trade.
+    :param t:
+        Trade to repair.
+    :param reserve_credit:
+        Amount to return to reserves for a buy. Defaults to the planned reserve.
+    :return:
+        The counter-trade.
+    """
+    c = _mark_trade_repaired(portfolio, t)
 
     # Unwind capital allocation
     if t.is_buy():
@@ -772,7 +786,7 @@ def _repair_trade_accounting(
             portfolio.adjust_reserves(
                 t.reserve_currency,
                 t.planned_reserve if reserve_credit is None else reserve_credit,
-                f"Repairing position {p}",
+                f"Repairing position {portfolio.get_position_by_id(t.position_id)}",
             )
         t.planned_reserve = 0
 
@@ -780,28 +794,15 @@ def _repair_trade_accounting(
 
 
 def repair_tx_missing(portfolio: Portfolio, t: TradeExecution) -> TradeExecution:
-    """Repair a trade which failed to generate new transactions..
+    """Cancel a trade that never generated transactions.
 
-    - Make a counter trade for bookkeeping
+    Does not change reserves. A planned trade has no capital allocated to it yet,
+    but a started one can have, and this does not return it.
 
-    - Set the original trade to repaired state (instead of planned state)
+    :return:
+        The counter-trade.
     """
-    p = portfolio.get_position_by_id(t.position_id)
-
-    c = make_counter_trade(portfolio, p, t)
-    now = native_datetime_utc_now()
-    t.repaired_at = t.executed_at = native_datetime_utc_now()
-    t.executed_quantity = 0
-    t.executed_reserve = 0
-    assert c.trade_id
-    c.repaired_trade_id = t.trade_id
-    t.add_note(f"Repaired at {now.strftime('%Y-%m-%d %H:%M')}, by #{c.trade_id}")
-    c.add_note(f"Repairing trade #{c.repaired_trade_id}")
-    assert t.get_status() == TradeStatus.repaired
-    assert t.get_value() == 0
-    assert t.get_position_quantity() == 0
-    assert t.planned_quantity != 0
-    return c
+    return _mark_trade_repaired(portfolio, t)
 
 
 def close_position_with_empty_trade(portfolio: Portfolio, p: TradingPosition) -> TradeExecution:
@@ -1209,9 +1210,7 @@ def repair_trades(
 def repair_tx_not_generated(state: State, interactive=True):
     """Repair planned/started trades that did not generate transactions.
 
-    - Reasons include
-
-    - Currently only manually callable from console
+    - Called by the ``repair`` command
 
     - Creates accounting counter-trades for planned/started trades with an
       empty transaction list
@@ -1264,7 +1263,6 @@ def repair_tx_not_generated(state: State, interactive=True):
             continue
 
         if t.get_status() == TradeStatus.success:
-            # Already repaired
             continue
 
         if has_unresolved_hypercore_accounting(t):

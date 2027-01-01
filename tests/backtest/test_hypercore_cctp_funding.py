@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 
 from tradeexecutor.state.state import State
 from tradeexecutor.state.lighter import LighterIdleCollateral
+from tradeexecutor.state.repair import repair_tx_missing
 from tradeexecutor.state.portfolio import NotEnoughMoney
 from tradeexecutor.state.trade import TradeType, TradeStatus, TradeExecution
 from tradeexecutor.ethereum.cctp.planner import inject_cctp_bridge_trades
@@ -76,6 +77,17 @@ def _universe() -> TradingStrategyUniverse:
     result = TradingStrategyUniverse(data_universe=data, reserve_assets=[arb], primary_chain=ChainId.arbitrum)
     result.data_universe.pairs.exchange_universe = data.exchange_universe
     return result
+
+
+def _open_account(universe: TradingStrategyUniverse, cash: Decimal = Decimal(1000)) -> tuple[State, BacktestExecution, BacktestRoutingIgnoredModel, BacktestRoutingState]:
+    """Create a state and simulated wallet that hold the same reserve cash."""
+    reserve = universe.get_reserve_asset()
+    state = State()
+    state.portfolio.initialise_reserves(reserve, reserve_token_price=1.0)
+    state.portfolio.get_default_reserve_position().quantity = cash
+    wallet = SimulatedWallet()
+    wallet.set_balance(reserve, cash)
+    return state, BacktestExecution(wallet), BacktestRoutingIgnoredModel(reserve.address), BacktestRoutingState(universe.data_universe.pairs, wallet)
 
 
 def _decide(input: StrategyInput) -> list[TradeExecution]:
@@ -208,14 +220,7 @@ def test_reduced_native_payout_refuses_bridge_burn(exit_price: float, performanc
     physical = next(p for p in pairs if p.base.token_symbol == 'physical')
     bridge = next(p for p in pairs if p.is_cctp_bridge() and p.get_destination_chain_id() == 999)
     base_bridge = next(p for p in pairs if p.is_cctp_bridge() and p.get_destination_chain_id() == 8453)
-    state = State()
-    state.portfolio.initialise_reserves(reserve, reserve_token_price=1.0)
-    state.portfolio.get_default_reserve_position().quantity = Decimal(1000)
-    wallet = SimulatedWallet()
-    wallet.set_balance(reserve, Decimal(1000))
-    execution = BacktestExecution(wallet)
-    routing = BacktestRoutingIgnoredModel(reserve.address)
-    routing_state = BacktestRoutingState(universe.data_universe.pairs, wallet)
+    state, execution, routing, routing_state = _open_account(universe)
     for pair, quantity, amount, price in [(bridge, None, Decimal(800), 1.0),
                                         (physical, None, Decimal(200), 1.0),
                                         (native, None, Decimal(600), 1.0),
@@ -248,6 +253,48 @@ def test_reduced_native_payout_refuses_bridge_burn(exit_price: float, performanc
     restored = State.read_json_blob(state.to_json())
     restored.perform_integrity_check()
     assert restored.portfolio.get_net_asset_value() == pytest.approx(400 + net)
+
+
+def test_repaired_purchase_does_not_stop_native_exit() -> None:
+    """Plan a HyperCore exit from a position that holds a repaired purchase.
+
+    ``repair`` marks a cancelled purchase as executed but saves no price, because
+    nothing was bought. The fee estimate read that price and stopped the DeFi
+    Ecosystem executor on 1 January 2027.
+
+    1. Fund HyperEVM and buy a vault that charges a performance fee.
+    2. Cancel a planned top-up with the repair used in the incident, and reload the state.
+    3. Plan a partial exit and check the bridge-back against a hand-calculated net payout.
+    """
+    # 1. Fund HyperEVM and buy a vault that charges a performance fee.
+    universe = _universe()
+    pairs = list(universe.iterate_pairs())
+    reserve = universe.get_reserve_asset()
+    native = next(p for p in pairs if p.is_hyperliquid_vault())
+    native.other_data.update(vault_fee_internalised=False, vault_management_fee=0.0, vault_performance_fee=0.1)
+    bridge = next(p for p in pairs if p.is_cctp_bridge() and p.get_destination_chain_id() == 999)
+    state, execution, routing, routing_state = _open_account(universe)
+    for pair, amount in [(bridge, Decimal(800)), (native, Decimal(600))]:
+        _, trade, _ = state.create_trade(START, pair, None, amount, 1.0, TradeType.rebalance, reserve, 1.0)
+        execution.execute_trades(START, state, [trade], routing, routing_state)
+    # 2. Cancel a planned top-up with the repair used in the incident, and reload the state.
+    position, top_up, _ = state.create_trade(START, native, None, Decimal(100), 1.0, TradeType.rebalance, reserve, 1.0)
+    repair_tx_missing(state.portfolio, top_up)
+    state = State.read_json_blob(state.to_json())
+    position = state.portfolio.get_position_by_id(position.position_id)
+    top_up = position.trades[top_up.trade_id]
+    assert top_up.get_status() == TradeStatus.repaired
+    assert top_up.is_success()
+    assert top_up.executed_price is None
+    assert position.get_quantity() == pytest.approx(Decimal(600))
+    # 3. Plan a partial exit and check the bridge-back against a hand-calculated net payout.
+    # Repair uses the real clock, so the exit must follow it and not the 2025 fixture dates.
+    exit_at = top_up.executed_at + datetime.timedelta(days=1)
+    _, sell, _ = state.create_trade(exit_at, native, Decimal(-300), None, 1.2, TradeType.rebalance, reserve, 1.0)
+    planned = inject_cctp_bridge_trades(state, [sell], universe, 42161, exit_at, reserve)
+    back = next(t for t in planned if t.pair.is_cctp_bridge() and t.is_sell())
+    # 300 shares * 1.20 = 360 gross, less 10% of the 60 profit over the 300 principal.
+    assert float(back.planned_quantity) == pytest.approx(-354)
 
 
 def test_native_legacy_ledger_diagnosis_is_atomic() -> None:
@@ -288,16 +335,10 @@ def test_lighter_synthetic_quote_uses_ethereum_cash(idle: int) -> None:
         quote=AssetIdentifier(9998, '0x0000000000000000000000000000000000000998', 'USDC', 6),
         pool_address='lighter-pool-123')
     bridge = replace(next(p for p in universe.iterate_pairs() if p.is_cctp_bridge()), base=ethereum)
-    state = State()
-    state.portfolio.initialise_reserves(reserve, reserve_token_price=1.0)
-    state.portfolio.get_default_reserve_position().quantity = Decimal(1000 - idle)
+    state, execution, routing, routing_state = _open_account(universe, Decimal(1000 - idle))
+    wallet = execution.wallet
     observation = LighterIdleCollateral(1, '0x' + '22' * 20, 123, Decimal(idle), START)
     state.portfolio.lighter_idle_collateral[observation.get_identifier()] = observation
-    wallet = SimulatedWallet()
-    wallet.set_balance(reserve, Decimal(1000 - idle))
-    execution = BacktestExecution(wallet)
-    routing = BacktestRoutingIgnoredModel(reserve.address)
-    routing_state = BacktestRoutingState(None, wallet)
     # 2. Execute its funding, purchase and exit using real state and simulation.
     for pair, quantity, amount in [(bridge, None, Decimal(600)), (pool, None, Decimal(100)), (pool, Decimal(-100), None)]:
         _, trade, _ = state.create_trade(START, pair, quantity, amount, 1.0, TradeType.rebalance, reserve, 1.0)
