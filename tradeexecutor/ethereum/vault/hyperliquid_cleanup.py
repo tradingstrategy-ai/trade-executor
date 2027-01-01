@@ -36,7 +36,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from eth_defi.compat import native_datetime_utc_now
-from eth_defi.erc_4626.vault_protocol.lagoon.vault import LagoonVault
+from eth_defi.erc_4626.vault_protocol.lagoon.vault import LagoonSatelliteVault, LagoonVault
 from eth_defi.hotwallet import HotWallet
 from eth_defi.hyperliquid.api import (HyperliquidSession,
                                       fetch_user_vault_equities)
@@ -46,14 +46,16 @@ from eth_defi.hyperliquid.session import (HYPERLIQUID_API_URL,
 from eth_defi.provider.broken_provider import get_almost_latest_block_number
 from eth_defi.token import TokenDetails
 from tabulate import tabulate
+from tradingstrategy.chain import ChainId
 from web3 import Web3
 
-from tradeexecutor.cli.bootstrap import (backup_state, create_client,
+from tradeexecutor.cli.bootstrap import (backup_state,
+                                         configure_default_chain, create_client,
                                          create_execution_and_sync_model,
-                                         create_state_store, create_sync_model,
-                                         create_web3_config, prepare_cache,
+                                         create_state_store, create_web3_config, prepare_cache,
                                          prepare_executor_id)
 from tradeexecutor.cli.log import setup_logging
+from tradeexecutor.ethereum.lagoon.custody import resolve_hypercore_custody
 from tradeexecutor.ethereum.lagoon.vault import LagoonVaultSyncModel
 from tradeexecutor.ethereum.vault import hypercore_transit_recovery
 from tradeexecutor.ethereum.vault.hypercore_transit_recovery import (
@@ -109,7 +111,7 @@ class HyperliquidCleanupContext:
     state: State
     web3: Web3
     hot_wallet: HotWallet
-    lagoon_vault: LagoonVault
+    lagoon_vault: LagoonVault | LagoonSatelliteVault
     sync_model: LagoonVaultSyncModel
     session: HyperliquidSession
     reserve_token: TokenDetails
@@ -875,43 +877,64 @@ def load_cleanup_context(
     unit_testing: bool = False,
     log_level: str = "info",
     hypersync_api_key: str | None = None,
+    rpc_kwargs: dict | None = None,
+    deployment_file: Path | None = None,
 ) -> HyperliquidCleanupContext:
-    """Create the clean-up execution context from explicit parameters."""
+    """Create the clean-up execution context from explicit parameters.
+
+    :param rpc_kwargs:
+        All ``JSON_RPC_*`` options of the executor. Needed when the Lagoon vault
+        is on another chain and reaches HyperCore through a satellite Safe.
+        ``None`` connects to HyperEVM only.
+    :param deployment_file:
+        Deployment record that lists the satellite Safe modules.
+    :return:
+        Context whose ``web3``, ``hot_wallet``, ``lagoon_vault`` and
+        ``reserve_token`` belong to the HyperEVM Safe.
+    """
     setup_logging(log_level)
 
-    hot_wallet = HotWallet.from_private_key(private_key)
-    web3config = create_web3_config(
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        json_rpc_hyperliquid=json_rpc_hyperliquid,
-        unit_testing=unit_testing,
-    )
-    web3config.choose_single_chain()
-    web3 = web3config.get_default()
-    hot_wallet.sync_nonce(web3)
+    if rpc_kwargs is None:
+        web3config = create_web3_config(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            json_rpc_hyperliquid=json_rpc_hyperliquid,
+            unit_testing=unit_testing,
+        )
+    else:
+        web3config = create_web3_config(**rpc_kwargs, unit_testing=unit_testing)
+    if len(web3config.connections) == 1:
+        web3config.choose_single_chain()
+    else:
+        configure_default_chain(web3config, read_strategy_module(strategy_file))
 
-    sync_model = create_sync_model(
-        AssetManagementMode.lagoon,
-        web3,
-        hot_wallet,
+    execution_model, sync_model, _, _ = create_execution_and_sync_model(
+        asset_management_mode=AssetManagementMode.lagoon,
+        private_key=private_key,
+        web3config=web3config,
+        confirmation_timeout=datetime.timedelta(seconds=60),
+        confirmation_block_count=1,
+        max_slippage=0.0,
+        min_gas_balance=Decimal(0),
         vault_address=vault_address,
         vault_adapter_address=vault_adapter_address,
+        vault_payment_forwarder_address=None,
         unit_testing=unit_testing,
+        deployment_file=deployment_file,
         hypersync_api_key=hypersync_api_key,
     )
     assert isinstance(sync_model, LagoonVaultSyncModel)
     store = create_state_store(state_file)
     assert isinstance(store, JSONFileStore)
     state = store.load()
-    lagoon_vault = sync_model.vault
-    reserve_token = lagoon_vault.underlying_token
+    custody = resolve_hypercore_custody(web3config.get_default(), sync_model.vault, execution_model.satellite_vaults)
     session = create_hyperliquid_session(
-        api_url=_resolve_hyperliquid_api_url(network, web3.eth.chain_id),
+        api_url=_resolve_hyperliquid_api_url(network, custody.chain_id),
     )
 
     return HyperliquidCleanupContext(
@@ -919,12 +942,12 @@ def load_cleanup_context(
         strategy_file=strategy_file,
         store=store,
         state=state,
-        web3=web3,
-        hot_wallet=hot_wallet,
-        lagoon_vault=lagoon_vault,
+        web3=custody.web3,
+        hot_wallet=web3config.get_hot_wallet(ChainId(custody.chain_id)),
+        lagoon_vault=custody.safe,
         sync_model=sync_model,
         session=session,
-        reserve_token=reserve_token,
+        reserve_token=custody.usdc,
         trading_strategy_api_key=trading_strategy_api_key,
         json_rpc_hyperliquid=json_rpc_hyperliquid,
         cache_path=cache_path,

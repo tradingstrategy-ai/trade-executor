@@ -31,6 +31,7 @@ from eth_defi.revert_reason import fetch_transaction_revert_reason
 
 
 from tradingstrategy.chain import ChainId
+from tradeexecutor.ethereum.cctp.planner import reduce_bridge_back_to_settled_cash
 from tradeexecutor.ethereum.tx import TransactionBuilder
 from tradeexecutor.ethereum.swap import report_failure
 from tradeexecutor.state.state import State
@@ -874,6 +875,10 @@ class EthereumExecution(ExecutionModel):
                         # State allocates no capital for bridge-backs, so check them here.
                         bridge = state.portfolio.get_bridge_position_for_chain(trade.pair.get_destination_chain_id())
                         available = bridge.get_available_bridge_capital() if bridge else Decimal(0)
+                        if not reduce_bridge_back_to_settled_cash(trades, idx - 1, available):
+                            _expire_refused_trade(state, trade, [], "The sale left no cash to bridge back", expire_dependents=False)
+                            self.sync_state_before_broadcast()
+                            continue
                         if abs(trade.planned_quantity) > available:
                             raise NotEnoughMoney(f"Bridge-back needs {abs(trade.planned_quantity)}, available {available}")
                     # Reuse State's funding source, idle collateral and raw-unit dust rules.

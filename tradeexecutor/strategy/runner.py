@@ -1035,6 +1035,8 @@ class StrategyRunner(abc.ABC):
                             reserve_asset=universe.get_reserve_asset(),
                             sweep_idle_bridge_capital=sweep_idle,
                             bridge_sweep_min_usd=bridge_sweep_min_usd,
+                            # Simulated closes withdraw everything; live ones leave a remainder.
+                            forecast_hypercore_remainder=execution_context.live_trading and not getattr(self.execution_model, "mainnet_fork", False),
                         )
 
                 # If we have no trades, then we are done

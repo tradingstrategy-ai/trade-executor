@@ -26,7 +26,7 @@ from tradeexecutor.ethereum.vault.hypercore_routing import (
 )
 from tradeexecutor.ethereum.vault.hyperliquid_cleanup import HyperliquidCleanupContext
 from tradeexecutor.ethereum.vault.hypercore_vault import create_hypercore_vault_pair
-from tradeexecutor.state.identifier import AssetIdentifier
+from tradeexecutor.state.identifier import AssetIdentifier, TradingPairIdentifier, TradingPairKind
 from tradeexecutor.state.state import State
 from tradeexecutor.state.trade import TradeType
 
@@ -110,7 +110,7 @@ def _make_context(state: State, live_balances: dict) -> HyperliquidCleanupContex
         hot_wallet=hot_wallet,
         lagoon_vault=lagoon_vault,
         sync_model=MagicMock(),
-        session=object(),
+        session=SimpleNamespace(api_url="https://api.hyperliquid.xyz"),
         reserve_token=reserve_token,
         trading_strategy_api_key="",
         json_rpc_hyperliquid="https://rpc.hyperliquid.xyz/evm",
@@ -322,6 +322,110 @@ def test_claim_hypercore_vault_dust_persists_actual_delta_before_later_failure(
     )
     captured = capsys.readouterr()
     assert "Hypercore vault dust candidates" in captured.out
+
+
+def test_claim_on_bridged_deployment_credits_bridge_position(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Claim vault dust for a Lagoon vault that reaches HyperCore over CCTP.
+
+    1. Create a fund with its reserve on Arbitrum, 100 USDC bridged to HyperEVM and the 0.50 USDC spot float.
+    2. Claim two vaults, of which HyperCore silently ignores the first withdrawal.
+    3. Check that the other claim is credited once to the bridge position and not to the reserve.
+    4. Check that a withdrawal in HyperCore's ledger is never treated as ignored or sent again.
+    5. Check that a claim into a bridge position that closed 0.2 USDC overdrawn records the whole Safe balance.
+    """
+    # 1. Create a fund with its reserve on Arbitrum, 100 USDC bridged to HyperEVM and the 0.50 USDC spot float.
+    hub_usdc = AssetIdentifier(ChainId.arbitrum.value, "0x" + "aa" * 20, "USDC", 6)
+    satellite_usdc = AssetIdentifier(ChainId.hyperliquid.value, "0x" + "bb" * 20, "USDC", 6)
+    bridge = TradingPairIdentifier(
+        satellite_usdc, hub_usdc, "0x" + "20" * 20, "0x" + "01" * 20,
+        internal_id=1, internal_exchange_id=1, fee=0, kind=TradingPairKind.cctp_bridge,
+        other_data={"bridge_protocol": "cctp"},
+    )
+    state = State()
+    state.portfolio.initialise_reserves(hub_usdc, reserve_token_price=1.0)
+    reserve = state.portfolio.get_default_reserve_position()
+    reserve.quantity = Decimal(1000)
+    _, trade, _ = state.create_trade(NOW, bridge, None, Decimal(100), 1.0, TradeType.rebalance, hub_usdc, 1.0)
+    state.start_execution(NOW, trade)
+    state.mark_broadcasted(NOW, trade)
+    state.mark_trade_success(
+        NOW, trade, executed_price=1.0, executed_amount=Decimal(100), executed_reserve=Decimal(100),
+        lp_fees=0.0, native_token_price=1.0,
+    )
+    live_balances = {
+        "evm_usdc": Decimal(100),
+        "spot_total": Decimal("0.50"),
+        "spot_free": Decimal("0.50"),
+        "perp_withdrawable": Decimal(0),
+        "perp_position_count": 0,
+    }
+    context = _make_context(state, live_balances)
+    ignored = _make_equity(vault_address=OTHER_VAULT_ADDRESS, equity=Decimal("6.50"))
+    _patch_live_reads(monkeypatch, live_balances, [ignored, _make_equity(equity=Decimal("6.50"))])
+    _patch_execution(monkeypatch, live_balances, context)
+    move_funds = context.hot_wallet.transact_and_broadcast_with_contract.side_effect
+    monkeypatch.setattr(
+        hypercore_dust_claim,
+        "build_hypercore_withdraw_from_vault_call",
+        lambda vault, vault_address, hypercore_usdc_amount: (
+            "ignored" if vault_address == Web3.to_checksum_address(OTHER_VAULT_ADDRESS) else "vault_to_perp",
+            hypercore_usdc_amount,
+        ),
+    )
+    context.hot_wallet.transact_and_broadcast_with_contract.side_effect = lambda call, gas_limit: HexBytes("0x04") if call[0] == "ignored" else move_funds(call, gas_limit)
+    monkeypatch.setattr(hypercore_dust_claim._wait_for_perp_withdrawable_balance, "__defaults__", (0, 0))
+    monkeypatch.setattr(hypercore_dust_claim, "fetch_user_vault_equity", lambda *args, **kwargs: _make_equity(vault_address=OTHER_VAULT_ADDRESS, equity=Decimal("6.49")))
+    ledger = []
+    monkeypatch.setattr(hypercore_dust_claim, "fetch_vault_withdrawals_since", lambda *args: ledger)
+    monkeypatch.setattr(hypercore_dust_claim, "load_cleanup_context", lambda **kwargs: context)
+    monkeypatch.setattr(hypercore_dust_claim, "backup_state", lambda *args, **kwargs: (context.store, context.state))
+
+    # 2. Claim two vaults, of which HyperCore silently ignores the first withdrawal.
+    report = hypercore_dust_claim.run_hypercore_dust_claim(
+        state_file=Path("state.json"),
+        strategy_file=Path("strategy.py"),
+        private_key="0x123",
+        json_rpc_hyperliquid="https://rpc.hyperliquid.xyz/evm",
+        vault_address="0x1",
+        vault_adapter_address="0x2",
+        auto_approve=True,
+        unit_testing=True,
+    )
+
+    # 3. Check that the other claim is credited once to the bridge position and not to the reserve.
+    assert [c.status for c in report.skipped_candidates] == ["rejected_by_hypercore"]
+    claim, = report.executed_claims
+    assert claim.reserve_delta == pytest.approx(Decimal(5))
+    bridge_position = state.portfolio.get_bridge_position_for_chain(999)
+    event, = bridge_position.balance_updates.values()
+    assert event.position_id == bridge_position.position_id
+    assert event.chain_id == 999
+    assert bridge_position.get_available_bridge_capital() == pytest.approx(Decimal(105))
+    assert reserve.quantity == 900
+    assert not reserve.balance_updates
+
+    # 4. Check that a withdrawal in HyperCore's ledger is never treated as ignored or sent again.
+    ledger.append({"type": "vaultWithdraw"})
+    context.hot_wallet.transact_and_broadcast_with_contract.reset_mock()
+    with pytest.raises(AssertionError, match="Timed out"):
+        hypercore_dust_claim.execute_hypercore_dust_claim(context, report.skipped_candidates[0])
+    context.hot_wallet.transact_and_broadcast_with_contract.assert_called_once()
+
+    # 5. Check that a claim into a bridge position that closed 0.2 USDC overdrawn records the whole Safe balance.
+    _, trade, _ = state.create_trade(NOW, bridge, -bridge_position.get_available_bridge_capital(), None, 1.0, TradeType.rebalance, hub_usdc, 1.0, closing=True)
+    state.start_execution(NOW, trade)
+    state.mark_broadcasted(NOW, trade)
+    state.mark_trade_success(
+        NOW, trade, executed_price=1.0, executed_amount=trade.planned_quantity, executed_reserve=trade.planned_reserve,
+        lp_fees=0.0, native_token_price=1.0,
+    )
+    assert bridge_position.is_closed()
+    bridge_position.bridge_capital_allocated += Decimal("0.2")
+    live_balances["evm_usdc"] = Decimal(0)
+    result = hypercore_dust_claim.execute_hypercore_dust_claim(context, claim.candidate)
+    assert bridge_position.is_open()
+    assert result.reserve_delta == live_balances["evm_usdc"] > Decimal("4.9")
+    assert bridge_position.get_available_bridge_capital() == pytest.approx(live_balances["evm_usdc"])
 
 
 def test_claim_hypercore_vault_dust_safety_guards_and_cli_registration(

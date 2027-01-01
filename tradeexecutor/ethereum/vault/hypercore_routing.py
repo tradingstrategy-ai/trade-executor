@@ -163,6 +163,7 @@ from tradeexecutor.strategy.dust import (
     HYPERCORE_WITHDRAWAL_SAFETY_MARGIN_FLOOR,
     HYPERCORE_SMALL_POSITION_CLEANUP_CLOSE_EPSILON,
     HYPERCORE_SMALL_POSITION_CLEANUP_PENDING_REDEEM,
+    get_hypercore_full_close_remainder,
     get_hypercore_withdrawal_safety_margin,
 )
 from tradingstrategy.pair import PandasPairUniverse
@@ -1124,10 +1125,7 @@ class HypercoreVaultRouting(RoutingModel):
                     "USDC is required to verify every withdrawal phase"
                 )
             return HYPERCORE_SMALL_POSITION_CLEANUP_INITIAL_SAFETY_MARGIN_RAW
-        return max(
-            usdc_to_raw(get_hypercore_withdrawal_safety_margin(raw_to_usdc(available_raw))),
-            HYPERCORE_FULL_CLOSE_MIN_REMAINDER_RAW,
-        )
+        return usdc_to_raw(get_hypercore_full_close_remainder(raw_to_usdc(available_raw)))
 
     def _get_withdrawal_cap_drift_tolerance_raw(
         self,
@@ -3707,8 +3705,9 @@ class HypercoreVaultRouting(RoutingModel):
         if executed_reserve < planned_reserve:
             refund_amount = planned_reserve - executed_reserve
             # Bridge-funded trades: return capital to the bridge position,
-            # not to home-chain reserves.
-            bridge_position = state.portfolio.get_bridge_position_for_chain(trade.pair.chain_id)
+            # not to home-chain reserves. The bridge is keyed by HyperEVM, not
+            # by the pair's HyperCore dataset chain.
+            bridge_position = state.portfolio.get_bridge_position_for_chain(trade.pair.get_funding_chain_id())
             if bridge_position is not None:
                 bridge_position.adjust_bridge_capital_allocated(-refund_amount)
                 logger.info(

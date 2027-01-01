@@ -27,6 +27,7 @@ from eth_defi.hyperliquid.session import (
     create_hyperliquid_session,
 )
 from eth_defi.provider.broken_provider import get_almost_latest_block_number
+from tradingstrategy.chain import ChainId
 from web3 import Web3
 
 from tradeexecutor.ethereum.vault import hypercore_transit_recovery, hypercore_vault
@@ -63,6 +64,8 @@ from ..log import setup_logging
 from ...ethereum.enzyme.tx import EnzymeTransactionBuilder
 from ...ethereum.enzyme.vault import EnzymeVaultSyncModel
 from ...ethereum.hot_wallet_sync_model import HotWalletSyncModel
+from ...ethereum.lagoon.custody import resolve_hypercore_custody
+from ...ethereum.lagoon.execution import LagoonExecution
 from ...ethereum.lagoon.vault import LagoonVaultSyncModel
 from ...ethereum.tx import HotWalletTransactionBuilder
 from ...ethereum.vault.hypercore_small_position_cleanup import (
@@ -72,7 +75,7 @@ from ...ethereum.vault.hypercore_small_position_cleanup import (
 )
 from ...state.repair import close_hypercore_dust_positions
 from ...state.position import TradingPosition
-from ...state.identifier import TradingPairIdentifier
+from ...state.identifier import AssetIdentifier, TradingPairIdentifier
 from ...state.state import State, UncleanState
 from ...state.valuation import ValuationUpdate
 from ...state.trade import (
@@ -87,6 +90,7 @@ from ...state.trade import (
 from ...strategy.bootstrap import make_factory_from_strategy_mod
 from ...strategy.account_correction import calculate_account_corrections
 from ...strategy.description import StrategyExecutionDescription
+from ...strategy.dust import HYPERCORE_ACCEPTED_RESIDUAL_USD
 from ...strategy.execution_context import ExecutionContext, ExecutionMode
 from ...strategy.default_routing_options import TradeRouting
 from ...strategy.execution_model import AssetManagementMode
@@ -537,7 +541,8 @@ def _recover_hypercore_transit_balances(
     state,
     skip_hypercore_transit_recovery: bool,
     dry_run: bool,
-) -> list[str]:
+    execution_model: LagoonExecution | None = None,
+) -> tuple[list[str], AssetIdentifier | None]:
     """Plan or recover Safe-level HyperCore spot/perp USDC before correction.
 
     HyperAI trade #1486 (Citadel, 2026-07-30; PR #1593) is the reason this runs before
@@ -557,18 +562,32 @@ def _recover_hypercore_transit_balances(
     moved from perp to spot; it leaves only HyperCore's mandatory bridge-fee
     margin when the pre-existing spot balance cannot cover it. This prevents
     the #1486 amount being reduced by unrelated pre-existing spot dust.
+
+    A failed transfer of at most
+    :py:data:`~tradeexecutor.strategy.dust.HYPERCORE_ACCEPTED_RESIDUAL_USD` is
+    logged and left for the next run: dust must not block the corrections that
+    follow. A larger failure still stops the command.
+
+    :param execution_model:
+        Supplies the satellite Safe and its signer when the Lagoon vault is not
+        on HyperEVM.
+    :return:
+        Planned or executed action kinds, and the USDC asset whose Safe balance
+        the transfers changed. The asset is ``None`` when nothing was sent.
+        The caller must compare it exactly, because recovered dust is smaller
+        than the normal account check tolerance.
     """
     if not asset_management_mode.is_vault():
-        return []
+        return [], None
 
     if not _has_hypercore_vault_positions(state):
-        return []
+        return [], None
 
     if skip_hypercore_transit_recovery:
         logger.info(
             "Skipping HyperCore transit recovery although HyperCore vault positions exist"
         )
-        return []
+        return [], None
 
     if not isinstance(sync_model, LagoonVaultSyncModel):
         raise RuntimeError(
@@ -576,11 +595,11 @@ def _recover_hypercore_transit_balances(
             f"is only implemented for Lagoon vaults. Got sync model {type(sync_model)}."
         )
 
-    is_testnet = web3.eth.chain_id == 998
-    api_url = HYPERLIQUID_TESTNET_API_URL if is_testnet else HYPERLIQUID_API_URL
+    custody = resolve_hypercore_custody(web3, sync_model.vault, getattr(execution_model, "satellite_vaults", {}))
+    api_url = HYPERLIQUID_TESTNET_API_URL if custody.chain_id == 998 else HYPERLIQUID_API_URL
     session = create_hyperliquid_session(api_url=api_url)
-    safe_address = sync_model.get_token_storage_address()
-    reserve_token = sync_model.vault.underlying_token
+    safe_address = custody.safe.safe_address
+    usdc = custody.usdc
 
     logger.info(
         "HyperCore vault positions detected; checking Safe-level HyperCore transit balances for %s",
@@ -589,12 +608,12 @@ def _recover_hypercore_transit_balances(
     snapshot = hypercore_transit_recovery.fetch_hypercore_transit_balances(
         session=session,
         safe_address=safe_address,
-        reserve_token=reserve_token,
+        reserve_token=usdc,
     )
     actions = hypercore_transit_recovery.plan_hypercore_transit_recovery_actions(snapshot)
     if not actions:
         logger.info("No HyperCore spot/perp transit balances need recovery")
-        return []
+        return [], None
 
     for action in actions:
         logger.info(
@@ -608,13 +627,15 @@ def _recover_hypercore_transit_balances(
         # This is intentionally after the live snapshot and action planner.
         # Before this change, correct-accounts --dry-run skipped the exact
         # perp->spot->EVM plan that would have made the #1486 recovery visible.
+        for action in actions:
+            hypercore_transit_recovery.build_hypercore_transit_recovery_call(custody.safe, usdc, action.action_kind, action.amount)
         logger.warning(
             "Dry run: HyperCore transit recovery would broadcast %s for Safe %s; "
             "no transaction is signed, broadcast, or persisted.",
             ", ".join(action.action_kind for action in actions),
             safe_address,
         )
-        return [action.action_kind for action in actions]
+        return [action.action_kind for action in actions], None
 
     if hot_wallet is None:
         raise RuntimeError(
@@ -622,20 +643,41 @@ def _recover_hypercore_transit_balances(
             "but no hot wallet/private key is configured for broadcasting Safe transactions."
         )
 
-    hot_wallet.sync_nonce(web3)
-    executed_action_kinds = hypercore_transit_recovery.execute_hypercore_transit_recovery_actions(
-        web3=web3,
-        hot_wallet=hot_wallet,
-        lagoon_vault=sync_model.vault,
-        session=session,
-        reserve_token=reserve_token,
-        actions=actions,
-    )
+    if custody.web3 is web3:
+        hot_wallet.sync_nonce(web3)
+    else:
+        # Each chain has its own nonce sequence and one registered wallet
+        hot_wallet = execution_model.web3config.get_hot_wallet(ChainId(custody.chain_id))
+    recovered_asset = AssetIdentifier(custody.chain_id, usdc.address, usdc.symbol, usdc.decimals)
+    completed: list[str] = []
+    try:
+        executed_action_kinds = hypercore_transit_recovery.execute_hypercore_transit_recovery_actions(
+            web3=custody.web3,
+            hot_wallet=hot_wallet,
+            lagoon_vault=custody.safe,
+            session=session,
+            reserve_token=usdc,
+            actions=actions,
+            on_completed=lambda action_kind, tx_hash: completed.append(action_kind),
+        )
+    except Exception as e:
+        # Every recovered dollar ends with a spot-to-EVM transfer
+        amount = sum(action.amount for action in actions[len(completed):] if action.action_kind == "spot_to_evm")
+        if amount > HYPERCORE_ACCEPTED_RESIDUAL_USD:
+            raise
+        logger.warning(
+            "HyperCore transit recovery of %s USDC failed; leaving this dust for the next run: %s",
+            amount,
+            # Provider errors can contain authenticated URLs
+            e if isinstance(e, AssertionError) else type(e).__name__,
+        )
+        executed_action_kinds = completed
     logger.info(
         "HyperCore transit recovery completed: %s",
-        ", ".join(executed_action_kinds),
+        ", ".join(executed_action_kinds) or "no transfers",
     )
-    return executed_action_kinds
+    # Compare exactly after a failure too: the transfer may have been sent
+    return executed_action_kinds, recovered_asset
 
 
 def _refuse_pending_routed_trades(state: State) -> None:
@@ -1313,6 +1355,7 @@ def correct_accounts(
     # the first irreversible action after a coherence failure.
     preflight_state_for_account_correction(state, allow_at_risk_hypercore_deposit=incident is not None, allow_at_risk_hypercore_withdrawal=withdrawal is not None)
 
+    recovered_asset: AssetIdentifier | None = None
     if withdrawal:
         recover_partial_withdrawal(withdrawal, state, store, sync_model, web3, hot_wallet, dry_run)
         if dry_run:
@@ -1327,7 +1370,7 @@ def correct_accounts(
     else:
         if incident and skip_hypercore_transit_recovery:
             raise RuntimeError("Cannot skip transit recovery for an at-risk HyperCore deposit")
-        _recover_hypercore_transit_balances(
+        _, recovered_asset = _recover_hypercore_transit_balances(
             asset_management_mode=asset_management_mode,
             sync_model=sync_model,
             web3=web3,
@@ -1335,6 +1378,7 @@ def correct_accounts(
             state=state,
             skip_hypercore_transit_recovery=skip_hypercore_transit_recovery,
             dry_run=dry_run,
+            execution_model=execution_model,
         )
 
     if incident and not dry_run:
@@ -1419,6 +1463,7 @@ def correct_accounts(
             # The proven pre-existing transit cash must be booked even when
             # small relative to the Safe reserve after the sale credit.
             relative_epsilon=0.0 if withdrawal else None,
+            exact_assets={recovered_asset} if recovered_asset else None,
             block_identifier=block_number,
         )
         corrections = list(corrections)
@@ -1454,7 +1499,7 @@ def correct_accounts(
         web3config.close()
         return
 
-    if any(c.position is None or c.position.is_closed() for c in corrections if not c.reserve_asset):
+    if any(c.position is None or (c.position.is_closed() and not c.position.pair.is_cctp_bridge()) for c in corrections if not c.reserve_asset):
         # Reconstruction needs an actual vault quote. Ordinary cash correction
         # does not, so avoid constructing routing/signing state for inspection.
         ensure_routing_setup()

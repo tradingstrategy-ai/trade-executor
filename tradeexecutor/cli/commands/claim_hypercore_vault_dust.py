@@ -12,7 +12,7 @@ from typer import Option
 from . import shared_options
 from .app import app
 from tradeexecutor.cli.state_lock import with_state_lock
-from ..bootstrap import prepare_executor_id
+from ..bootstrap import prepare_executor_id, resolve_deployment_file
 from ...ethereum.vault.hypercore_dust_claim import (
     DEFAULT_MAX_CLAIM_USDC,
     run_hypercore_dust_claim,
@@ -48,6 +48,14 @@ def claim_hypercore_vault_dust(
     use_hypersync: bool = shared_options.use_hypersync,
 ):
     """Claim live Hypercore vault dust that is not represented in state.
+
+    Works for a Lagoon vault on HyperEVM and for a vault on another chain that
+    reaches HyperCore through a satellite Safe. Claimed USDC is credited to the
+    reserve in the first case and to the CCTP bridge position in the second. Run
+    ``correct-accounts`` first, so that spot and perp USDC is already returned.
+
+    Vaults that cannot be claimed now are logged and skipped. A claim whose
+    outcome is uncertain stops the command.
 
     A writing invocation exclusively owns the state file through cleanup. If
     another writer owns it, the command exits with status 1 before loading state or
@@ -98,4 +106,6 @@ def claim_hypercore_vault_dust(
         unit_testing=unit_testing,
         log_level=log_level or "info",
         hypersync_api_key=hypersync_api_key if use_hypersync else None,
+        rpc_kwargs=rpc_kwargs,
+        deployment_file=resolve_deployment_file(id, state_file),
     )

@@ -1,4 +1,4 @@
-"""Claim untracked Hypercore vault dust back to Lagoon reserves.
+"""Claim untracked Hypercore vault dust back to the HyperEVM Safe.
 
 ``MINIMUM_VAULT_DEPOSIT`` is enforced by the deposit encoder. The withdrawal
 encoder has no equivalent client-side check, so this command attempts amounts
@@ -33,20 +33,25 @@ from hexbytes import HexBytes
 from tabulate import tabulate
 from web3 import Web3
 
+from tradeexecutor.cli.account_check import pending_account_trades
 from tradeexecutor.cli.bootstrap import backup_state
+from tradeexecutor.ethereum.lagoon.custody import HYPEREVM_CHAIN_IDS
 from tradeexecutor.ethereum.vault.hypercore_routing import (
     HYPERCORE_FOLLOW_UP_PHASE_TOLERANCE_RAW,
     HYPERCORE_MULTICALL_GAS,
     HYPERCORE_WITHDRAWAL_PHASE1_RETRY_ATTEMPTS,
     raw_to_usdc,
     usdc_to_raw,
+    vault_kept_requested_funds,
 )
 from tradeexecutor.ethereum.vault.hypercore_transit_recovery import (
     BALANCE_TIMEOUT,
     BALANCE_TOLERANCE,
     CLEANUP_WAIT_RELATIVE_TOLERANCE,
+    HYPERCORE_TRANSIT_RECOVERY_DUST_USDC,
     get_spot_usdc_balances,
 )
+from tradeexecutor.ethereum.vault.hypercore_withdrawal_recovery import fetch_vault_withdrawals_since
 from tradeexecutor.ethereum.vault.hyperliquid_cleanup import (
     HyperliquidCleanupContext,
     load_cleanup_context,
@@ -56,6 +61,10 @@ from tradeexecutor.state.balance_update import (
     BalanceUpdateCause,
     BalanceUpdatePositionType,
 )
+from tradeexecutor.state.identifier import normalise_custody_chain_id
+from tradeexecutor.state.position import TradingPosition
+from tradeexecutor.state.reserve import ReservePosition
+from tradeexecutor.state.state import State
 from tradeexecutor.state.sync import BalanceEventRef
 from tradeexecutor.strategy.dust import get_hypercore_withdrawal_safety_margin
 from tradeexecutor.utils.blockchain import get_block_timestamp
@@ -66,6 +75,10 @@ logger = logging.getLogger(__name__)
 HYPERCORE_DUST_CLAIM_NOTE = "Hypercore dust claim"
 DEFAULT_MAX_CLAIM_USDC = Decimal("25")
 POLL_INTERVAL = 2.0
+
+
+class HypercoreDustClaimRejected(Exception):
+    """HyperCore ignored a withdrawal: neither vault equity nor perp USDC moved."""
 
 
 @dataclass(slots=True)
@@ -121,6 +134,26 @@ class HypercoreDustClaimReport:
     executed_claims: list[HypercoreDustClaimResult]
     skipped_candidates: list[HypercoreDustCandidate]
     state_saved: bool
+
+
+def _get_claim_cash_position(state: State) -> ReservePosition | TradingPosition | None:
+    """Find the state record of the HyperEVM Safe's USDC, where claims arrive.
+
+    :return:
+        The reserve when the fund's reserve is on HyperEVM, otherwise the CCTP
+        bridge position to HyperEVM. It can be closed, if an earlier bridge-back
+        took all free cash. ``None`` if the state has neither.
+    """
+    if not state.portfolio.reserves:
+        return None
+    reserve_position = state.portfolio.get_default_reserve_position()
+    if normalise_custody_chain_id(reserve_position.asset.chain_id) in HYPEREVM_CHAIN_IDS:
+        return reserve_position
+    for chain_id in HYPEREVM_CHAIN_IDS:
+        bridge_position = state.portfolio.get_bridge_position_for_chain(chain_id) or state.portfolio.get_closed_bridge_position_for_chain(chain_id)
+        if bridge_position is not None:
+            return bridge_position
+    return None
 
 
 def _normalise_vault_address(address: str) -> str:
@@ -201,9 +234,11 @@ def _classify_candidate(
             reason="Safe has active HyperCore perp positions; manual review required",
         )
 
+    # Transit recovery in correct-accounts leaves this float on purpose
+    accepted_float = HYPERCORE_TRANSIT_RECOVERY_DUST_USDC + BALANCE_TOLERANCE
     if (
-        snapshot.perp_withdrawable > BALANCE_TOLERANCE
-        or snapshot.spot_free_usdc > BALANCE_TOLERANCE
+        snapshot.perp_withdrawable > accepted_float
+        or snapshot.spot_free_usdc > accepted_float
     ):
         return HypercoreDustCandidate(
             vault_address=vault_address,
@@ -214,7 +249,7 @@ def _classify_candidate(
             safe_raw_claim_amount=0,
             estimated_reserve_increase=Decimal(0),
             status="preexisting_hypercore_balances",
-            reason="Safe already has HyperCore spot or perp USDC; run clean-up or review manually first",
+            reason="Safe already has HyperCore spot or perp USDC; run correct-accounts first",
         )
 
     if equity.equity <= 0:
@@ -230,7 +265,7 @@ def _classify_candidate(
             reason="Live vault equity is not positive",
         )
 
-    if not context.state.portfolio.reserves:
+    if _get_claim_cash_position(context.state) is None:
         return HypercoreDustCandidate(
             vault_address=vault_address,
             vault_name="unknown",
@@ -240,7 +275,7 @@ def _classify_candidate(
             safe_raw_claim_amount=0,
             estimated_reserve_increase=Decimal(0),
             status="stale_state_risk",
-            reason="State has no reserve position for recording a dust claim",
+            reason="State has no HyperEVM reserve or bridge position for recording a dust claim",
         )
 
     try:
@@ -537,6 +572,34 @@ def _get_phase1_noop_retry_raw(
     return retry_raw
 
 
+def _is_claim_ignored(
+    context: HyperliquidCleanupContext,
+    candidate: HypercoreDustCandidate,
+    requested_raw: int,
+    baseline_perp: Decimal,
+    fresh_equity: UserVaultEquity | None,
+    started_at: datetime.datetime,
+) -> bool:
+    """Tell a withdrawal that HyperCore ignored from one with an unknown outcome.
+
+    HyperCore accepts the EVM transaction and then silently drops a withdrawal
+    it does not like, such as one leaving under its 5 USDC minimum. This needs
+    the same evidence as ``repair`` does for a rejected sale: the vault kept the
+    equity and HyperCore's ledger has no withdrawal. An equity reading alone can
+    hide a payout behind a price gain. Without this evidence a second withdrawal
+    could pay out twice.
+
+    :return:
+        True if equity, perp and ledger agree that nothing moved.
+    """
+    if fresh_equity is None or not vault_kept_requested_funds(candidate.equity, fresh_equity.equity, requested_raw):
+        return False
+    safe_address = context.lagoon_vault.safe_address
+    perp_state = fetch_perp_clearinghouse_state(context.session, user=safe_address)
+    withdrawals = fetch_vault_withdrawals_since(safe_address, candidate.vault_address, started_at, context.session.api_url)
+    return withdrawals == [] and abs(perp_state.withdrawable - baseline_perp) <= BALANCE_TOLERANCE
+
+
 def _get_block_timestamp(
     context: HyperliquidCleanupContext, receipt: dict
 ) -> datetime.datetime:
@@ -551,39 +614,56 @@ def _get_block_timestamp(
         return native_datetime_utc_now()
 
 
-def _record_reserve_balance_update(
+def _record_claim_balance_update(
     context: HyperliquidCleanupContext,
     *,
     reserve_delta: Decimal,
+    baseline_balance: Decimal,
     tx_hash: str,
     receipt: dict,
 ) -> BalanceUpdate:
-    """Record a reserve correction event for claimed Hypercore dust."""
-    reserve_position = context.state.portfolio.get_default_reserve_position()
-    old_balance = reserve_position.quantity
+    """Credit claimed Hypercore dust to the cash of the chain where it arrived.
+
+    :param reserve_delta: USDC that the claim added to the Safe.
+    :param baseline_balance: Safe's USDC balance before the claim.
+    """
+    cash_position = _get_claim_cash_position(context.state)
+    assert cash_position is not None, "No HyperEVM cash position; the candidate should not have been claimable"
+    is_reserve = isinstance(cash_position, ReservePosition)
+    if not is_reserve and cash_position.is_closed():
+        context.state.portfolio.reopen_closed_bridge_position_for_chain(
+            cash_position.pair.get_destination_chain_id(),
+            native_datetime_utc_now(),
+        )
+        # A bridge can close overdrawn, which would hide a part of the claim
+        reserve_delta += baseline_balance - cash_position.get_available_bridge_capital()
+    asset = cash_position.asset if is_reserve else cash_position.pair.base
+    old_balance = cash_position.quantity if is_reserve else cash_position.get_available_bridge_capital()
     event_id = context.state.portfolio.next_balance_update_id
     context.state.portfolio.next_balance_update_id += 1
     block_number = receipt.get("blockNumber")
     evt = BalanceUpdate(
         balance_update_id=event_id,
-        position_type=BalanceUpdatePositionType.reserve,
+        position_type=BalanceUpdatePositionType.reserve if is_reserve else BalanceUpdatePositionType.open_position,
         cause=BalanceUpdateCause.correction,
-        asset=reserve_position.asset,
+        asset=asset,
         block_mined_at=_get_block_timestamp(context, receipt),
         strategy_cycle_included_at=native_datetime_utc_now(),
-        chain_id=reserve_position.asset.chain_id,
+        chain_id=asset.chain_id,
         quantity=reserve_delta,
         old_balance=old_balance,
         usd_value=float(reserve_delta),
         owner_address=context.lagoon_vault.safe_address,
         tx_hash=tx_hash,
         log_index=None,
-        position_id=None,
+        position_id=None if is_reserve else cash_position.position_id,
         notes=HYPERCORE_DUST_CLAIM_NOTE,
         block_number=block_number,
     )
-    reserve_position.quantity += reserve_delta
-    reserve_position.balance_updates[evt.balance_update_id] = evt
+    if is_reserve:
+        cash_position.quantity += reserve_delta
+    # A trading position derives its quantity from these events
+    cash_position.balance_updates[evt.balance_update_id] = evt
     context.state.sync.accounting.balance_update_refs.append(
         BalanceEventRef.from_balance_update_event(evt)
     )
@@ -603,54 +683,47 @@ def execute_hypercore_dust_claim(
     baseline_spot = baseline_snapshot.spot_free_usdc
     baseline_evm = baseline_snapshot.evm_usdc_balance
     expected_raw = candidate.safe_raw_claim_amount
+    # HyperCore's clock can differ slightly from ours
+    started_at = native_datetime_utc_now() - datetime.timedelta(minutes=1)
 
-    phase1_fn = build_hypercore_withdraw_from_vault_call(
-        context.lagoon_vault,
-        vault_address=candidate.vault_address,
-        hypercore_usdc_amount=expected_raw,
-    )
-    phase1_tx_hash, _phase1_receipt = _broadcast_bound_call(context, phase1_fn)
-    try:
-        _wait_for_perp_withdrawable_balance(
-            context.session,
-            safe_address,
-            baseline_balance=baseline_perp,
-            expected_increase_raw=expected_raw,
-        )
-    except AssertionError:
-        fresh_equity = fetch_user_vault_equity(
-            context.session,
-            user=safe_address,
-            vault_address=candidate.vault_address,
-            bypass_cache=True,
-        )
-        retry_raw = None
-        if fresh_equity is not None:
-            retry_raw = _get_phase1_noop_retry_raw(fresh_equity.equity, expected_raw)
-
-        if retry_raw is None or HYPERCORE_WITHDRAWAL_PHASE1_RETRY_ATTEMPTS <= 0:
-            raise
-
-        logger.warning(
-            "Retrying Hypercore dust claim phase 1 for vault %s with %s raw USDC",
-            candidate.vault_address,
-            retry_raw,
-        )
-        expected_raw = retry_raw
-        phase1_retry_fn = build_hypercore_withdraw_from_vault_call(
+    for attempts_left in reversed(range(HYPERCORE_WITHDRAWAL_PHASE1_RETRY_ATTEMPTS + 1)):
+        phase1_fn = build_hypercore_withdraw_from_vault_call(
             context.lagoon_vault,
             vault_address=candidate.vault_address,
             hypercore_usdc_amount=expected_raw,
         )
-        phase1_tx_hash, _phase1_receipt = _broadcast_bound_call(
-            context, phase1_retry_fn
-        )
-        _wait_for_perp_withdrawable_balance(
-            context.session,
-            safe_address,
-            baseline_balance=baseline_perp,
-            expected_increase_raw=expected_raw,
-        )
+        phase1_tx_hash, _phase1_receipt = _broadcast_bound_call(context, phase1_fn)
+        try:
+            _wait_for_perp_withdrawable_balance(
+                context.session,
+                safe_address,
+                baseline_balance=baseline_perp,
+                expected_increase_raw=expected_raw,
+            )
+            break
+        except AssertionError:
+            fresh_equity = fetch_user_vault_equity(
+                context.session,
+                user=safe_address,
+                vault_address=candidate.vault_address,
+                bypass_cache=True,
+            )
+            if not _is_claim_ignored(context, candidate, expected_raw, baseline_perp, fresh_equity, started_at):
+                raise
+
+            retry_raw = _get_phase1_noop_retry_raw(fresh_equity.equity, expected_raw)
+            if retry_raw is None or attempts_left == 0:
+                raise HypercoreDustClaimRejected(
+                    f"HyperCore did not execute the {raw_to_usdc(expected_raw)} USDC withdrawal from vault "
+                    f"{candidate.vault_address}; equity is still {fresh_equity.equity} USDC"
+                )
+
+            logger.warning(
+                "Retrying Hypercore dust claim phase 1 for vault %s with %s raw USDC",
+                candidate.vault_address,
+                retry_raw,
+            )
+            expected_raw = retry_raw
 
     phase2_fn = build_hypercore_transfer_usd_class_call(
         context.lagoon_vault,
@@ -687,9 +760,10 @@ def execute_hypercore_dust_claim(
         baseline_balance=baseline_evm,
         expected_increase=phase3_amount,
     )
-    evt = _record_reserve_balance_update(
+    evt = _record_claim_balance_update(
         context,
         reserve_delta=reserve_delta,
+        baseline_balance=baseline_evm,
         tx_hash=phase3_tx_hash,
         receipt=phase3_receipt,
     )
@@ -734,8 +808,15 @@ def run_hypercore_dust_claim(
     unit_testing: bool = False,
     log_level: str = "info",
     hypersync_api_key: str | None = None,
+    rpc_kwargs: dict | None = None,
+    deployment_file: Path | None = None,
 ) -> HypercoreDustClaimReport:
-    """Run the Hypercore vault dust claim flow."""
+    """Run the Hypercore vault dust claim flow.
+
+    See :py:func:`~tradeexecutor.ethereum.vault.hyperliquid_cleanup.load_cleanup_context`
+    for ``rpc_kwargs`` and ``deployment_file``, which a vault with a HyperEVM
+    satellite Safe needs.
+    """
     context = load_cleanup_context(
         state_file=state_file,
         strategy_file=strategy_file,
@@ -749,6 +830,8 @@ def run_hypercore_dust_claim(
         unit_testing=unit_testing,
         log_level=log_level,
         hypersync_api_key=hypersync_api_key,
+        rpc_kwargs=rpc_kwargs,
+        deployment_file=deployment_file,
     )
     candidates = discover_hypercore_dust_candidates(
         context, max_claim_usdc=max_claim_usdc
@@ -789,6 +872,11 @@ def run_hypercore_dust_claim(
             state_saved=False,
         )
 
+    pending = [trade.trade_id for trade in pending_account_trades(context.state)]
+    if pending:
+        # Their USDC could arrive during a claim and be credited twice
+        raise RuntimeError(f"Refusing Hypercore dust claim while trades {pending} are pending; run repair first")
+
     _confirm_claims(auto_approve=auto_approve or unit_testing)
 
     backed_up = False
@@ -821,7 +909,13 @@ def run_hypercore_dust_claim(
             )
             backed_up = True
 
-        executed_claims.append(execute_hypercore_dust_claim(context, refreshed))
+        try:
+            executed_claims.append(execute_hypercore_dust_claim(context, refreshed))
+        except HypercoreDustClaimRejected as e:
+            logger.warning("Skipping Hypercore dust claim: %s", e)
+            refreshed.status = "rejected_by_hypercore"
+            refreshed.reason = str(e)
+            skipped_candidates.append(refreshed)
 
     skipped_candidates.extend(
         candidate for candidate in candidates if not candidate.is_claimable
