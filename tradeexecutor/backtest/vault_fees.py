@@ -73,6 +73,10 @@ def remaining_basis(position: TradingPosition, timestamp: datetime.datetime) -> 
     basis proportionally. Pending requests leave basis intact until settlement,
     so the existing ledger also supports quotes and restart without another balance.
 
+    Trades that moved no shares are skipped. ``repair`` marks a cancelled trade
+    as executed, but leaves its price empty because nothing was traded. A buy
+    that did add shares must have a price, and still fails without one.
+
     :param position:
         Position with its complete successful acquisition/reduction ledger.
     :param timestamp:
@@ -84,6 +88,9 @@ def remaining_basis(position: TradingPosition, timestamp: datetime.datetime) -> 
     quantity = principal = exposure = Decimal(0)
     for trade in sorted(position.get_successful_trades(), key=lambda t: t.executed_at):
         shares = abs(trade.get_position_quantity())
+        if shares == 0:
+            # A repaired trade, or the counter-trade that repair added for it
+            continue
         if trade.is_buy():
             # executed_price includes an entry charge; mid-price is the invested share value.
             price = trade.executed_price / (1 + (trade.pair.base.get_buy_tax() or 0))

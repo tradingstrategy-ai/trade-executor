@@ -1,3 +1,4 @@
+- Ignore repaired trades when estimating vault withdrawal fees. Selling a HyperCore position that held a repaired purchase stopped the DeFi Ecosystem executor on 1 January (2027-01-01).
 - Size Lighter pool purchases 0.5% below their budget and record the share values used. Skip a purchase Lighter refuses for lack of collateral instead of halting, keep its USDC as idle collateral, and resolve a saved refusal with `repair` or `correct-accounts`. Include idle Lighter collateral in the `total_equity` statistic (2026-12-29).
 - Check the exact Morpho V2 redemption before using its proceeds in a rebalance. Its advisory zero share limit no longer pins the position at allocation time (2026-12-26).
 - Check the amount of live EVM cash sweeps before planning vault deposits and omit provider error text from unknown guard verdicts (2026-12-28).
