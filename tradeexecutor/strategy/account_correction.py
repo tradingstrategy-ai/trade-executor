@@ -280,7 +280,7 @@ def calculate_total_assets(portfolio: Portfolio) -> Dict[AssetIdentifier, Decima
 
 
 def calculate_account_corrections(
-    pair_universe: PandasPairUniverse,
+    pair_universe: PandasPairUniverse | None,
     reserve_assets: Collection[AssetIdentifier],
     state: State,
     sync_model: SyncModel,
@@ -294,6 +294,7 @@ def calculate_account_corrections(
 
     :param pair_universe:
         Trading pairs whose known assets can be checked.
+        ``None`` checks only the assets recorded in the state.
 
     :param reserve_assets:
         Configured reserve assets.
@@ -334,7 +335,7 @@ def calculate_account_corrections(
         Yield one entry per token in positions.
     """
 
-    assert isinstance(pair_universe, PandasPairUniverse)
+    assert pair_universe is None or isinstance(pair_universe, PandasPairUniverse)
     assert isinstance(state, State)
     assert len(state.portfolio.reserves) > 0, "No reserve positions. Did you run init for the strategy?"
 

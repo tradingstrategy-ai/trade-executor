@@ -86,7 +86,6 @@ class HypercoreDustLiveSnapshot:
     """Live HyperCore balances relevant for dust claiming."""
 
     safe_address: str
-    evm_usdc_balance: Decimal
     spot_total_usdc: Decimal
     spot_free_usdc: Decimal
     perp_withdrawable: Decimal
@@ -166,31 +165,28 @@ def _get_spot_usdc_balances(spot_state) -> tuple[Decimal, Decimal]:
     return get_spot_usdc_balances(spot_state)
 
 
-def _fetch_live_snapshot(
-    context: HyperliquidCleanupContext,
+def fetch_hypercore_dust_snapshot(
+    session: HyperliquidSession,
+    safe_address: str,
 ) -> HypercoreDustLiveSnapshot:
-    """Read live Safe balances from HyperEVM and Hyperliquid."""
-    safe_address = context.lagoon_vault.safe_address
-    spot_state = fetch_spot_clearinghouse_state(context.session, user=safe_address)
-    perp_state = fetch_perp_clearinghouse_state(context.session, user=safe_address)
+    """Read the Safe's live HyperCore balances from the public Hyperliquid API."""
+    spot_state = fetch_spot_clearinghouse_state(session, user=safe_address)
+    perp_state = fetch_perp_clearinghouse_state(session, user=safe_address)
     spot_total_usdc, spot_free_usdc = _get_spot_usdc_balances(spot_state)
     return HypercoreDustLiveSnapshot(
         safe_address=safe_address,
-        evm_usdc_balance=context.reserve_token.fetch_balance_of(safe_address),
         spot_total_usdc=spot_total_usdc,
         spot_free_usdc=spot_free_usdc,
         perp_withdrawable=perp_state.withdrawable,
         perp_position_count=len(perp_state.asset_positions),
-        vault_equities=fetch_user_vault_equities(context.session, user=safe_address),
+        vault_equities=fetch_user_vault_equities(session, user=safe_address),
     )
 
 
-def _get_state_hypercore_vault_addresses(
-    context: HyperliquidCleanupContext,
-) -> set[str]:
+def get_state_hypercore_vault_addresses(state: State) -> set[str]:
     """Get vault addresses that already have open or frozen state positions."""
     addresses = set()
-    for position in context.state.portfolio.get_open_and_frozen_positions():
+    for position in state.portfolio.get_open_and_frozen_positions():
         if not position.pair.is_hyperliquid_vault():
             continue
         vault_address = position.pair.pool_address or position.pair.base.address
@@ -400,8 +396,8 @@ def discover_hypercore_dust_candidates(
     max_claim_usdc: Decimal = DEFAULT_MAX_CLAIM_USDC,
 ) -> list[HypercoreDustCandidate]:
     """Discover and classify live Hypercore vault dust candidates."""
-    snapshot = _fetch_live_snapshot(context)
-    state_vault_addresses = _get_state_hypercore_vault_addresses(context)
+    snapshot = fetch_hypercore_dust_snapshot(context.session, context.lagoon_vault.safe_address)
+    state_vault_addresses = get_state_hypercore_vault_addresses(context.state)
     return [
         _classify_candidate(
             context=context,
@@ -678,10 +674,10 @@ def execute_hypercore_dust_claim(
 ) -> HypercoreDustClaimResult:
     """Execute all Hypercore claim phases for a single candidate."""
     safe_address = context.lagoon_vault.safe_address
-    baseline_snapshot = _fetch_live_snapshot(context)
+    baseline_snapshot = fetch_hypercore_dust_snapshot(context.session, safe_address)
     baseline_perp = baseline_snapshot.perp_withdrawable
     baseline_spot = baseline_snapshot.spot_free_usdc
-    baseline_evm = baseline_snapshot.evm_usdc_balance
+    baseline_evm = context.reserve_token.fetch_balance_of(safe_address)
     expected_raw = candidate.safe_raw_claim_amount
     # HyperCore's clock can differ slightly from ours
     started_at = native_datetime_utc_now() - datetime.timedelta(minutes=1)
