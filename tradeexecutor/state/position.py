@@ -916,7 +916,11 @@ class TradingPosition(GenericPosition):
         return f"{self.pair.get_identifier()}-{self.position_id}"
 
     def get_successful_trades(self) -> List[TradeExecution]:
-        """Get all trades that have been successfully executed and contribute to this position"""
+        """Get all finished trades of this position.
+
+        Includes repaired trades and their counter-trades, which moved no assets.
+        See :py:meth:`~tradeexecutor.state.trade.TradeExecution.is_success`.
+        """
         return [t for t in self.trades.values() if t.is_success()]
 
     def get_failed_trades(self) -> List[TradeExecution]:

@@ -71,6 +71,14 @@ The fix reads existing state correctly, so the live state file needs no edit.
 - **Save a price on the repaired trade.** It would record a price at which
   nothing was traded, and would not help the states already saved.
 
+### Cleanup in the same change
+
+- `repair_tx_missing()` and `_repair_trade_accounting()` contained the same
+  bookkeeping. Both now call `_mark_trade_repaired()`, with the same result.
+- The docstrings of `is_success()`, `is_failed()` and `get_successful_trades()`
+  were wrong or hid that repaired trades are included. They now say so, as does
+  [state persistence](../state-persistence.md#repaired-trades).
+
 ## Other code paths
 
 I searched `tradeexecutor/` for readers of `executed_price` and for callers of

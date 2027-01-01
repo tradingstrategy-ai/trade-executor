@@ -39,6 +39,18 @@ Obtain their explicit approval before implementing it. Existing specialised
 artefacts are not permission to create more; this rule does not require migrating
 them as part of an unrelated task.
 
+## Repaired trades
+
+`repair` keeps a cancelled or failed trade in the state and adds a counter-trade
+beside it. Neither moved any assets, but `is_success()` is true for both and
+`get_successful_trades()` returns both. The repaired trade can have
+`executed_price` set to `None`.
+
+Code that reads prices or counts trades must allow for this. Skip trades whose
+`get_position_quantity()` is zero: `is_repaired()` is true only for the original
+trade, not for its counter-trade. On 1 January 2027 a missing price
+[stopped the DeFi Ecosystem executor](plans/repaired-trade-vault-fees.md).
+
 ## Exclusive writer ownership
 
 State-changing CLI commands acquire a non-blocking kernel lock before loading

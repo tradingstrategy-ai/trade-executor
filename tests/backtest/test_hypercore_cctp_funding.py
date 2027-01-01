@@ -79,6 +79,17 @@ def _universe() -> TradingStrategyUniverse:
     return result
 
 
+def _open_account(universe: TradingStrategyUniverse, cash: Decimal = Decimal(1000)) -> tuple[State, BacktestExecution, BacktestRoutingIgnoredModel, BacktestRoutingState]:
+    """Create a state and simulated wallet that hold the same reserve cash."""
+    reserve = universe.get_reserve_asset()
+    state = State()
+    state.portfolio.initialise_reserves(reserve, reserve_token_price=1.0)
+    state.portfolio.get_default_reserve_position().quantity = cash
+    wallet = SimulatedWallet()
+    wallet.set_balance(reserve, cash)
+    return state, BacktestExecution(wallet), BacktestRoutingIgnoredModel(reserve.address), BacktestRoutingState(universe.data_universe.pairs, wallet)
+
+
 def _decide(input: StrategyInput) -> list[TradeExecution]:
     """Open native holdings, then rotate through normal allocation and yield release.
 
@@ -209,14 +220,7 @@ def test_reduced_native_payout_refuses_bridge_burn(exit_price: float, performanc
     physical = next(p for p in pairs if p.base.token_symbol == 'physical')
     bridge = next(p for p in pairs if p.is_cctp_bridge() and p.get_destination_chain_id() == 999)
     base_bridge = next(p for p in pairs if p.is_cctp_bridge() and p.get_destination_chain_id() == 8453)
-    state = State()
-    state.portfolio.initialise_reserves(reserve, reserve_token_price=1.0)
-    state.portfolio.get_default_reserve_position().quantity = Decimal(1000)
-    wallet = SimulatedWallet()
-    wallet.set_balance(reserve, Decimal(1000))
-    execution = BacktestExecution(wallet)
-    routing = BacktestRoutingIgnoredModel(reserve.address)
-    routing_state = BacktestRoutingState(universe.data_universe.pairs, wallet)
+    state, execution, routing, routing_state = _open_account(universe)
     for pair, quantity, amount, price in [(bridge, None, Decimal(800), 1.0),
                                         (physical, None, Decimal(200), 1.0),
                                         (native, None, Decimal(600), 1.0),
@@ -269,14 +273,7 @@ def test_repaired_purchase_does_not_stop_native_exit() -> None:
     native = next(p for p in pairs if p.is_hyperliquid_vault())
     native.other_data.update(vault_fee_internalised=False, vault_management_fee=0.0, vault_performance_fee=0.1)
     bridge = next(p for p in pairs if p.is_cctp_bridge() and p.get_destination_chain_id() == 999)
-    state = State()
-    state.portfolio.initialise_reserves(reserve, reserve_token_price=1.0)
-    state.portfolio.get_default_reserve_position().quantity = Decimal(1000)
-    wallet = SimulatedWallet()
-    wallet.set_balance(reserve, Decimal(1000))
-    execution = BacktestExecution(wallet)
-    routing = BacktestRoutingIgnoredModel(reserve.address)
-    routing_state = BacktestRoutingState(universe.data_universe.pairs, wallet)
+    state, execution, routing, routing_state = _open_account(universe)
     for pair, amount in [(bridge, Decimal(800)), (native, Decimal(600))]:
         _, trade, _ = state.create_trade(START, pair, None, amount, 1.0, TradeType.rebalance, reserve, 1.0)
         execution.execute_trades(START, state, [trade], routing, routing_state)
@@ -338,16 +335,10 @@ def test_lighter_synthetic_quote_uses_ethereum_cash(idle: int) -> None:
         quote=AssetIdentifier(9998, '0x0000000000000000000000000000000000000998', 'USDC', 6),
         pool_address='lighter-pool-123')
     bridge = replace(next(p for p in universe.iterate_pairs() if p.is_cctp_bridge()), base=ethereum)
-    state = State()
-    state.portfolio.initialise_reserves(reserve, reserve_token_price=1.0)
-    state.portfolio.get_default_reserve_position().quantity = Decimal(1000 - idle)
+    state, execution, routing, routing_state = _open_account(universe, Decimal(1000 - idle))
+    wallet = execution.wallet
     observation = LighterIdleCollateral(1, '0x' + '22' * 20, 123, Decimal(idle), START)
     state.portfolio.lighter_idle_collateral[observation.get_identifier()] = observation
-    wallet = SimulatedWallet()
-    wallet.set_balance(reserve, Decimal(1000 - idle))
-    execution = BacktestExecution(wallet)
-    routing = BacktestRoutingIgnoredModel(reserve.address)
-    routing_state = BacktestRoutingState(None, wallet)
     # 2. Execute its funding, purchase and exit using real state and simulation.
     for pair, quantity, amount in [(bridge, None, Decimal(600)), (pool, None, Decimal(100)), (pool, Decimal(-100), None)]:
         _, trade, _ = state.create_trade(START, pair, quantity, amount, 1.0, TradeType.rebalance, reserve, 1.0)
