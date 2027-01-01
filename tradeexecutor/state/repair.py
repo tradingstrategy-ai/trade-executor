@@ -735,9 +735,9 @@ def repair_rejected_lighter_pool_mint(state: State, trade: TradeExecution, note:
 
 
 def _mark_trade_repaired(portfolio: Portfolio, t: TradeExecution) -> TradeExecution:
-    """Mark a trade that moved nothing as repaired, and add its counter-trade.
+    """Mark a trade that did not change its position as repaired, and add its counter-trade.
 
-    Leaves ``executed_price`` as it was, usually ``None``, because nothing was traded.
+    Leaves ``executed_price`` as it was, usually ``None``.
 
     :return:
         The counter-trade.
@@ -766,7 +766,7 @@ def _repair_trade_accounting(
     *,
     reserve_credit: Decimal | None = None,
 ) -> TradeExecution:
-    """Make the counter-trade of a trade that moved nothing, and return its capital.
+    """Make the counter-trade of a trade that did not change its position, and return its capital.
 
     :param portfolio:
         Portfolio holding the trade.

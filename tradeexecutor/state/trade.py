@@ -1043,8 +1043,8 @@ class TradeExecution:
     def is_success(self) -> bool:
         """This trade is finished and needs no further execution.
 
-        Also true for a repaired trade, which moved no assets and can have
-        ``executed_price`` set to ``None``. See :py:meth:`is_repaired`.
+        Also true for a repaired trade, which did not change the position and can
+        have ``executed_price`` set to ``None``. See :py:meth:`is_repaired`.
         """
         return self.executed_at is not None
 

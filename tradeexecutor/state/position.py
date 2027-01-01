@@ -918,7 +918,7 @@ class TradingPosition(GenericPosition):
     def get_successful_trades(self) -> List[TradeExecution]:
         """Get all finished trades of this position.
 
-        Includes repaired trades and their counter-trades, which moved no assets.
+        Includes repaired trades and their counter-trades, which did not change the quantity.
         See :py:meth:`~tradeexecutor.state.trade.TradeExecution.is_success`.
         """
         return [t for t in self.trades.values() if t.is_success()]
