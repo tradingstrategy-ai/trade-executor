@@ -21,6 +21,8 @@ from dataclasses import dataclass, field
 from collections import defaultdict
 from decimal import Decimal
 
+from eth_defi.hyperliquid.constants import HYPERCORE_BRIDGE_FEE_MARGIN
+
 from tradeexecutor.state.identifier import (
     AssetIdentifier,
     TradingPairIdentifier,
@@ -29,9 +31,9 @@ from tradeexecutor.state.identifier import (
 from tradeexecutor.state.portfolio import NotEnoughMoney
 from tradeexecutor.backtest.vault_fees import calculate_vault_fees, vault_exit_rate
 from tradeexecutor.state.state import State
-from tradeexecutor.state.trade import CCTP_BRIDGE_ORDER_BUMP, TradeExecution, TradeType
+from tradeexecutor.state.trade import CCTP_BRIDGE_ORDER_BUMP, TradeExecution, TradeFlag, TradeType
 from tradeexecutor.state.types import USDollarAmount
-from tradeexecutor.strategy.dust import get_dust_epsilon_for_pair
+from tradeexecutor.strategy.dust import HYPERCORE_ACCEPTED_RESIDUAL_USD, get_dust_epsilon_for_pair, get_hypercore_full_close_remainder
 from tradeexecutor.utils.accuracy import sum_decimal
 
 logger = logging.getLogger(__name__)
@@ -220,6 +222,82 @@ def _is_async_vault_sell_waiting_for_settlement(state: State, trade: TradeExecut
     return False
 
 
+def _estimate_hypercore_close_share(trade: TradeExecution, equity: Decimal) -> Decimal:
+    """Estimate the fraction of a HyperCore full close that routing will withdraw.
+
+    Mirrors the sizing in
+    :py:class:`tradeexecutor.ethereum.vault.hypercore_routing.HypercoreVaultRouting`:
+    the vault keeps a remainder, the spot account can keep the bridge fee
+    margin, and a close limited by the vault's liquidity withdraws only its
+    first stage in this cycle.
+
+    :param trade: Planned full close.
+    :param equity: Its marked value in USDC, before fees.
+    :return: Fraction between zero and one.
+    """
+    max_redemption = Decimal(trade.other_data.get("hypercore_max_redemption_usd", equity))
+    if min(equity, max_redemption) <= HYPERCORE_ACCEPTED_RESIDUAL_USD:
+        # Routing expires such a close before sending anything, but keeps the trades it would fund
+        return Decimal(0)
+    withdrawn = equity - get_hypercore_full_close_remainder(equity)
+    first_stage = trade.other_data.get("hypercore_first_stage_conservative_reserve_usd")
+    if first_stage is not None:
+        withdrawn = min(withdrawn, Decimal(first_stage))
+    return max(withdrawn - HYPERCORE_BRIDGE_FEE_MARGIN, Decimal(0)) / equity
+
+
+def reduce_bridge_back_to_settled_cash(trades: list[TradeExecution], index: int, available: Decimal) -> bool:
+    """Reduce a planned bridge-back when a HyperCore sale paid less than forecast.
+
+    The planner sizes a bridge-back from a forecast, before the sale that funds
+    it has settled. Refusing it would stop the whole cycle for a small
+    difference, while burning it in full is impossible. Cash that later
+    purchases on the same chain need stays there. Hub purchases that needed the
+    missing cash are still refused by their own funding check.
+
+    A shortfall for the same-chain purchases is refused here. Skipping the
+    bridge-back could archive an empty bridge position, and the purchase would
+    then be charged to the hub's reserve although its own chain has no cash.
+
+    Only a bridge-back that the planner injected, and that follows a HyperCore
+    sale on the same chain in this batch, is reduced. For any other bridge-back a
+    shortfall means that the ledger is wrong, so the caller must refuse it.
+
+    :param trades: The batch in execution order. The bridge-back is changed in place.
+    :param index: Position of the bridge-back in the batch.
+    :param available: Free cash on its bridge position after the earlier trades.
+    :return: False if nothing is left to bridge back, so the caller must skip this trade only.
+    :raise NotEnoughMoney: If the later purchases on the same chain are not covered.
+    """
+    trade = trades[index]
+    chain_id = trade.pair.get_destination_chain_id()
+    follows_sale = any(t.pair.is_hyperliquid_vault() and t.is_sell() and t.pair.get_funding_chain_id() == chain_id for t in trades[:index])
+    if not follows_sale or "cctp_planning_amounts" not in trade.other_data:
+        return True
+    needed_later = sum_decimal(
+        t.planned_reserve for t in trades[index + 1:]
+        if t.is_buy() and not t.pair.is_cctp_bridge() and t.pair.get_funding_chain_id() == chain_id
+    )
+    if _is_meaningful_bridge_amount(needed_later - available, trade.pair.base):
+        raise NotEnoughMoney(f"Later purchases on chain {chain_id} need {needed_later}, available {available}")
+    amount = _floor_to_raw_units(max(available - needed_later, Decimal(0)), trade.pair.base)
+    if abs(trade.planned_quantity) <= amount:
+        return True
+    if not _is_meaningful_bridge_trade_amount(amount, trade.pair):
+        return False
+    logger.warning(
+        "Reducing bridge-back #%d from chain %d: planned %s USDC, but only %s is free",
+        trade.trade_id,
+        chain_id,
+        abs(trade.planned_quantity),
+        amount,
+    )
+    trade.other_data["cctp_unreduced_quantity"] = str(trade.planned_quantity)
+    trade.planned_quantity = -amount
+    trade.planned_reserve = amount
+    return True
+
+
 def inject_cctp_bridge_trades(
     state: State,
     trades: list[TradeExecution],
@@ -229,6 +307,7 @@ def inject_cctp_bridge_trades(
     reserve_asset: AssetIdentifier,
     sweep_idle_bridge_capital: bool = True,
     bridge_sweep_min_usd: USDollarAmount = 1.0,
+    forecast_hypercore_remainder: bool = False,
 ) -> list[TradeExecution]:
     """Inject CCTP bridge trades for cross-chain rebalancing.
 
@@ -313,6 +392,11 @@ def inject_cctp_bridge_trades(
         cash is left on the satellite as a dust buffer. The per-pair dust
         epsilon and raw-unit floor still apply on top.
 
+    :param forecast_hypercore_remainder:
+        Subtract the equity that a live HyperCore full close leaves in the
+        vault from its forecast payout, so that the bridge-back does not exceed
+        what arrives. Backtests withdraw the full amount.
+
     :return:
         Augmented trade list with bridge trades injected.
         Lighter buys have their budgets rounded to token units and idle funding
@@ -367,10 +451,16 @@ def inject_cctp_bridge_trades(
         value = abs(value)
         if trade.pair.is_hyperliquid_vault() and trade.is_sell():
             position = state.portfolio.get_position_by_id(trade.position_id)
+            quantity = abs(trade.planned_quantity)
+            gross_price = trade.planned_mid_price or trade.planned_price
+            if forecast_hypercore_remainder and TradeFlag.close in trade.flags:
+                withdrawn_share = _estimate_hypercore_close_share(trade, quantity * Decimal(str(gross_price)))
+                quantity *= withdrawn_share
+                value *= withdrawn_share
             if trade.pair.get_vault_metadata() is not None or trade.pair.other_data.get("vault_fee_internalised") is not None:
                 fees = calculate_vault_fees(
-                    position, ts, abs(trade.planned_quantity),
-                    trade.planned_mid_price or trade.planned_price, vault_exit_rate(trade.pair),
+                    position, ts, quantity,
+                    gross_price, vault_exit_rate(trade.pair),
                 )
                 if fees:
                     value = Decimal(fees["net"])

@@ -176,6 +176,20 @@ def get_hypercore_withdrawal_safety_margin(amount: Decimal) -> Decimal:
     return safety_margin.quantize(HYPERCORE_USDC_QUANTUM, rounding=ROUND_CEILING)
 
 
+def get_hypercore_full_close_remainder(equity: Decimal) -> Decimal:
+    """Calculate the equity a normal HyperCore full close leaves in the vault.
+
+    Routing sizes the withdrawal with this, and the CCTP planner subtracts the
+    same amount when it forecasts the sale's payout.
+
+    :param equity:
+        Live withdrawable equity, or its planned value, in USDC.
+    :return:
+        ``max(0.5% × equity, 1.50, 6.50)`` USDC, which can exceed a small equity.
+    """
+    return max(get_hypercore_withdrawal_safety_margin(equity), HYPERCORE_FULL_CLOSE_MIN_REMAINDER_USD)
+
+
 #: Hypercore vault equities fluctuate every block due to active trading
 #: inside the vault, and live cycles can spend a long time in sequential
 #: settlement before the final accounting read happens.

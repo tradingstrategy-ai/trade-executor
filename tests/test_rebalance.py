@@ -2482,6 +2482,7 @@ def test_alpha_model_preserves_full_close_flag_with_capped_hypercore_funding(
     assert TradeFlag.close in trade.flags
     assert TradeFlag.reduce in trade.flags
     assert trade.other_data["hypercore_first_stage_conservative_reserve_usd"] == "8.5"
+    assert trade.other_data["hypercore_max_redemption_usd"] == "10.0"
 
     # 4. Verify the cash tripwire does not treat the full accounting quantity as guaranteed proceeds.
     buy_trade = MagicMock()
@@ -2573,7 +2574,7 @@ def test_alpha_model_full_close_bypasses_hypercore_rebalance_softbands(
 
     1. Create a 4 USD Hypercore position, give it a zero target, and add a 4 USD buy.
     2. Use 75 USD portfolio and individual sell softbands that would suppress both adjustments.
-    3. Verify only the full close is generated and records the explicit bypass diagnostic.
+    3. Verify only the full close is generated and records the bypass diagnostic and its redemption limit.
     """
     state = State()
     hypercore_vault_pair = _create_hypercore_position_for_rebalance_test(
@@ -2602,8 +2603,8 @@ def test_alpha_model_full_close_bypasses_hypercore_rebalance_softbands(
             pair_ticker=pair.get_ticker(),
             vault_address=pair.pool_address,
             safe_address="0x0000000000000000000000000000000000000abc",
-            max_withdrawable=None,
-            max_redemption=None,
+            max_withdrawable=50.0,
+            max_redemption=50.0,
             message="Hypercore sell is redeemable",
         ),
     )
@@ -2631,6 +2632,7 @@ def test_alpha_model_full_close_bypasses_hypercore_rebalance_softbands(
     # 3. Full-close intent bypasses the softbands; the unrelated buy stays suppressed.
     assert len(trades) == 1
     assert trades[0].is_sell()
+    assert trades[0].other_data["hypercore_max_redemption_usd"] == "50.0"
     assert TradingPairSignalFlags.full_close_softband_bypassed in signal.flags
     assert signal.other_data["full_close_softband_bypassed"] is True
     assert buy_signal.position_adjust_ignored is True

@@ -6,8 +6,14 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from eth_defi.erc_4626.vault_protocol.lagoon.vault import LagoonSatelliteVault
+from eth_defi.token import USDC_NATIVE_TOKEN
+from tradingstrategy.chain import ChainId
+from web3 import Web3
+from web3.providers.base import BaseProvider
 
 from tradeexecutor.cli.commands import correct_accounts as correct_accounts_command
+from tradeexecutor.ethereum.lagoon import custody
 from tradeexecutor.ethereum.vault import hypercore_transit_recovery
 from tradeexecutor.ethereum.vault.hypercore_transit_recovery import (
     HYPERCORE_TRANSIT_RECOVERY_DUST_USDC,
@@ -15,18 +21,46 @@ from tradeexecutor.ethereum.vault.hypercore_transit_recovery import (
     HypercoreTransitRecoveryAction,
     plan_hypercore_transit_recovery_actions,
 )
-from tradeexecutor.state.identifier import AssetIdentifier
+from tradeexecutor.ethereum.vault.hypercore_vault import create_hypercore_vault_pair
+from tradeexecutor.state.identifier import AssetIdentifier, TradingPairIdentifier, TradingPairKind
 from tradeexecutor.state.state import State
+from tradeexecutor.state.trade import TradeType
 from tradeexecutor.strategy.account_correction import (
     AccountingBalanceCheck,
     AccountingCorrectionCause,
     apply_accounting_correction,
+    calculate_account_corrections,
+    correct_accounts,
     preflight_state_for_account_correction,
 )
 from tradeexecutor.strategy.execution_model import AssetManagementMode
+from tradeexecutor.strategy.sync_model import OnChainBalance
+from tradeexecutor.strategy.trading_strategy_universe import create_pair_universe_from_code
 
 
 SAFE_ADDRESS = "0xB136581dFB3efA76Ae71293C1A70942f0726E8fD"
+
+
+def _hyperevm_usdc() -> SimpleNamespace:
+    """Describe HyperEVM's native USDC without an RPC connection."""
+    return SimpleNamespace(
+        address=USDC_NATIVE_TOKEN[999],
+        symbol="USDC",
+        decimals=6,
+        convert_to_raw=lambda amount: int(amount * 10**6),
+    )
+
+
+class ChainIdProvider(BaseProvider):
+    """Connection that can only tell its chain, so that any other RPC read fails the test."""
+
+    def __init__(self, chain_id: int) -> None:
+        super().__init__()
+        self.chain_id = chain_id
+
+    def make_request(self, method: str, params: list) -> dict:
+        assert method == "eth_chainId", f"Unexpected RPC call {method}"
+        return {"jsonrpc": "2.0", "id": 1, "result": hex(self.chain_id)}
 
 
 def _snapshot(
@@ -396,7 +430,7 @@ def test_correct_accounts_recovery_helper_executes_for_open_hypercore_position(m
         def __init__(self) -> None:
             self.vault = SimpleNamespace(
                 safe_address=SAFE_ADDRESS,
-                underlying_token=MagicMock(),
+                underlying_token=_hyperevm_usdc(),
             )
 
         def get_token_storage_address(self) -> str:
@@ -445,7 +479,7 @@ def test_correct_accounts_recovery_helper_executes_for_open_hypercore_position(m
     )
 
     # Step 2: Mock HyperCore snapshot planning and execution.
-    executed = correct_accounts_command._recover_hypercore_transit_balances(
+    executed, _ = correct_accounts_command._recover_hypercore_transit_balances(
         asset_management_mode=AssetManagementMode.lagoon,
         sync_model=sync_model,
         web3=SimpleNamespace(eth=SimpleNamespace(chain_id=999)),
@@ -505,7 +539,7 @@ def test_correct_accounts_dry_run_plans_transit_recovery_without_signer(monkeypa
         def __init__(self) -> None:
             self.vault = SimpleNamespace(
                 safe_address=SAFE_ADDRESS,
-                underlying_token=MagicMock(),
+                underlying_token=_hyperevm_usdc(),
             )
 
         def get_token_storage_address(self) -> str:
@@ -532,6 +566,12 @@ def test_correct_accounts_dry_run_plans_transit_recovery_without_signer(monkeypa
         "fetch_hypercore_transit_balances",
         lambda **kwargs: _snapshot(perp_withdrawable=Decimal("49.384068")),
     )
+    previewed = []
+    monkeypatch.setattr(
+        hypercore_transit_recovery,
+        "build_hypercore_transit_recovery_call",
+        lambda vault, usdc, kind, amount: previewed.append(kind),
+    )
     broadcast = MagicMock(side_effect=AssertionError("dry run must not broadcast"))
     monkeypatch.setattr(
         hypercore_transit_recovery,
@@ -543,7 +583,7 @@ def test_correct_accounts_dry_run_plans_transit_recovery_without_signer(monkeypa
     # signer. The actual CLI invokes this preflight immediately after loading
     # state, before the transit hook can broadcast a Safe transaction.
     preflight_state_for_account_correction(state)
-    planned = correct_accounts_command._recover_hypercore_transit_balances(
+    planned, recovered_asset = correct_accounts_command._recover_hypercore_transit_balances(
         asset_management_mode=AssetManagementMode.lagoon,
         sync_model=FakeLagoonVaultSyncModel(),
         web3=SimpleNamespace(eth=SimpleNamespace(chain_id=999)),
@@ -554,8 +594,137 @@ def test_correct_accounts_dry_run_plans_transit_recovery_without_signer(monkeypa
     )
 
     # Step 3: The operator can inspect the exact incident recovery with no mutation.
-    assert planned == ["perp_to_spot", "spot_to_evm"]
+    assert planned == previewed == ["perp_to_spot", "spot_to_evm"]
+    assert recovered_asset is None
     broadcast.assert_not_called()
+
+
+def test_bridged_deployment_recovers_dust_to_bridge_position(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Return and book HyperCore dust of a vault whose Lagoon contract is on Arbitrum.
+
+    On 1 January 2027 ``correct-accounts`` raised ``KeyError: 42161`` for the
+    DeFi Ecosystem vault, because it used the Arbitrum vault to call HyperCore.
+    Its dry run showed the plan without the fault.
+
+    1. Create a state with a reserve on Arbitrum, 450 free USDC on HyperEVM and a HyperCore position closed at a profit of 30.
+    2. Preview the recovery of 0.494813 USDC and check that the call targets the HyperEVM module.
+    3. Recover it, and check that it is signed by the HyperEVM wallet and booked to the bridge position.
+    4. Bridge all HyperEVM cash back, which closes the bridge position. Let the next dust transfer arrive although its check times out, and check that it is booked.
+    5. Check that a failed transfer above the accepted residual still raises.
+
+    HyperCore and transaction delivery are mocked: neither exists offline. The
+    call encoding, the state and the account correction are real.
+    """
+    # Step 1: Create a state with a reserve on Arbitrum, 450 free USDC on HyperEVM and a HyperCore position closed at a profit of 30.
+    hub_usdc = AssetIdentifier(42161, USDC_NATIVE_TOKEN[42161], "USDC", 6)
+    satellite_usdc = AssetIdentifier(999, USDC_NATIVE_TOKEN[999], "USDC", 6)
+    bridge = TradingPairIdentifier(
+        satellite_usdc, hub_usdc, "0x" + "20" * 20, "0x" + "01" * 20,
+        internal_id=1, internal_exchange_id=1, fee=0, kind=TradingPairKind.cctp_bridge,
+        other_data={"bridge_protocol": "cctp"},
+    )
+    native = create_hypercore_vault_pair(quote=satellite_usdc, vault_address="0x" + "11" * 20, internal_id=2)
+    state = State()
+    state.portfolio.initialise_reserves(hub_usdc, reserve_token_price=1.0)
+    reserve = state.portfolio.get_default_reserve_position()
+    reserve.quantity = Decimal(1000)
+    started_at = datetime.datetime(2027, 1, 1)
+
+    def trade_at(pair: TradingPairIdentifier, quantity: Decimal | None, amount: Decimal | None, price: float = 1.0) -> None:
+        """Complete one trade in the state."""
+        _, trade, _ = state.create_trade(started_at, pair, quantity, amount, price, TradeType.rebalance, hub_usdc, 1.0, closing=quantity is not None)
+        state.start_execution(started_at, trade)
+        state.mark_broadcasted(started_at, trade)
+        state.mark_trade_success(
+            started_at, trade, executed_price=price, executed_amount=trade.planned_quantity,
+            executed_reserve=trade.planned_reserve, lp_fees=0.0, native_token_price=1.0,
+        )
+
+    trade_at(bridge, None, Decimal(420))
+    trade_at(native, None, Decimal(100))
+    trade_at(native, Decimal(-100), None, price=1.3)
+    bridge_position = state.portfolio.get_bridge_position_for_chain(999)
+    assert bridge_position.get_available_bridge_capital() == pytest.approx(Decimal(450))
+    assert state.portfolio.closed_positions
+
+    hub_web3, satellite_web3 = Web3(ChainIdProvider(42161)), Web3(ChainIdProvider(999))
+    module_address = Web3.to_checksum_address("0x" + "33" * 20)
+    monkeypatch.setattr(LagoonSatelliteVault, "trading_strategy_module_version", "v0.1.0")
+    satellite = LagoonSatelliteVault(satellite_web3, SAFE_ADDRESS, module_address)
+
+    balances = {hub_usdc.address: Decimal(580), satellite_usdc.address: Decimal("450.494813")}
+
+    class FakeLagoonVaultSyncModel:
+        """Hub vault whose token must never be used for HyperCore."""
+
+        vault = SimpleNamespace(safe_address=SAFE_ADDRESS)
+
+        def get_token_storage_address(self) -> str:
+            return SAFE_ADDRESS
+
+        def fetch_onchain_balances(self, assets: list[AssetIdentifier], **kwargs) -> list[OnChainBalance]:
+            """Read both Safes after the transfer."""
+            return [OnChainBalance(1, started_at, asset, balances[asset.address]) for asset in assets if asset.address in balances]
+
+    hub_wallet, satellite_wallet, sent = MagicMock(), MagicMock(), []
+    web3config = SimpleNamespace(get_hot_wallet=lambda chain: {999: satellite_wallet}[chain.value])
+    spot = Decimal("0.994813")
+    monkeypatch.setattr(correct_accounts_command, "LagoonVaultSyncModel", FakeLagoonVaultSyncModel)
+    monkeypatch.setattr(custody, "fetch_erc20_details", lambda web3, address, chain_id: _hyperevm_usdc())
+    monkeypatch.setattr(hypercore_transit_recovery, "fetch_hypercore_transit_balances", lambda **kwargs: _snapshot(spot_free_usdc=spot))
+    monkeypatch.setattr(hypercore_transit_recovery, "broadcast_bound_call", lambda web3, wallet, call: sent.append((web3, wallet, call)) or "0x01")
+    monkeypatch.setattr(hypercore_transit_recovery, "wait_for_evm_usdc_balance", lambda *args, **kwargs: None)
+    arguments = dict(
+        asset_management_mode=AssetManagementMode.lagoon,
+        sync_model=FakeLagoonVaultSyncModel(),
+        web3=hub_web3,
+        hot_wallet=hub_wallet,
+        state=state,
+        skip_hypercore_transit_recovery=False,
+        execution_model=SimpleNamespace(satellite_vaults={999: satellite}, web3config=web3config),
+    )
+
+    # Step 2: Preview the recovery of 0.494813 USDC and check that the call targets the HyperEVM module.
+    build = MagicMock(wraps=hypercore_transit_recovery.build_hypercore_transit_recovery_call)
+    monkeypatch.setattr(hypercore_transit_recovery, "build_hypercore_transit_recovery_call", build)
+    assert correct_accounts_command._recover_hypercore_transit_balances(dry_run=True, **arguments) == (["spot_to_evm"], None)
+    assert build.call_args.args[0] is satellite
+    assert build.call_args.args[3] == Decimal("0.494813")
+    assert sent == []
+
+    # Step 3: Recover it, and check that it is signed by the HyperEVM wallet and booked to the bridge position.
+    executed, recovered_asset = correct_accounts_command._recover_hypercore_transit_balances(dry_run=False, **arguments)
+    assert executed == ["spot_to_evm"]
+    (used_web3, used_wallet, call), = sent
+    assert used_web3 is satellite_web3
+    assert used_wallet is satellite_wallet
+    assert call.address == module_address
+    pair_universe = create_pair_universe_from_code(ChainId.arbitrum, [bridge])
+    checks = (pair_universe, [hub_usdc], state, FakeLagoonVaultSyncModel())
+    assert list(calculate_account_corrections(*checks)) == [], "0.1% is inside the normal USDC tolerance"
+    correction, = calculate_account_corrections(*checks, exact_assets={recovered_asset})
+    apply_accounting_correction(state, correction, started_at)
+    assert bridge_position.get_available_bridge_capital() == pytest.approx(Decimal("450.494813"))
+    assert reserve.quantity == 580
+
+    # Step 4: Bridge all HyperEVM cash back, which closes the bridge position. Let the next dust transfer arrive although its check times out, and check that it is booked.
+    trade_at(bridge, -bridge_position.get_available_bridge_capital(), None)
+    assert bridge_position.is_closed()
+    assert bridge_position.get_quantity() < 0
+    bridge_position.bridge_capital_allocated += Decimal("0.2")  # A position can also close slightly overdrawn
+    balances[satellite_usdc.address] = Decimal("0.494813")
+    balances[hub_usdc.address] = reserve.quantity
+    monkeypatch.setattr(hypercore_transit_recovery, "wait_for_evm_usdc_balance", MagicMock(side_effect=AssertionError("timed out")))
+    assert correct_accounts_command._recover_hypercore_transit_balances(dry_run=False, **arguments) == ([], satellite_usdc)
+    corrections = list(calculate_account_corrections(*checks, exact_assets={recovered_asset}))
+    assert len(list(correct_accounts(state, corrections, started_at, tx_builder=None, interactive=False))) == 1
+    assert state.portfolio.get_bridge_position_for_chain(999) is bridge_position
+    assert bridge_position.get_available_bridge_capital() == pytest.approx(Decimal("0.494813"))
+
+    # Step 5: Check that a failed transfer above the accepted residual still raises.
+    spot = Decimal(20)
+    with pytest.raises(AssertionError, match="timed out"):
+        correct_accounts_command._recover_hypercore_transit_balances(dry_run=False, **arguments)
 
 
 def test_correct_accounts_recovery_helper_can_be_skipped(monkeypatch) -> None:
@@ -583,7 +752,7 @@ def test_correct_accounts_recovery_helper_can_be_skipped(monkeypatch) -> None:
     )
 
     # Step 2: Run the recovery helper with the skip flag enabled.
-    executed = correct_accounts_command._recover_hypercore_transit_balances(
+    executed, _ = correct_accounts_command._recover_hypercore_transit_balances(
         asset_management_mode=AssetManagementMode.lagoon,
         sync_model=MagicMock(),
         web3=SimpleNamespace(eth=SimpleNamespace(chain_id=999)),

@@ -195,6 +195,14 @@ before a bridge-back can spend them. Standalone Hyper AI without bridge pairs
 retains its existing planner bypass. Historical assumed-primary routing is kept
 separate from live route validation.
 
+In a live cycle the planner forecasts a full close at the position's marked
+value, less the equity that routing leaves in the vault
+(`get_hypercore_full_close_remainder()`) and less the vault's fee. If the sale
+still pays less, sequential execution reduces the bridge-back that the planner
+injected for it to the free bridge cash, less what later purchases on HyperEVM
+need, and logs a warning. Any other bridge-back that exceeds the free cash is
+refused and halts the batch.
+
 See [native vault funding through CCTP](../../docs/plans/hypercore-cctp-funding.md)
 for accounting checks, fee estimates, compatibility coverage and current
 halt/restart recovery limits. This does not change the native withdrawal phases.
@@ -431,6 +439,16 @@ fee margin rather than an arbitrary 0.50 USDC spot dust balance. If the amount
 left after that margin is too small to balance-verify, no first leg is sent and
 the tiny balance remains safely in perp for a later recovery.
 
+When the Lagoon vault is not on HyperEVM, as for the DeFi Ecosystem vault on
+Arbitrum, `resolve_hypercore_custody()` selects the HyperEVM satellite Safe, its
+USDC and its signer. The recovered USDC is booked to the CCTP bridge position,
+which is reopened if an earlier bridge-back closed it. The account correction
+compares the recovered token exactly, because the normal 0.5% USDC tolerance
+would hide dust beside a larger balance.
+
+A failed recovery of at most 8 USDC (`HYPERCORE_ACCEPTED_RESIDUAL_USD`) is
+logged and the command continues. A larger one stops it.
+
 Always start with:
 
 ```shell
@@ -441,8 +459,12 @@ Dry-run now executes the same live snapshot and transit-action planner, and
 prints each proposed recovery action, but does not sign or broadcast a
 transaction, alter state, or create a state backup. The CLI still requires a
 configured private key to construct its live execution model; dry-run does
-not use that key to sign. It is therefore a read-only way to inspect a normal
-dust-preserving sweep before running the live command.
+not use that key to sign. It also selects the Safe and builds the unsigned
+calls, so a deployment without a Safe on HyperEVM fails in the preview. It does
+not simulate the calls, so it cannot show that the trading module will accept
+them. It is therefore a
+read-only way to inspect a normal dust-preserving sweep before running the live
+command.
 
 Before either a live recovery or this dry-run planner, `correct-accounts`
 checks that no open or frozen position has a planned trade or a started trade
@@ -797,6 +819,22 @@ final P&L fields for affected closed positions. It preserves the internal-share 
 post-incident analysis and does not rewrite trades, position quantities, cash, equity, or the
 position's original internal-share state. Preview is the default and `--write` creates a state
 backup before atomically saving the repair.
+
+## Dust claim
+
+`claim-hypercore-vault-dust` withdraws equity that closed positions left in
+HyperCore vaults and that the state no longer tracks. It credits the reserve when
+the Lagoon vault is on HyperEVM, and the CCTP bridge position otherwise. Run
+`correct-accounts` first: every vault is skipped while spot or perp holds more
+than 0.52 USDC, which is the 0.50 USDC that transit recovery leaves plus a
+tolerance.
+
+It skips vaults that are locked or illiquid. HyperCore may also ignore a claim
+that would leave less than 5 USDC in the vault. If the vault equity, the perp
+balance and HyperCore's ledger agree that nothing moved, the claim retries if a
+smaller amount is possible, then reports the vault as `rejected_by_hypercore` and continues
+with the next one. Without that agreement it stops, because a second withdrawal
+could pay out twice. It refuses to start while a bridge transfer is pending.
 
 ## Small-position cleanup
 

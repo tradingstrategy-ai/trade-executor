@@ -10,7 +10,7 @@ from tradeexecutor.state.lighter import LighterIdleCollateral
 from tradeexecutor.state.repair import repair_tx_missing
 from tradeexecutor.state.portfolio import NotEnoughMoney
 from tradeexecutor.state.trade import TradeType, TradeStatus, TradeExecution
-from tradeexecutor.ethereum.cctp.planner import inject_cctp_bridge_trades
+from tradeexecutor.ethereum.cctp.planner import _estimate_hypercore_close_share, inject_cctp_bridge_trades, reduce_bridge_back_to_settled_cash
 from tradeexecutor.ethereum.execution import EthereumExecution
 from tradeexecutor.ethereum.vault.hypercore_vault import create_hypercore_vault_pair
 from tradeexecutor.ethereum.lighter.lighter_pool import create_lighter_pool_pair
@@ -37,9 +37,11 @@ from tradeexecutor.strategy.cycle import CycleDuration
 from tradeexecutor.strategy.default_routing_options import TradeRouting
 from tradeexecutor.strategy.execution_context import ExecutionContext, ExecutionMode
 from tradeexecutor.strategy.pandas_trader.indicator import IndicatorSet
+from tradeexecutor.strategy.pandas_trader.position_manager import PositionManager
 from tradeexecutor.strategy.pandas_trader.strategy_input import StrategyInput
 from tradeexecutor.strategy.pandas_trader.yield_manager import YieldManager, YieldRuleset, YieldWeightingRule, YieldDecisionInput
 from tradeexecutor.strategy.reserve_currency import ReserveCurrency
+from tradeexecutor.strategy.trade_pricing import TradePricing
 from tradeexecutor.strategy.trading_strategy_universe import TradingStrategyUniverse, create_pair_universe_from_code
 from tradeexecutor.strategy.weighting import weight_passthrouh
 from tradeexecutor.testing.synthetic_exchange_data import generate_exchange
@@ -507,6 +509,86 @@ def test_internal_transfer_in_bridge_batch_uses_account_cash() -> None:
     assert (master.get_quantity(), sub.get_quantity()) == pytest.approx((Decimal(100), Decimal(100)))
     routing.setup_trades.assert_called_once()
     state.perform_integrity_check()
+
+
+@pytest.mark.parametrize('payout', ['118.021296', '110', '20'])
+def test_live_full_close_bridges_back_what_arrived(payout: str) -> None:
+    """Forecast a live HyperCore full close after its remainder and fee, then bridge what arrived.
+
+    On 1 January 2027 trade #145 of the DeFi Ecosystem vault sold 97.648980
+    shares marked at 127.338589 USDC. 118.021296 USDC arrived, but the close
+    was forecast at a share price of 1.00, so 20.372316 USDC stayed on HyperEVM.
+
+    1. Hold the same shares and mark, and close them with the live 1.00 quote.
+    2. Plan the bridge-back with a later 20 USDC purchase on HyperEVM, and check the forecast against the payout that arrived.
+    3. Settle the sale at the real payout, or at a lower one, and execute the rest.
+    4. Check that the purchase was funded and the rest, if any, was bridged back.
+    5. Check that an uncovered HyperEVM purchase is refused, so that it cannot fall back to the Arbitrum reserve.
+
+    The router is mocked because settlement needs HyperCore; it only reports the payout.
+    """
+    # 1. Hold the same shares and mark, and close them with the live 1.00 quote.
+    universe = _universe()
+    reserve = universe.get_reserve_asset()
+    pairs = list(universe.iterate_pairs())
+    bridge = next(p for p in pairs if p.is_cctp_bridge() and p.get_destination_chain_id() == 999)
+    native = next(p for p in pairs if p.is_hyperliquid_vault())
+    native.other_data.update(vault_fee_internalised=False, vault_management_fee=0.0, vault_performance_fee=0.1)
+    shares, mark = Decimal('97.648980'), 127.338589
+    state, execution, routing, routing_state = _open_account(universe)
+    for pair in (bridge, native):
+        _, trade, _ = state.create_trade(START, pair, None, shares, 1.0, TradeType.rebalance, reserve, 1.0)
+        execution.execute_trades(START, state, [trade], routing, routing_state)
+    position = state.portfolio.get_position_by_trading_pair(native)
+    position.last_token_price = mark / float(shares)
+    pricing = MagicMock()
+    pricing.get_sell_price.return_value = TradePricing(1.0, 1.0, [0.0], [0.0], side=False)
+    pricing.calculate_trade_adjusted_slippage_tolerance.return_value = 0.01
+    sell, = PositionManager(START, universe, state, pricing).close_position(position)
+    # 2. Plan the bridge-back with a later 20 USDC purchase on HyperEVM, and check the forecast against the payout that arrived.
+    physical = next(p for p in pairs if p.base.token_symbol == 'physical')
+    _, buy, _ = state.create_trade(START, physical, None, Decimal(20), 1.0, TradeType.rebalance, reserve, 1.0)
+    trades = inject_cctp_bridge_trades(state, [sell, buy], universe, 42161, START, reserve, forecast_hypercore_remainder=True)
+    trades.sort(key=lambda t: t.get_execution_sort_position())
+    back = trades[1]
+    assert trades == [sell, back, buy]
+    forecast = abs(float(back.planned_quantity)) + 20
+    assert forecast == pytest.approx(118.021296, abs=0.01)
+    assert forecast < 118.021296
+    # 3. Settle the sale at the real payout, or at a lower one, and execute the rest.
+    live_routing = MagicMock()
+    live_routing.check_trade_before_execution.return_value = None
+    live_routing.prepare_trade_before_execution.return_value = None
+    executor = MagicMock(spec=EthereumExecution, max_slippage=None)
+
+    def settle(routing_model: MagicMock, state: State, batch: list[TradeExecution], rebroadcast: bool) -> None:
+        """Mark a trade successful with the cash that it really moved."""
+        trade, = batch
+        received = Decimal(payout) if trade is sell else trade.planned_reserve
+        state.mark_broadcasted(START, trade)
+        state.mark_trade_success(START, trade, executed_price=float(received / abs(trade.planned_quantity)),
+            executed_amount=trade.planned_quantity, executed_reserve=received, lp_fees=0.0, native_token_price=1.0)
+
+    executor._execute_trade_batch.side_effect = settle
+    EthereumExecution._execute_trades_sequentially(executor, START, state, trades,
+        live_routing, MagicMock(), check_balances=False, rebroadcast=False, triggered=False)
+    # 4. Check that the purchase was funded and the rest, if any, was bridged back.
+    bridged = min(forecast, float(payout)) - 20
+    assert sell.is_success() and buy.is_success()
+    assert back.get_status() == (TradeStatus.success if bridged else TradeStatus.expired)
+    assert float(back.executed_reserve or 0) == pytest.approx(bridged, abs=0.0001)
+    assert state.portfolio.get_cash() == pytest.approx(1000 - float(shares) + bridged, abs=0.0001)
+    restored = State.read_json_blob(state.to_json())
+    restored.perform_integrity_check()
+    assert restored.portfolio.get_position_by_trading_pair(physical).get_quantity() == pytest.approx(Decimal(20))
+    # 5. Check that an uncovered HyperEVM purchase is refused, so that it cannot fall back to the Arbitrum reserve.
+    # A close that routing will refuse for lack of vault liquidity is forecast to pay nothing.
+    sell.other_data["hypercore_first_stage_conservative_reserve_usd"] = "6.5"
+    assert _estimate_hypercore_close_share(sell, Decimal(100)) == pytest.approx(Decimal("0.0649"))
+    sell.other_data["hypercore_max_redemption_usd"] = "8.0"
+    assert _estimate_hypercore_close_share(sell, Decimal(100)) == 0
+    with pytest.raises(NotEnoughMoney, match='Later purchases on chain 999'):
+        reduce_bridge_back_to_settled_cash(trades, 1, Decimal(0))
 
 
 def test_factory_native_fee_metadata_keeps_gross_forecast() -> None:

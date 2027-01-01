@@ -12,6 +12,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
 
+from eth_defi.erc_4626.vault_protocol.lagoon.vault import AutomatedSafe
 from eth_defi.hotwallet import HotWallet
 from eth_defi.hyperliquid.api import (
     HyperliquidSession,
@@ -24,11 +25,13 @@ from eth_defi.hyperliquid.core_writer import (
     build_hypercore_transfer_usd_class_call,
     compute_spot_to_evm_withdrawal_amount,
 )
+from eth_defi.hyperliquid.session import HYPERLIQUID_API_URL
 from eth_defi.provider.broken_provider import get_almost_latest_block_number
 from eth_defi.token import TokenDetails
 from eth_defi.trace import assert_transaction_success_with_explanation
 import requests
 from web3 import Web3
+from web3.contract.contract import ContractFunction
 
 
 logger = logging.getLogger(__name__)
@@ -64,7 +67,7 @@ class HypercoreTransitRecoveryAction:
     reason: str
 
 
-def fetch_hypercore_ledger_since(safe_address: str, since: datetime.datetime) -> list[dict] | None:
+def fetch_hypercore_ledger_since(safe_address: str, since: datetime.datetime, api_url: str = HYPERLIQUID_API_URL) -> list[dict] | None:
     """Read complete Safe ledger rows or return None when pagination is inconclusive."""
     start_ms = int((since - datetime.datetime(1970, 1, 1)).total_seconds() * 1000)
     ledger = []
@@ -73,7 +76,7 @@ def fetch_hypercore_ledger_since(safe_address: str, since: datetime.datetime) ->
     # last returned timestamp inclusively, as Hyperliquid documents, and drop
     # rows already seen, so rows sharing a page's final millisecond are kept.
     while True:
-        response = requests.post("https://api.hyperliquid.xyz/info", json={
+        response = requests.post(f"{api_url}/info", json={
             "type": "userNonFundingLedgerUpdates", "user": safe_address, "startTime": start_ms,
         }, timeout=15)
         response.raise_for_status()
@@ -340,6 +343,29 @@ def broadcast_bound_call(
     return tx_hash.hex()
 
 
+def build_hypercore_transit_recovery_call(
+    lagoon_vault: AutomatedSafe,
+    reserve_token: TokenDetails,
+    action_kind: str,
+    amount: Decimal,
+) -> ContractFunction:
+    """Build the unsigned Safe call for one recovery action.
+
+    The ``correct-accounts`` dry run builds the same calls as the live run, so a
+    Safe on a chain without HyperCore fails in the preview as well.
+    """
+    raw_amount = reserve_token.convert_to_raw(amount)
+    if action_kind == "perp_to_spot":
+        return build_hypercore_transfer_usd_class_call(
+            lagoon_vault,
+            hypercore_usdc_amount=raw_amount,
+            to_perp=False,
+        )
+    if action_kind == "spot_to_evm":
+        return build_hypercore_send_asset_to_evm_call(lagoon_vault, evm_usdc_amount=raw_amount)
+    raise NotImplementedError(f"Unsupported HyperCore transit recovery action: {action_kind}")
+
+
 def execute_perp_to_spot(
     *,
     web3: Web3,
@@ -363,11 +389,7 @@ def execute_perp_to_spot(
     )
 
     baseline_spot_free = live_snapshot.spot_free_usdc
-    fn = build_hypercore_transfer_usd_class_call(
-        lagoon_vault,
-        hypercore_usdc_amount=reserve_token.convert_to_raw(amount),
-        to_perp=False,
-    )
+    fn = build_hypercore_transit_recovery_call(lagoon_vault, reserve_token, "perp_to_spot", amount)
     tx_hash = broadcast("perp_to_spot", fn) if broadcast else broadcast_bound_call(web3, hot_wallet, fn)
     wait_for_spot_free_balance(
         session,
@@ -412,10 +434,7 @@ def execute_spot_to_evm(
         )
 
     baseline_evm_balance = live_snapshot.evm_usdc_balance
-    fn = build_hypercore_send_asset_to_evm_call(
-        lagoon_vault,
-        evm_usdc_amount=reserve_token.convert_to_raw(withdraw_amount),
-    )
+    fn = build_hypercore_transit_recovery_call(lagoon_vault, reserve_token, "spot_to_evm", withdraw_amount)
     tx_hash = broadcast("spot_to_evm", fn) if broadcast else broadcast_bound_call(web3, hot_wallet, fn)
     wait_for_evm_usdc_balance(
         reserve_token,

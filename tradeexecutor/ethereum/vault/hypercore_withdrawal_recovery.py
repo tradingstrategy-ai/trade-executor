@@ -15,7 +15,7 @@ from web3 import Web3
 from eth_defi.hotwallet import HotWallet
 from eth_defi.compat import native_datetime_utc_now
 from eth_defi.hyperliquid.api import fetch_user_vault_equity
-from eth_defi.hyperliquid.session import create_hyperliquid_session, HyperliquidSession
+from eth_defi.hyperliquid.session import HYPERLIQUID_API_URL, create_hyperliquid_session, HyperliquidSession
 
 from tradeexecutor.ethereum.vault import hypercore_transit_recovery as transit
 from tradeexecutor.ethereum.vault.hypercore_routing import RETAIN_RESERVE_ALLOCATION_ON_FAILURE_KEY, raw_to_usdc, vault_kept_requested_funds
@@ -46,9 +46,9 @@ class PartialWithdrawalRecovery:
     retry_before_signing: bool = False
 
 
-def fetch_vault_withdrawals_since(safe_address: str, vault_address: str, since: datetime.datetime) -> list[dict] | None:
+def fetch_vault_withdrawals_since(safe_address: str, vault_address: str, since: datetime.datetime, api_url: str = HYPERLIQUID_API_URL) -> list[dict] | None:
     """Return vault withdrawal deltas or None when the ledger is incomplete."""
-    ledger = transit.fetch_hypercore_ledger_since(safe_address, since)
+    ledger = transit.fetch_hypercore_ledger_since(safe_address, since, api_url)
     if ledger is None:
         return None
     return [

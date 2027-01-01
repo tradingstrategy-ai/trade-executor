@@ -1784,6 +1784,11 @@ class PositionManager:
             # backtest paths; settlement still books the executed price from
             # USDC actually received.
             price = position.get_current_price()
+            if price_structure.mid_price == price_structure.price:
+                # The CCTP planner forecasts the payout from the mid price. A
+                # backtest quote with exit fees already has the gross share
+                # price there, and its fees are recalculated from it.
+                price_structure = replace(price_structure, price=price, mid_price=price)
 
         # use trigger price as planned_price if available on pending trade
         if trigger_price and pending:

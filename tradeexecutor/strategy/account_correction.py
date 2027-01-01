@@ -288,6 +288,7 @@ def calculate_account_corrections(
     all_balances=False,
     block_identifier: BlockIdentifier = None,
     excluded_assets: set[AssetIdentifier] | None = None,
+    exact_assets: set[AssetIdentifier] | None = None,
 ) -> Iterable[AccountingBalanceCheck]:
     """Figure out differences between our internal ledger (state) and on-chain balances.
 
@@ -312,6 +313,11 @@ def calculate_account_corrections(
     :param excluded_assets:
         Assets whose balances cannot establish a settled outcome while an
         operation is pending. The caller must report these as unchecked.
+
+    :param exact_assets:
+        Assets compared without any tolerance, because this command just moved
+        some of them. The 0.5% USDC tolerance hides recovered dust beside a
+        larger balance.
 
     :param block_identifier:
         Check at certain account height
@@ -429,12 +435,21 @@ def calculate_account_corrections(
 
         logger.debug("Correction check worth of %s worth of %f USD, actual amount %s, expected amount %s", ab.asset, usd_value or 0, actual_amount, expected_amount)
 
-        if relative_epsilon is None:
+        if exact_assets and ab.asset in exact_assets:
+            pair_relative_epsilon = dust_epsilon = 0.0
+        elif relative_epsilon is None:
             pair_relative_epsilon = get_relative_epsilon_for_asset(ab.asset)
         else:
             pair_relative_epsilon = relative_epsilon
 
         mismatch = is_relative_mismatch(actual_amount, expected_amount, pair_relative_epsilon, dust_epsilon)
+
+        closed_bridge = next((p for p in mapping.positions if isinstance(p, TradingPosition) and p.is_closed() and p.pair.is_cctp_bridge()), None)
+        if mismatch and closed_bridge:
+            # A closed position counts as zero, but a bridge can close overdrawn.
+            # Correct it from the balance it will have when it is reopened.
+            expected_amount = closed_bridge.get_available_bridge_capital()
+            usd_value = closed_bridge.calculate_quantity_usd_value(actual_amount - expected_amount)
 
         if mismatch or all_balances:
             yield AccountingBalanceCheck(
@@ -549,7 +564,9 @@ def apply_accounting_correction(
             t = close_position_with_empty_trade(portfolio, position)
             logger.info("Position %s closed with a trade %s", position, t)
             assert position.is_closed()
-        else:
+        elif not position.pair.is_cctp_bridge():
+            # A bridge position holds free cash here even if bridged-back profits
+            # took its gross quantity below zero
             assert position.get_quantity() > 0, \
                 f"Spot position should have positive quantity, got {position} with {position.get_quantity()}\n" \
                 f"Accounting correction is: {correction}"
@@ -625,7 +642,11 @@ def correct_accounts(
         position = correction.position
         closed = False
         if isinstance(position, TradingPosition):
-            if position.is_closed():
+            if position.is_closed() and position.pair.is_cctp_bridge():
+                # Bridging back all free cash closed the record that new cash on that chain belongs to
+                reopened = state.portfolio.reopen_closed_bridge_position_for_chain(position.pair.get_destination_chain_id(), native_datetime_utc_now())
+                assert reopened is position, f"Correction is for {position}, but the latest closed bridge position is {reopened}"
+            elif position.is_closed():
                 closed = True
 
         # Could not map to open position,

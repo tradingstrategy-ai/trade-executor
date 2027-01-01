@@ -2864,6 +2864,16 @@ class AlphaModel:
 
         return current_positions, redemption_results, reduction_plans
 
+    @staticmethod
+    def _record_hypercore_redemption_limit(close_trade: TradeExecution, redemption_result: RedemptionCheckResult | None) -> None:
+        """Tell the CCTP planner how much a HyperCore full close can withdraw now.
+
+        Routing refuses a close whose limit is within the accepted residual, but
+        keeps the trades it would fund, so the planner must forecast no payout.
+        """
+        if close_trade.pair.is_hyperliquid_vault() and redemption_result is not None and redemption_result.max_redemption is not None:
+            close_trade.other_data["hypercore_max_redemption_usd"] = str(redemption_result.max_redemption)
+
     def _generate_signal_rebalance_trades(
         self,
         signal: TradingPairSignal,
@@ -2967,6 +2977,7 @@ class AlphaModel:
                     close_trade.other_data["hypercore_first_stage_conservative_reserve_usd"] = str(
                         conservative_reserve
                     )
+                    self._record_hypercore_redemption_limit(close_trade, redemption_result)
                     assert close_trade.closing
                     assert TradeFlag.close in close_trade.flags
                     assert TradeFlag.reduce in close_trade.flags
@@ -2981,6 +2992,8 @@ class AlphaModel:
                         TradeType.rebalance,
                         notes=f"Closing position, because the signal weight is below close position weight threshold: {signal}"
                     )
+                    for close_trade in position_rebalance_trades:
+                        self._record_hypercore_redemption_limit(close_trade, redemption_result)
                     if (
                         position_rebalance_trades
                         and "reconciled_redemption_shares" in signal.other_data
