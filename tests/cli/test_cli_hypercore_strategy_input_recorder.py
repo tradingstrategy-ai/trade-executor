@@ -37,7 +37,7 @@ REQUIRED_ENVIRONMENT_VARIABLES = (
 pytestmark = [
     pytest.mark.slow_test_group,
     pytest.mark.skipif(
-        any(os.environ.get(name) is None for name in REQUIRED_ENVIRONMENT_VARIABLES),
+        any(not os.environ.get(name) for name in REQUIRED_ENVIRONMENT_VARIABLES),
         reason="Set TRADING_STRATEGY_API_KEY, VAULT_PRO_API_KEY, and JSON_RPC_HYPERLIQUID to run this test",
     ),
 ]

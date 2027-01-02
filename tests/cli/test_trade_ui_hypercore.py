@@ -24,7 +24,7 @@ from tradeexecutor.cli.main import app
 
 @pytest.mark.timeout(120)
 @pytest.mark.skipif(
-    os.environ.get("TRADING_STRATEGY_API_KEY") is None or os.environ.get("JSON_RPC_HYPERLIQUID") is None or os.environ.get("VAULT_PRO_API_KEY") is None,
+    not os.environ.get("TRADING_STRATEGY_API_KEY") or not os.environ.get("JSON_RPC_HYPERLIQUID") or not os.environ.get("VAULT_PRO_API_KEY"),
     reason="Set TRADING_STRATEGY_API_KEY, JSON_RPC_HYPERLIQUID and VAULT_PRO_API_KEY environment variables to run this test",
 )
 def test_trade_ui_hypercore_loads_universe(

@@ -416,9 +416,11 @@ def test_cli_whitelists_large_simulated_hyper_ai_universe(
     } == {address.lower() for address in known_vaults}
     assert module.functions.anyAsset().call() is False
     assert module.functions.anyHypercoreVault().call() is False
+    # The module was deployed on the fork. Start after the fork block, because
+    # Anvil sends older ranges upstream and providers limit their length.
     approval_logs = web3.eth.get_logs(
         {
-            "fromBlock": 0,
+            "fromBlock": HYPERLIQUID_MIDNIGHT_BLOCK + 1,
             "toBlock": "latest",
             "address": module.address,
             "topics": [

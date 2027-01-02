@@ -14,7 +14,7 @@ from tradingstrategy.chain import ChainId
 
 @pytest.mark.timeout(300)
 @pytest.mark.skipif(
-    os.environ.get("TRADING_STRATEGY_API_KEY") is None or os.environ.get("JSON_RPC_HYPERLIQUID") is None,
+    not os.environ.get("TRADING_STRATEGY_API_KEY") or not os.environ.get("JSON_RPC_HYPERLIQUID"),
     reason="Set TRADING_STRATEGY_API_KEY and JSON_RPC_HYPERLIQUID environment variables to run this test",
 )
 def test_cli_check_wallet_hyper_ai_test_strategy(
