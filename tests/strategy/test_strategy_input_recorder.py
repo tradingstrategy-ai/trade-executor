@@ -43,7 +43,9 @@ from tradeexecutor.strategy.recorder.serialisation import (
     to_json_value,
 )
 from tradeexecutor.strategy.recorder.storage import RecorderStorage
-from tradeexecutor.strategy.redemption import RedemptionBlockReason, RedemptionCheckResult, RedemptionCheckStage
+from tradeexecutor.strategy.redemption import (
+    RedemptionApiSnapshot, RedemptionBlockReason, RedemptionCheckResult, RedemptionCheckStage, VaultInfoSnapshot,
+)
 from tradeexecutor.strategy.tvl_size_risk import USDTVLSizeRiskModel
 
 
@@ -319,6 +321,11 @@ def test_recorder_keeps_sizing_reads_and_redemption_checks_in_order(tmp_path: Pa
         max_withdrawable=0.0, max_redemption=0.0, user_lockup_expires_at=expiry,
     )
     unrestricted = RedemptionCheckResult(stage=stage, max_withdrawable=1200.0, max_redemption=1000.0)
+    # The vault lost value after the valuation, but all of it can be withdrawn.
+    fell = RedemptionCheckResult(
+        stage=stage, max_withdrawable=990.0, max_redemption=990.0,
+        raw_api_data=RedemptionApiSnapshot(vault_info=VaultInfoSnapshot(max_withdrawable=990.0, follower_equity=990.0)),
+    )
     readings = []
 
     @record_decision
@@ -329,7 +336,7 @@ def test_recorder_keeps_sizing_reads_and_redemption_checks_in_order(tmp_path: Pa
         pricing = Mock()
         pricing.get_usd_tvl.side_effect = [20_000.0, LiquidityDataUnavailable("fixture")]
         pricing.get_buy_price.side_effect = CandleSampleUnavailable("fixture")
-        pricing.check_redemption.side_effect = [limited, unrestricted, blocked]
+        pricing.check_redemption.side_effect = [limited, unrestricted, fell, blocked]
         manager = PositionManager.__new__(PositionManager)
         manager.pricing_model = pricing
         manager.recorder = input.recorder
@@ -343,13 +350,14 @@ def test_recorder_keeps_sizing_reads_and_redemption_checks_in_order(tmp_path: Pa
         fallback = sizer.get_tvl(alpha.timestamp, pair)
         capped_close = manager.can_fully_redeem_hypercore_position(position, caller="slot_selection")
         full_close = manager.can_fully_redeem_hypercore_position(position, caller="slot_selection")
+        fell_close = manager.can_fully_redeem_hypercore_position(position, caller="slot_selection")
         # A pending holding must keep its slot without a new venue lookup.
         pending = SimpleNamespace(**(vars(position) | {"has_pending_vault_settlement": lambda: True}))
         pending_close = manager.can_fully_redeem_hypercore_position(pending, caller="slot_selection")
         denied = alpha._check_redemption_for_position(manager, position, stage=stage)
         readings.append((
             alpha.signals[pair.internal_id].old_value, size.accepted_size, fallback,
-            capped_close, full_close, pending_close, denied,
+            capped_close, full_close, fell_close, pending_close, denied,
             pricing.get_usd_tvl.call_count, pricing.check_redemption.call_count,
         ))
         return []
@@ -358,16 +366,16 @@ def test_recorder_keeps_sizing_reads_and_redemption_checks_in_order(tmp_path: Pa
     started_at = native_datetime_utc_now()
     assert decide_trades(strategy_input) == []
     completed_at = native_datetime_utc_now()
-    assert readings == [(1300.0, 0.0, 5000.0, False, True, False, blocked, 2, 3)] * 2
+    assert readings == [(1300.0, 0.0, 5000.0, False, True, True, False, blocked, 2, 4)] * 2
     recorder.close()
 
     # 2. Read back the live observations and compare them with the pricing results.
     with connect(str(path), read_only=True) as connection:
         (raw,) = connection.execute("SELECT observations FROM decisions").fetchone()
     observations = decode_json_value(json.loads(raw))
-    assert [row["sequence"] for row in observations] == list(range(8))
+    assert [row["sequence"] for row in observations] == list(range(9))
     assert all(row["pair_key"] == pair.pool_address for row in observations)
-    equity, tvl, cap, placeholder, partial, full, skipped, denied = observations
+    equity, tvl, cap, placeholder, partial, full, moved, skipped, denied = observations
     assert equity["name"] == "sizing_position_equity"
     assert equity["value"] == {"equity_usd": 1300.0, "valuation_at": position.last_pricing_at}
     assert equity["state_refs"] == [{"position_id": 7}]
@@ -384,11 +392,19 @@ def test_recorder_keeps_sizing_reads_and_redemption_checks_in_order(tmp_path: Pa
     assert partial["value"]["caller"] == "slot_selection"
     assert partial["value"]["redemption_cap_bound"] is True
     assert partial["value"]["treat_as_full_close"] is False
+    assert partial["value"]["fully_redeemable"] is False
+    assert partial["value"]["follower_equity"] is None
     assert full["value"]["treat_as_full_close"] is True
-    assert skipped["value"] == {"caller": "slot_selection", "stage": stage.value, "skipped": "pending_settlement"}
+    assert full["value"]["fully_redeemable"] is True
+    assert moved["value"]["follower_equity"] == pytest.approx(990.0)
+    assert moved["value"]["redemption_cap_bound"] is True
+    assert moved["value"]["treat_as_full_close"] is False
+    assert moved["value"]["fully_redeemable"] is True
+    assert skipped["value"] == {"caller": "slot_selection", "stage": stage.value, "fully_redeemable": False, "skipped": "pending_settlement"}
     assert denied["state_refs"] == [{"position_id": 7}]
     assert denied["value"]["stage"] == stage.value
     assert denied["value"]["can_redeem"] is False
+    assert denied["value"]["fully_redeemable"] is None
     assert denied["value"]["max_withdrawable"] == 0
     assert denied["value"]["user_lockup_expires_at"] == expiry
 

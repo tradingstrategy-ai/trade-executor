@@ -871,6 +871,16 @@ and in normal phase-1 no-op retries. Planning first compares the requested
 amount with the raw live cap; it does not let the safety reserve turn an
 otherwise unconstrained full close into a partial close.
 
+That comparison uses the valuation made at the start of the cycle, while the
+live cap follows the vault's current value. A fall in value in between also looks
+like a cap. This is the safe reading when planning a sale, but not when deciding
+whether a holding must keep its allocation slot.
+`PositionManager.can_fully_redeem_hypercore_position()` therefore also compares
+`maxWithdrawable` with the account's own `followers` entry in the same
+`vaultDetails` reply. See the
+[slot retention plan](../../docs/plans/hypercore-slot-retention-stale-mark.md)
+for the decision of 2 January 2027 that exposed this.
+
 Planning-to-preflight cap drift is a separate decision from the amount left
 below the fresh cap. A normal withdrawal accepts drift up to the same
 relative/floor equation evaluated against the requested amount; larger changes

@@ -74,7 +74,7 @@ withdrawal checks during rebalancing.
 | `sizing_pool_tvl` | Pool liquidity in USD returned to the size risk model. A configured fallback is labelled `configured_placeholder`. |
 | `sizing_pool_cap` | Effective liquidity in USD and the fractional cap used to size a position. A missing buy price can reduce usable liquidity to zero. |
 | `sizing_position_equity` | Opening value in USD used by the alpha model, linked to the position and its valuation time. The old value can include committed pending settlement capital. |
-| `vault_redemption_check` | Eligibility, reason, maximum withdrawable amount and effective redemption cap in USD, and known lock-up expiries in UTC. Caller and stage distinguish slot selection, alpha-model pinning and sell sizing. |
+| `vault_redemption_check` | Eligibility, reason, maximum withdrawable amount and effective redemption cap in USD, and known lock-up expiries in UTC. Caller and stage distinguish slot selection, alpha-model pinning and sell sizing. HyperCore checks add the fields described below. |
 
 `decision_at` is the scheduled slot. `started_at` is when the recorder began
 the invocation. The recorder assigns `observed_at` as it receives each value.
@@ -83,6 +83,22 @@ timestamp for that sum, so `source_at` remains null. Repeated reads retain their
 sequence. A skipped withdrawal check records the reason when pending settlement
 bypasses pricing. A missing limit and a confirmed zero limit have different
 meanings.
+
+Two fields of a HyperCore `vault_redemption_check` show whether a limit was real:
+
+- `follower_equity` is the account's balance in USD, from the same reply as
+  `max_withdrawable` and rounded down to six decimals. It is null when the reply
+  does not list the account, and in modes that make no live request.
+- `fully_redeemable` is the answer given to slot selection. It is null for the
+  alpha model's own checks.
+
+`redemption_cap_bound` and `treat_as_full_close` describe a sale planned from the
+valuation made earlier in the cycle. If the vault has lost value since then, they
+report a limit even when there is none. When the withdrawal is allowed,
+`fully_redeemable` is true if either condition holds:
+
+- `treat_as_full_close` is true, because the earlier valuation is within the limit.
+- `follower_equity` is above zero and `max_withdrawable` covers it.
 
 #### HyperCore withdrawal amounts
 
