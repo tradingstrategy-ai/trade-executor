@@ -125,6 +125,7 @@ jobs:
           JSON_RPC_ARBITRUM: ${{ secrets.JSON_RPC_ARBITRUM }}
           JSON_RPC_BASE: ${{ secrets.JSON_RPC_BASE }}
           JSON_RPC_ETHEREUM: ${{ secrets.JSON_RPC_ETHEREUM }}
+          JSON_RPC_HYPERLIQUID: ${{ secrets.JSON_RPC_HYPERLIQUID }}
 
       - name: Save datasets
         id: cache-datasets-save

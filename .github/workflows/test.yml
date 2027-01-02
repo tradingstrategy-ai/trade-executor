@@ -142,6 +142,7 @@ jobs:
           JSON_RPC_ARBITRUM: ${{ secrets.JSON_RPC_ARBITRUM }}
           JSON_RPC_BASE: ${{ secrets.JSON_RPC_BASE }}
           JSON_RPC_ETHEREUM: ${{ secrets.JSON_RPC_ETHEREUM }}
+          JSON_RPC_HYPERLIQUID: ${{ secrets.JSON_RPC_HYPERLIQUID }}
           # Special private key needed for Velvet integration tests
           VELVET_VAULT_OWNER_PRIVATE_KEY: ${{ secrets.VELVET_VAULT_OWNER_PRIVATE_KEY }}
 
