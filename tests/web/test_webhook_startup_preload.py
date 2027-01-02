@@ -38,7 +38,7 @@ def _stop_process(proc: subprocess.Popen[str]) -> str:
 @pytest.mark.timeout(300)
 @pytest.mark.slow_test_group
 @pytest.mark.skipif(
-    os.environ.get("TRADING_STRATEGY_API_KEY") is None or os.environ.get("JSON_RPC_HYPERLIQUID") is None,
+    not os.environ.get("TRADING_STRATEGY_API_KEY") or not os.environ.get("JSON_RPC_HYPERLIQUID"),
     reason="Set TRADING_STRATEGY_API_KEY and JSON_RPC_HYPERLIQUID environment variables to run this test",
 )
 def test_start_preloads_chart_pairs_before_first_cycle(
