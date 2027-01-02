@@ -19,7 +19,7 @@ forked Safe address, so the API is skipped and a 1:1 USDC price is assumed.
 import datetime
 import logging
 import time
-from decimal import Decimal
+from decimal import Decimal, ROUND_DOWN
 from typing import TYPE_CHECKING, Callable
 
 import pandas as pd
@@ -42,6 +42,7 @@ from tradeexecutor.ethereum.vault.hypercore_vault import VAULT_DETAILS_ERRORS, g
 from tradeexecutor.state.identifier import TradingPairIdentifier
 from tradeexecutor.state.position import TradingPosition
 from tradeexecutor.state.valuation import ValuationUpdate
+from tradeexecutor.strategy.dust import HYPERCORE_USDC_QUANTUM
 from tradeexecutor.strategy.pricing_model import PricingModel
 from tradeexecutor.strategy.redemption import (
     DepositBlockReason,
@@ -357,8 +358,27 @@ class HypercoreVaultPricing(PricingModel):
         )
 
     @staticmethod
-    def _build_vault_info_snapshot(info: VaultInfo) -> VaultInfoSnapshot:
-        """Capture the decision-relevant subset of ``vaultDetails``."""
+    def _build_vault_info_snapshot(info: VaultInfo, user: str | None = None) -> VaultInfoSnapshot:
+        """Capture the decision-relevant subset of ``vaultDetails``.
+
+        :param info:
+            Parsed reply.
+        :param user:
+            Safe whose own balance is picked from the follower list. Pass the
+            address the reply was requested for: the list normally stops at 100
+            entries and can otherwise leave the Safe out. Deposit checks do not
+            concern an account and omit this.
+
+        In observed replies the withdrawable amount has six decimals and the
+        balance has more. Round the balance down here, while it is still an
+        exact ``Decimal``, so that the two amounts can be compared directly.
+        """
+        follower_equity = None
+        if user is not None:
+            follower_equity = next(
+                (f.vault_equity for f in info.followers if f.user.lower() == user.lower()),
+                None,
+            )
         return VaultInfoSnapshot(
             name=info.name,
             vault_address=info.vault_address,
@@ -369,6 +389,7 @@ class HypercoreVaultPricing(PricingModel):
             relationship_type=info.relationship_type,
             leader_fraction=float(info.leader_fraction) if info.leader_fraction is not None else None,
             follower_count=len(info.followers),
+            follower_equity=float(follower_equity.quantize(HYPERCORE_USDC_QUANTUM, rounding=ROUND_DOWN)) if follower_equity is not None else None,
             parent=info.parent,
         )
 
@@ -455,7 +476,7 @@ class HypercoreVaultPricing(PricingModel):
         info = self._get_vault_info(pair, user=safe_address)
         result.max_withdrawable = float(info.max_withdrawable)
         result.raw_api_data = RedemptionApiSnapshot(
-            vault_info=self._build_vault_info_snapshot(info),
+            vault_info=self._build_vault_info_snapshot(info, safe_address),
         )
 
         if info.max_withdrawable <= 0:

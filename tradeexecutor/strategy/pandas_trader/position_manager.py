@@ -665,6 +665,7 @@ class PositionManager:
         stage: RedemptionCheckStage,
         result: RedemptionCheckResult | None,
         reduction: HypercorePositionReductionPlan | None = None,
+        fully_redeemable: bool | None = None,
     ) -> None:
         """Record one vault withdrawal check or pending-settlement skip.
 
@@ -683,17 +684,23 @@ class PositionManager:
             when pending settlement bypasses pricing. Unknown limits and
             lock-up expiries remain null. Expiry timestamps use UTC.
         :param reduction:
-            Existing reduction plan used to determine whether the vault
-            occupies a slot after a proposed full withdrawal.
+            Sale planned from the position's earlier valuation, when the
+            caller made one.
+        :param fully_redeemable:
+            Answer given to slot selection. It can be true while the reduction
+            plan is capped, when the vault only lost value after the valuation.
+            `None` for callers that do not ask this question.
         """
         if self.recorder is None or not position.pair.is_vault():
             return
 
-        details = {"caller": caller, "stage": stage.value}
+        details = {"caller": caller, "stage": stage.value, "fully_redeemable": fully_redeemable}
         if result is None:
             details["skipped"] = "pending_settlement"
         else:
+            vault_info = result.raw_api_data.vault_info if result.raw_api_data is not None else None
             details.update(
+                follower_equity=vault_info.follower_equity if vault_info is not None else None,
                 can_redeem=result.can_redeem,
                 reason_code=result.reason_code.value if result.reason_code is not None else None,
                 max_withdrawable=result.max_withdrawable,
@@ -2264,13 +2271,25 @@ class PositionManager:
         allowed withdrawal can still leave the holding in its slot when the
         account's redemption cap permits only a partial sale.
 
+        The position was valued minutes before this check, and the redemption
+        cap follows the vault's current value. A vault that lost value in
+        between therefore looks capped in the reduction plan. To tell a price
+        move from a real restriction,
+        :py:meth:`_is_whole_hypercore_balance_withdrawable` compares the
+        withdrawable amount and the balance that the venue reports together.
+
+        A true answer lets the strategy drop the vault from its target. It
+        does not promise that the position closes: a withdrawal leaves a
+        safety margin behind, and a holding of 8 USDC or less is not sold.
+
         :param position:
             Existing HyperCore vault position with a positive USD mark.
         :param caller:
             Decision step written to the optional recorder.
         :return:
             Whether the existing reduction calculation treats this as a full
-            close. Pending settlement keeps the slot without a pricing call.
+            close, or the venue reports the whole balance as withdrawable.
+            Pending settlement keeps the slot without a pricing call.
         """
         stage = RedemptionCheckStage.carry_forward
         result = None
@@ -2285,10 +2304,34 @@ class PositionManager:
                 reduction = self.prepare_hypercore_position_reduction(
                     position, -float(position.get_value()), result.max_redemption,
                 )
+        fully_redeemable = reduction is not None and (
+            reduction.treat_as_full_close or self._is_whole_hypercore_balance_withdrawable(result)
+        )
         self.record_vault_redemption_check(
             position, caller=caller, stage=stage, result=result, reduction=reduction,
+            fully_redeemable=fully_redeemable,
         )
-        return reduction is not None and reduction.treat_as_full_close
+        return fully_redeemable
+
+    @staticmethod
+    def _is_whole_hypercore_balance_withdrawable(result: RedemptionCheckResult) -> bool:
+        """Check that one ``vaultDetails`` reply lets the account withdraw everything.
+
+        The withdrawable amount and the balance come from the same reply, so no
+        tolerance for price moves is needed and any shortfall counts as a real
+        limit.
+
+        :param result:
+            Allowed redemption check.
+        :return:
+            False when the amount is below the balance, or when either is
+            unknown. Backtests, replays and simulations have no reply, so they
+            always get false.
+        """
+        info = result.raw_api_data.vault_info if result.raw_api_data is not None else None
+        if info is None or info.follower_equity is None or info.max_withdrawable is None:
+            return False
+        return info.max_withdrawable >= info.follower_equity > 0
 
     def prepare_hypercore_position_reduction(
         self,

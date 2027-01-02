@@ -7,7 +7,7 @@ from unittest.mock import MagicMock
 
 from eth_defi.compat import native_datetime_utc_now
 from eth_defi.hyperliquid.api import UserVaultEquity
-from eth_defi.hyperliquid.vault import HyperliquidVault, PortfolioHistory, VaultInfo
+from eth_defi.hyperliquid.vault import HyperliquidVault, PortfolioHistory, VaultFollower, VaultInfo
 import pytest
 from requests.exceptions import Timeout
 
@@ -20,6 +20,9 @@ from tradeexecutor.ethereum.vault.hypercore_vault import (
     create_hypercore_vault_pair,
 )
 from tradeexecutor.state.identifier import AssetIdentifier
+from tradeexecutor.state.position import TradingPosition
+from tradeexecutor.state.trade import TradeExecution, TradeType
+from tradeexecutor.strategy.pandas_trader.position_manager import PositionManager
 from tradeexecutor.strategy.redemption import (
     DepositBlockReason,
     DepositCheckStage,
@@ -49,13 +52,14 @@ def _make_info(
     allow_deposits: bool | None = True,
     relationship_type: str = "normal",
     leader_fraction: float | None = 0.10,
+    followers: list[VaultFollower] | None = None,
 ) -> VaultInfo:
     return VaultInfo(
         name="Test vault",
         vault_address=HLP_VAULT_ADDRESS["mainnet"],
         leader="0x0000000000000000000000000000000000000003",
         description="",
-        followers=[],
+        followers=followers or [],
         portfolio={},
         max_distributable=Decimal("0"),
         max_withdrawable=max_withdrawable,
@@ -368,9 +372,18 @@ def test_hypercore_redemption_allowed_when_lockup_expired(
     1. Mock a vault with an expired user lockup and positive withdrawable liquidity.
     2. Run both the legacy and structured redemption checks.
     3. Verify the structured result round-trips through dataclasses-json intact.
+    4. Verify that a position worth no more than the limit gives up its slot,
+       even though the account's current balance is above the limit.
     """
     pair = _make_pair()
-    monkeypatch.setattr(pricing, "_get_vault_info", lambda pair, user=None: _make_info(max_withdrawable=Decimal("40")))
+    followers = [
+        VaultFollower(
+            user=pricing.safe_address_resolver(pair), vault_equity=Decimal("50.0000005"), pnl=Decimal(0),
+            all_time_pnl=Decimal(0), days_following=10, vault_entry_time=0,
+        )
+    ]
+    info = _make_info(max_withdrawable=Decimal("40"), followers=followers)
+    monkeypatch.setattr(pricing, "_get_vault_info", lambda pair, user=None: info)
     monkeypatch.setattr(
         "tradeexecutor.ethereum.vault.hypercore_valuation.fetch_user_vault_equity",
         lambda session, user, vault_address, **kwargs: UserVaultEquity(
@@ -401,6 +414,17 @@ def test_hypercore_redemption_allowed_when_lockup_expired(
     assert restored.max_redemption == pytest.approx(40.0)
     assert restored.raw_api_data is not None
     assert restored.raw_api_data.user_equity is not None
+    assert restored.raw_api_data.vault_info.follower_equity == pytest.approx(50.0)
+    # State files written before the field existed must still load.
+    old_payload = result.to_dict()
+    del old_payload["raw_api_data"]["vault_info"]["follower_equity"]
+    assert RedemptionCheckResult.from_dict(old_payload).raw_api_data.vault_info.follower_equity is None
+
+    # 4. Verify that a position worth no more than the limit gives up its slot,
+    # even though the account's current balance is above the limit.
+    position = _make_position(Decimal(40), 1.0)
+    assert _make_position_manager(pricing).can_fully_redeem_hypercore_position(position) is True
+
 
 def test_hypercore_redemption_defaults_to_open_when_safe_unknown(
     monkeypatch: pytest.MonkeyPatch,
@@ -416,3 +440,159 @@ def test_hypercore_redemption_defaults_to_open_when_safe_unknown(
 
     assert pricing.get_max_redemption(None, pair) is None
     assert pricing.can_redeem(None, pair) is True
+
+
+def _make_position(quantity: Decimal, price: float) -> TradingPosition:
+    """Create an open vault position valued at ``quantity * price`` USDC."""
+    pair = _make_pair()
+    ts = datetime.datetime(2027, 1, 2)
+    position = TradingPosition(
+        position_id=1,
+        pair=pair,
+        opened_at=ts,
+        last_pricing_at=ts,
+        last_token_price=price,
+        last_reserve_price=1.0,
+        reserve_currency=pair.quote,
+    )
+    trade = TradeExecution(
+        trade_id=1,
+        position_id=1,
+        trade_type=TradeType.rebalance,
+        pair=pair,
+        opened_at=ts,
+        planned_quantity=quantity,
+        planned_price=1.0,
+        planned_reserve=quantity,
+        reserve_currency=pair.quote,
+    )
+    trade.started_at = ts
+    trade.mark_broadcasted(ts)
+    trade.mark_success(
+        executed_at=ts,
+        executed_price=1.0,
+        executed_quantity=quantity,
+        executed_reserve=quantity,
+        lp_fees=0.0,
+        native_token_price=0.0,
+    )
+    position.trades[1] = trade
+    return position
+
+
+def _make_position_manager(pricing: HypercoreVaultPricing) -> PositionManager:
+    """Create a manager for slot checks, which need no universe or state."""
+    manager = PositionManager.__new__(PositionManager)
+    manager.pricing_model = pricing
+    manager.timestamp = datetime.datetime(2027, 1, 2)
+    manager.recorder = None
+    return manager
+
+
+@pytest.mark.parametrize(
+    ("quantity", "price", "user_equity", "follower_equity", "max_withdrawable", "locked", "releases_slot"),
+    [
+        # Recorded valuations and limits. The last decimal of the follower
+        # balance is made up, because the recorder did not store it.
+        pytest.param("14841.458708", 1.0, "14834.020432", "14834.0204325", "14834.020432", False, True, id="value_fell"),
+        pytest.param("5624.203657", 1.0, "5593.773564", "5594.3980235", "5594.398023", False, True, id="value_fell_between_all_reads"),
+        # This pair gives the recorded 15986.388238000001. Most other pairs
+        # with the same product do not reproduce the fault.
+        pytest.param("14002", 1.1417217710327097, "15986.388238", "15986.3882385", "15986.388238", False, True, id="rounding_only"),
+        # As a float this balance is 10001, which is above the limit.
+        pytest.param("10001", 1.0, "10000.999999", "10000.9999999999999", "10000.999999", False, True, id="balance_rounded_before_float"),
+        pytest.param("8.01", 1.0, "8", "8", "8", False, True, id="too_small_to_close"),
+        pytest.param("10000", 1.0, "10000", "10000", "7000", False, False, id="real_limit"),
+        pytest.param("10000", 1.0, "10000", "10000", "9999.999999", False, False, id="real_limit_by_one_unit"),
+        pytest.param("10000", 1.0, "9990", None, "9990", False, False, id="safe_not_listed"),
+        pytest.param("10000", 1.0, "9990", "0", "9990", False, False, id="safe_listed_without_balance"),
+        pytest.param("10000", 1.0, "9990", "9990", "9990", True, False, id="value_fell_during_lockup"),
+    ],
+)
+def test_hypercore_price_move_does_not_reserve_slot(
+    pricing: HypercoreVaultPricing,
+    monkeypatch: pytest.MonkeyPatch,
+    quantity: str,
+    price: float,
+    user_equity: str,
+    follower_equity: str | None,
+    max_withdrawable: str,
+    locked: bool,
+    releases_slot: bool,
+) -> None:
+    """Tell a fall in vault value from a real withdrawal limit.
+
+    Hyper-AI reserves a slot for each holding that it cannot sell in full. On
+    2 January 2027 four holdings had lost a little value since the cycle's
+    valuation. They looked capped, filled every slot and forced out the
+    top-ranked vault. Real limits and lock-ups must still keep their slot.
+
+    1. Value a real position, then supply later replies from the venue.
+    2. Confirm the valuation-based plan sees a limit in every unlocked case.
+    3. Check whether the holding gives up its slot.
+    """
+    # 1. Value a real position, then supply later replies from the venue.
+    # Only the two API reads are replaced, as live balances cannot be fixed.
+    safe_address = "0xABcdEFABcdEFabcdEfAbCdefabcdeFABcDEFabCD"
+    pricing.safe_address_resolver = lambda pair: safe_address
+    balances = {"0x0000000000000000000000000000000000000005": "123"}
+    if follower_equity is not None:
+        balances[safe_address.lower()] = follower_equity
+    followers = [
+        VaultFollower(
+            user=user, vault_equity=Decimal(equity), pnl=Decimal(0),
+            all_time_pnl=Decimal(0), days_following=10, vault_entry_time=0,
+        )
+        for user, equity in balances.items()
+    ]
+    info = _make_info(max_withdrawable=Decimal(max_withdrawable), followers=followers)
+    monkeypatch.setattr(pricing, "_get_vault_info", lambda pair, user=None: info)
+    lockup_change = datetime.timedelta(hours=1 if locked else -1)
+    monkeypatch.setattr(
+        "tradeexecutor.ethereum.vault.hypercore_valuation.fetch_user_vault_equity",
+        lambda session, user, vault_address, **kwargs: UserVaultEquity(
+            vault_address=vault_address,
+            equity=Decimal(user_equity),
+            locked_until=native_datetime_utc_now() + lockup_change,
+        ),
+    )
+    position = _make_position(Decimal(quantity), price)
+    manager = _make_position_manager(pricing)
+
+    # 2. Confirm the valuation-based plan sees a limit in every unlocked case.
+    result = pricing.check_redemption(None, position.pair, position=position)
+    assert result.can_redeem is not locked
+    recorded_equity = result.raw_api_data.vault_info.follower_equity
+    if follower_equity is None:
+        assert recorded_equity is None
+    else:
+        # Rounding down removes less than one unit; allow for float error too.
+        assert recorded_equity == pytest.approx(float(follower_equity), abs=2e-6)
+    if not locked:
+        plan = manager.prepare_hypercore_position_reduction(
+            position, -float(position.get_value()), result.max_redemption,
+        )
+        assert plan.redemption_cap_bound is True
+        assert plan.treat_as_full_close is False
+
+    # 3. Check whether the holding gives up its slot.
+    assert manager.can_fully_redeem_hypercore_position(position) is releases_slot
+
+
+def test_hypercore_slot_check_without_venue_reply() -> None:
+    """Keep the slot answer of simulations, which have no venue reply.
+
+    Backtests must not change when live checks learn to compare balances.
+
+    1. Check a position with simulated pricing, which reports no limit.
+    2. Verify that it is fully redeemable and that no balance was invented.
+    """
+    # 1. Check a position with simulated pricing, which reports no limit.
+    pricing = HypercoreVaultPricing(value_func=None, simulate=True)
+    position = _make_position(Decimal(10_000), 1.0)
+    result = pricing.check_redemption(None, position.pair, position=position)
+
+    # 2. Verify that it is fully redeemable and that no balance was invented.
+    assert result.max_redemption is None
+    assert result.raw_api_data is None
+    assert _make_position_manager(pricing).can_fully_redeem_hypercore_position(position) is True

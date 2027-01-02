@@ -135,6 +135,12 @@ class VaultInfoSnapshot:
     leader_fraction: Percent | None = None
     #: Number of followers returned in the API payload.
     follower_count: int | None = None
+    #: The checked account's own balance in the vault, from the same reply as
+    #: :py:attr:`max_withdrawable` and rounded down to the same six decimals.
+    #: The two can therefore be compared without allowing for price moves.
+    #: ``None`` if the reply does not list the account, or no account was
+    #: asked for.
+    follower_equity: USDollarAmount | None = None
     #: Optional parent vault address for parent-child vault layouts.
     parent: JSONHexAddress | None = None
 
